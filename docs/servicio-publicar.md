@@ -129,7 +129,8 @@ already in its place (`ya_existe`), and an entry already emptied answers `ya_no_
 sees the album back with the old row (it would move it to `Ya publicados/`). The service runs
 `vaciar_papelera` once an hour (the first, one hour after it starts): entries older than 24 h
 (`PLAZO_PAPELERA_S`) are deleted, and their notices lose the Deshacer button. A trash that
-cannot be emptied is reported once.
+cannot be emptied is reported once. The same `restaurar` and `vaciar_papelera` also handle the
+trash of the user's own videos (see "Own videos" below).
 
 "🔞 Censurar" (added on 2026-11-13, after YouTube warned the channel about an explicit painted
 cover) moves the album to `BASE_DIR/Censura/` (`a_censura`, `DIR_CENSURA`) and the next question
@@ -203,7 +204,10 @@ env/bin/python pipeline_agente.py verificar --carpeta "<dir>"  # audio/duration/
 env/bin/python pipeline_agente.py subir --carpeta "<dir>"      # private upload, mid-video frame as thumbnail, then deletes the album folder
 env/bin/python pipeline_agente.py eliminar --carpeta "<dir>"   # moves the album folder to the trash of its disk without uploading (already published); a direct child of Renderizando/, upload_video/ or a source folder
 env/bin/python pipeline_agente.py restaurar --papelera "<entry>"  # puts back an album that eliminar moved to the trash and removes its eliminar row from the registry
-env/bin/python pipeline_agente.py vaciar_papelera  # deletes the trash entries older than 24 h (the service runs it every hour)
+env/bin/python pipeline_agente.py vaciar_papelera  # deletes the trash entries older than 24 h, albums and own videos (the service runs it every hour)
+env/bin/python pipeline_agente.py siguiente_original [--excluir FILE]...  # the next own video to offer (finished lyric video or old "(Letra)" file), skipping the discarded and the already uploaded; or sin_originales
+env/bin/python pipeline_agente.py subir_original --archivo FILE  # private upload of an offered own video + pending row for programar; the file stays where it is
+env/bin/python pipeline_agente.py papelera_original --archivo FILE  # moves an own video that YouTube already processed to the trash of its disk (24 h, ↩️ Deshacer)
 env/bin/python pipeline_agente.py a_censura --carpeta "<dir>"  # 🔞 Censurar: moves the album (a direct child of a source folder) to Censura/
 env/bin/python pipeline_agente.py censurar --carpeta "<Censura/dir>" --intento N  # asks the local Qwen what to cover and writes the censored candidate outside the album (never during a render)
 env/bin/python pipeline_agente.py aceptar_censura --carpeta "<Censura/dir>"  # makes the candidate the album cover, keeps the original and moves the album back to where it was
@@ -269,6 +273,80 @@ Channel. Since 2026-11-30 the service publishes to `UCq7P63C7hEXTbBajaE99Y1Q`
   - `subidos` in `servicio.json` now only holds uploads to the new channel. With the 522 old
     names, `sembrar_publicados` (which reads that list) would have written them back as `subir`
     rows.
+
+Own videos (added 2026-12-01). Besides albums, the service asks by Telegram whether to upload a
+video the user made himself, to empty the hard drive little by little. Asked on 2026-11-30 "tambien
+que me salga como pregunta si quiero subir algunos de los videos originales miso, osea los videos
+liricos, y el video de los conciertos en vivo para ir vaciando poco a poco el disco duro".
+- Which files are offered (`candidatos_originales`, roots in `config.py`: `DIR_LYRIC_VIDEOS`,
+  `DIR_LETRAS_VIEJAS`):
+  - A finished lyric video: for each folder `~/lyric-videos/songs/<slug>/`, only the file
+    `out/<slug>.mp4`. Drafts, `.whatsapp`, `.v1…`, `pre-…` copies and `out/reels/` are never
+    offered. Title = first non-empty line of `<slug>/work/youtube-description.txt`; description =
+    the rest, without the blank lines at its start. A song with no video, no such file or no text in
+    it is not offered (nothing is uploaded with an invented title).
+  - An old lyric video: each `* (Letra).mp4` directly inside `~/Downloads/DIsco Duro de 500GB/Daniel
+    Banariba/`. Title = the file name without `.mp4`; description empty.
+  - Concerts are never offered, and neither is any other folder. On the arsenal-media concerts the
+    user said "Aleja eso, eso no tiene nada que ver con el canal"; the commercial concerts
+    (`Videos/Conciertos`: AC/DC, Metallica…) are out too. `subir_original` uploads only a file that
+    `candidatos_originales` lists, so a path put by hand in `--archivo` cannot send one.
+  - Title and description follow the channel rule of `3. subir_video_API.py`: `<` and `>` become
+    `‹` and `›` (YouTube rejects them), the title has at most 100 characters and the description
+    at most 5000 bytes.
+- The question (type `original`) shows the title, the file, its size and the start of the
+  description, with "⬆️ Subir" and "🚫 No subir". It is asked one at a time: no other question is
+  asked while one is open or one of these videos is being uploaded. It does not hold back the album
+  flow (it is not in `PREGUNTAS_QUE_FRENAN`) and an album question and an own-video question can be
+  open together. With nothing to offer (or no root folder present) the service looks again after an
+  hour (`INTERVALO_ORIGINALES_S`).
+- "🚫 No subir" is saved in `originales_descartados` (`servicio.json`) and passed back to
+  `siguiente_original --excluir=...` on every search, also after a restart: it is never asked again.
+- "⬆️ Subir" (`original` in `servicio.json`: file, title, `paso`, video id):
+  1. `subir_original` uploads it private and writes the pending row (`pendientes.json`, no album) and
+     `data/agente/originales_subidos.json` (file → video id, title, time). It does not touch the
+     published registry (`ya_publicados.tsv`): its names are not album names, and `buscar` must not
+     compare them. A file in `originales_subidos.json` is never offered again, not even one that
+     "↩️ Deshacer" put back.
+  2. The usual `programar --video-id ID --esperar` (processing wait, claim check, monetization,
+     publish or schedule). Its claim, copy and dispute questions work as for an album.
+  3. When `programar` ends well, YouTube has processed the video and `papelera_original` moves only
+     that file to `Papelera/` next to its root (`~/lyric-videos/Papelera`, `.../DIsco Duro de
+     500GB/Papelera`: the same disk, so it is a rename). The song's other files stay. The notice
+     "🗑 Pasé … a la papelera" carries "↩️ Deshacer".
+  4. `papelera_original` refuses a file that is not in `originales_subidos.json`, and a file whose
+     size or modification time differs from the upload's (`archivo_cambiado`: a new render made
+     while `programar` waited is not the copy on YouTube). If `programar` ends without a published
+     video (`fallo`, `no_existe`, `copia_retirada`, `inexistente`, `no_es_privado`), the file stays
+     in place and the service says so. After `inexistente` or `fallo` YouTube has no usable copy, so
+     the row gets `"reofrecer": true` and the file is offered again; its `subido_en` still counts for
+     the daily limit. `no_existe` without an answer from Studio is not proof, so it is not offered
+     again. An unreadable `originales_subidos.json` makes the three steps answer
+     `registro_ilegible` (nothing is offered, uploaded or moved) and the limit counts albums only. Once the service restarts it
+     takes the video up where it was: `subir_original` again (it returns the same video id if the
+     upload had finished), `programar` from `pendientes.json`, or the trash move; if `programar`
+     finished while the service was down it checks `programados.jsonl`, and with no trace of the video it
+     leaves the file in place.
+  5. A failed upload (no credentials, no network) is reported and the video is asked again 30 min
+     later; it is not discarded.
+- The trash decision, "Papelera 24 h (Recomendado)": "Pasa a una Papelera y se borra a las 24 h,
+  con botón Deshacer en Telegram. Lo que queda es la copia de YouTube, que está recomprimida: se
+  pierde la calidad del archivo original." Entries have an `origen.json` with `tipo`
+  `video_propio`: `restaurar` puts the file back without touching the album registry (only to a
+  place under the own-video roots, never over an existing file), and `vaciar_papelera` deletes the
+  entry after `PLAZO_PAPELERA_S` (24 h), the same hourly run as for albums.
+- These trash folders sit next to the user's own folders. There `vaciar_papelera` deletes only
+  the entries whose `origen.json` carries `"tipo": "video_propio"`, never another folder the
+  user keeps in a `Papelera/`. Added on 2026-12-01: the first version emptied every entry older
+  than 24 h there, as it does in the album trash; the independent review caught it before the
+  first run, when neither folder existed.
+- Daily upload limit: an own upload is written in `originales_subidos.json` with its time, and
+  `subidas_recientes` counts it with the album uploads, so the retry time after `limite_canal` is
+  computed from the oldest upload of the last 24 h of both kinds. No own upload starts while an
+  album or an own upload waits for the limit. If an own upload hits the limit, the service reports
+  it once, keeps the wait in `limite_canal` (with `original: true` and the file) and retries
+  `subir_original` (not `subir`) at the same times as for an album; meanwhile no album is uploaded
+  either.
 
 Studio (claim check and monetization) runs Brave headless with a copy of the
 signed-in profile (`.runtime_browser_profiles/agente`). It must launch without

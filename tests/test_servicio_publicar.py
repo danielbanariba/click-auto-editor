@@ -115,6 +115,11 @@ class BaseServicio(unittest.TestCase):
             mock.patch.object(pa, "DIR_RENDERIZANDO", self.renderizando),
             mock.patch.object(pa, "PENDIENTES_JSON", self.tmp / "pendientes.json"),
             mock.patch.object(pa, "REGISTRO_PUBLICADOS", self.tmp / "ya_publicados.tsv"),
+            mock.patch.object(pa, "PROGRAMADOS_JSONL", self.tmp / "programados.jsonl"),
+            mock.patch.object(pa, "ORIGINALES_JSON", self.tmp / "originales_subidos.json"),
+            # Sin la carpeta creada no hay de dónde ofrecer videos propios: la prueba que los quiere la crea.
+            mock.patch.object(pa, "DIR_LYRIC_VIDEOS", self.tmp / "songs"),
+            mock.patch.object(pa, "DIR_LETRAS_VIEJAS", self.tmp / "Daniel Banariba"),
             mock.patch.object(pa, "render_en_curso", return_value=False),
             mock.patch.object(pa, "analisis_en_curso", return_value=False),
         ]
@@ -439,6 +444,18 @@ class TestAntesDeRenderizar(BaseServicio):
         texto = self.telegram.mensajes[-1]["texto"]
         self.assertIn("No pude devolver Banda - Disco", texto)
         self.assertIn("ya no está en la papelera", texto)
+
+    def test_deshacer_un_album_con_otra_carpeta_en_su_lugar_habla_de_una_carpeta(self):
+        # Defecto: el aviso de los videos propios ("ya hay algo", "un archivo") reemplazó al de los
+        # álbumes, que siempre son carpetas.
+        _, aviso = self.eliminar_desde_la_pregunta()
+
+        self.telegram.apretar(aviso, "↩️ Deshacer")
+        self.servicio.paso()
+        self.lanzador.terminar("restaurar", {"ok": False, "motivo": "ya_existe", "album": "Banda - Disco"})
+        self.servicio.paso()
+
+        self.assertIn("ya hay una carpeta con ese nombre en su lugar", self.telegram.mensajes[-1]["texto"])
 
     def test_si_no_se_puede_eliminar_avisa_que_quedo_en_la_cola(self):
         _, pregunta = self.preguntar_antes_de_renderizar()
@@ -2154,6 +2171,537 @@ class TestPapelera(BaseServicio):
         self.assertIn("/Papelera/a: Permission denied", avisos[0])
 
 
+class TestVideosPropios(BaseServicio):
+    """El servicio pregunta, de a uno, si sube un video propio terminado (lyric video o letra
+    vieja) y, ya procesado por YouTube, lo manda a la papelera 24 h con ↩️ Deshacer."""
+
+    HORA = 3600
+    T0 = 2_000_000_000.0
+    ARCHIVO = "/lyric/songs/anagnorisis/out/anagnorisis.mp4"
+    OTRO = "/lyric/songs/a-una-ninfa/out/a-una-ninfa.mp4"
+    TITULO = "Hollow Kingdom - Anagnorisis"
+    PAPELERA = "/lyric/Papelera/20261201-100000-abc123"
+
+    def setUp(self):
+        super().setUp()
+        pa.DIR_LYRIC_VIDEOS.mkdir()  # con la raíz presente, el servicio ofrece videos propios
+        self.ahora = self.T0
+        self.servicio = self.nuevo_servicio()
+        self.servicio.estado["ultima_apelacion"] = self.ahora  # la corrida diaria no toca
+
+    def candidato(self, archivo=None, titulo=None):
+        return {
+            "ok": True,
+            "archivo": archivo or self.ARCHIVO,
+            "titulo": titulo or self.TITULO,
+            "descripcion": "Lyric Video — Hardcore — Honduras",
+            "tamano": 1_509_494_261,
+            "tipo": "lyric_video",
+        }
+
+    def preguntar_por_original(self, archivo=None, titulo=None):
+        """Lleva la búsqueda del próximo video propio hasta su pregunta."""
+        self.servicio.paso()
+        self.lanzador.terminar("siguiente_original", self.candidato(archivo, titulo))
+        self.servicio.paso()
+        return self.ultima_pregunta()
+
+    def apretar_subir(self, archivo=None):
+        pregunta = self.preguntar_por_original(archivo)
+        self.telegram.apretar(pregunta, "⬆️ Subir")
+        self.servicio.paso()
+        return pregunta
+
+    def subido(self, video_id="VID1", archivo=None):
+        """La subida terminó bien: queda lanzado `programar`."""
+        self.lanzador.terminar(
+            "subir_original", {"ok": True, "video_id": video_id, "titulo": self.TITULO, "archivo": archivo or self.ARCHIVO}
+        )
+        self.servicio.paso()
+
+    def programado(self, video_id="VID1", **extra):
+        self.lanzador.terminar(
+            "programar",
+            {"ok": True, "video_id": video_id, "titulo": self.TITULO, "resumen": f"✓ {self.TITULO}\nSin reclamos: publicado ahora.", **extra},
+        )
+        self.servicio.paso()
+
+    def en_la_papelera(self, archivo=None):
+        archivo = archivo or self.ARCHIVO
+        self.lanzador.terminar(
+            "papelera_original",
+            {"ok": True, "album": Path(archivo).name, "papelera": self.PAPELERA, "original": True},
+        )
+        self.servicio.paso()
+
+    def terminar_el_ultimo(self, comando, resultado):
+        """Termina el último proceso lanzado de ese paso (el de un servicio que se reinició)."""
+        [p for p in self.lanzador.procesos if p.argumentos[0] == comando][-1].salida = resultado
+
+    def hasta_la_papelera(self):
+        self.apretar_subir()
+        self.subido()
+        self.programado()
+        self.en_la_papelera()
+
+    # -- la pregunta ---------------------------------------------------------------
+
+    def test_pregunta_por_un_video_propio_y_no_lo_sube_hasta_que_se_aprieta_subir(self):
+        # Defecto: subir sin preguntar, o preguntar sin título ni tamaño para decidir.
+        pregunta = self.preguntar_por_original()
+        for _ in range(3):
+            self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("siguiente_original"), [["siguiente_original"]])
+        self.assertEqual([etiqueta for etiqueta, _ in pregunta["botones"]], ["⬆️ Subir", "🚫 No subir"])
+        self.assertIn(self.TITULO, pregunta["texto"])
+        self.assertIn("1.5 GB", pregunta["texto"])
+        self.assertEqual(self.lanzador.lanzados("subir_original"), [])
+
+    def test_sin_raiz_de_videos_propios_no_busca_ni_pregunta(self):
+        # Defecto: lanzar un proceso en cada vuelta cuando no hay de dónde sacar videos
+        # (el disco no está o la carpeta no existe).
+        pa.DIR_LYRIC_VIDEOS.rmdir()
+
+        for _ in range(3):
+            self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("siguiente_original"), [])
+
+    def test_sin_videos_propios_espera_una_hora_antes_de_volver_a_mirar(self):
+        # Defecto: lanzar `siguiente_original` en cada vuelta (cada 20 s) cuando ya no queda nada.
+        self.servicio.paso()
+        self.lanzador.terminar("siguiente_original", {"ok": False, "motivo": "sin_originales"})
+        self.servicio.paso()
+        self.ahora += self.HORA - 1
+        self.servicio.paso()
+        self.assertEqual(len(self.lanzador.lanzados("siguiente_original")), 1)
+
+        self.ahora += 1
+        self.servicio.paso()
+
+        self.assertEqual(len(self.lanzador.lanzados("siguiente_original")), 2)
+
+    def test_no_pregunta_por_otro_mientras_hay_uno_abierto_o_en_curso(self):
+        # Defecto: dos preguntas o dos subidas de videos propios a la vez.
+        self.preguntar_por_original()
+        for _ in range(3):
+            self.servicio.paso()
+        self.assertEqual(len(self.lanzador.lanzados("siguiente_original")), 1)
+
+        self.telegram.apretar(self.ultima_pregunta(), "⬆️ Subir")
+        self.servicio.paso()
+        for _ in range(3):
+            self.servicio.paso()
+
+        self.assertEqual(len(self.lanzador.lanzados("siguiente_original")), 1)
+        self.assertEqual(len(self.lanzador.lanzados("subir_original")), 1)
+
+    def test_no_subir_lo_deja_afuera_para_siempre_tambien_despues_de_un_reinicio(self):
+        # Defecto: volver a preguntar por lo que se contestó «No subir», por ejemplo al reiniciar el servicio.
+        pregunta = self.preguntar_por_original()
+
+        self.telegram.apretar(pregunta, "🚫 No subir")
+        self.servicio.paso()
+        self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("subir_original"), [])
+        self.assertEqual(
+            self.lanzador.lanzados("siguiente_original")[-1], ["siguiente_original", f"--excluir={self.ARCHIVO}"]
+        )
+
+        self.servicio = self.nuevo_servicio()
+        self.servicio.paso()
+
+        self.assertEqual(
+            self.lanzador.lanzados("siguiente_original")[-1], ["siguiente_original", f"--excluir={self.ARCHIVO}"]
+        )
+        self.assertEqual(self.lanzador.lanzados("subir_original"), [])
+
+    # -- los álbumes siguen ----------------------------------------------------------
+
+    def test_la_pregunta_de_un_video_propio_no_frena_el_flujo_de_albumes(self):
+        # Defecto: con la pregunta sin contestar, el servicio dejaba de buscar y renderizar álbumes.
+        self.preguntar_por_original()
+        self.album_en_cola("Banda - Disco")
+
+        carpeta, pregunta = self.preguntar_antes_de_renderizar("Banda - Disco")
+        self.telegram.apretar(pregunta, "✅ Renderizar y subir")
+        self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("renderizar"), [["renderizar", "--carpeta", "Banda - Disco"]])
+        self.assertEqual([p["tipo"] for p in self.servicio.estado["preguntas"].values()], ["original"])
+
+    def test_subir_un_video_propio_tampoco_frena_a_los_albumes(self):
+        # Defecto: la subida de un video propio (horas) paraba el flujo de álbumes.
+        self.apretar_subir()
+        self.album_en_cola("Banda - Disco")
+
+        _, pregunta = self.preguntar_antes_de_renderizar("Banda - Disco")
+
+        self.assertIn("✅ Renderizar y subir", [etiqueta for etiqueta, _ in pregunta["botones"]])
+        self.assertEqual(len(self.lanzador.lanzados("subir_original")), 1)
+
+    # -- subir, programar, papelera --------------------------------------------------
+
+    def test_subir_sube_programa_y_solo_con_el_video_procesado_lo_manda_a_la_papelera(self):
+        # Defecto: mover el archivo antes de que YouTube termine de procesarlo deja sin copia
+        # buena si el procesado falla; `programar` es quien espera ese momento.
+        self.apretar_subir()
+        self.assertEqual(self.lanzador.lanzados("subir_original"), [["subir_original", "--archivo", self.ARCHIVO]])
+        self.assertEqual(self.lanzador.lanzados("programar"), [])
+
+        self.subido()
+        for _ in range(3):
+            self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("programar"), [["programar", "--video-id", "VID1", "--esperar"]])
+        self.assertEqual(self.lanzador.lanzados("papelera_original"), [])
+        self.assertIn("Subido como privado", self.telegram.mensajes[-1]["texto"])
+
+        self.programado()
+
+        self.assertEqual(self.lanzador.lanzados("papelera_original"), [["papelera_original", "--archivo", self.ARCHIVO]])
+        self.assertIn("Sin reclamos", self.telegram.mensajes[-1]["texto"])
+
+    def test_con_el_video_en_la_papelera_avisa_con_deshacer_y_pregunta_por_el_siguiente(self):
+        # Defecto: sin el botón no hay vuelta atrás; o quedarse esperando y no ofrecer más videos.
+        self.hasta_la_papelera()
+
+        aviso = self.ultima_pregunta()
+
+        self.assertEqual([etiqueta for etiqueta, _ in aviso["botones"]], ["↩️ Deshacer"])
+        self.assertIn("anagnorisis.mp4", aviso["texto"])
+        self.assertIn("24 h", aviso["texto"])
+        self.assertEqual(len(self.lanzador.lanzados("siguiente_original")), 2)
+        self.assertIsNone(self.servicio.estado["original"])
+
+    def test_deshacer_devuelve_el_video_y_no_promete_preguntar_otra_vez(self):
+        # Defecto: decir «te lo vuelvo a preguntar» de un video que ya está en YouTube.
+        self.hasta_la_papelera()
+
+        self.telegram.apretar(self.ultima_pregunta(), "↩️ Deshacer")
+        self.servicio.paso()
+        self.assertEqual(self.lanzador.lanzados("restaurar"), [["restaurar", "--papelera", self.PAPELERA]])
+        self.lanzador.terminar(
+            "restaurar", {"ok": True, "album": "anagnorisis.mp4", "carpeta": self.ARCHIVO, "original": True}
+        )
+        self.servicio.paso()
+
+        texto = self.telegram.mensajes[-1]["texto"]
+        self.assertIn("Volvió anagnorisis.mp4", texto)
+        self.assertIn("ya está en YouTube", texto)
+        self.assertNotIn("vuelvo a preguntar", texto)
+
+    def test_si_programar_termina_sin_publicar_el_archivo_no_va_a_la_papelera(self):
+        # Defecto: borrar (a las 24 h) el único ejemplar de un video que YouTube rechazó.
+        self.apretar_subir()
+        self.subido()
+
+        self.lanzador.terminar("programar", {"ok": False, "motivo": "fallo", "video_id": "VID1"})
+        self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("papelera_original"), [])
+        self.assertIn("sigue en su lugar", self.telegram.mensajes[-1]["texto"])
+        self.assertIsNone(self.servicio.estado["original"])
+
+    def test_la_pregunta_de_reclamo_de_programar_sigue_y_la_papelera_espera_a_su_respuesta(self):
+        # Defecto: cerrar el flujo en el primer `programar` que no sale ok, o no seguirlo cuando
+        # la respuesta del usuario relanza `programar`.
+        self.apretar_subir()
+        self.subido()
+        self.lanzador.terminar(
+            "programar",
+            {"ok": False, "motivo": "reclamo_desconocido", "detalle": "pagina_rara", "video_id": "VID1", "titulo": self.TITULO},
+        )
+        self.servicio.paso()
+        pregunta = self.ultima_pregunta()
+        self.assertEqual([etiqueta for etiqueta, _ in pregunta["botones"]], ["Sí, tiene reclamo", "No tiene"])
+        self.assertEqual(self.lanzador.lanzados("papelera_original"), [])
+
+        self.telegram.apretar(pregunta, "No tiene")
+        self.servicio.paso()
+        self.assertEqual(self.lanzador.lanzados("programar")[-1], ["programar", "--video-id", "VID1", "--reclamo", "no"])
+        self.programado()
+
+        self.assertEqual(self.lanzador.lanzados("papelera_original"), [["papelera_original", "--archivo", self.ARCHIVO]])
+
+    def test_un_video_con_reclamo_conserva_sus_preguntas_de_impugnar_y_va_a_la_papelera(self):
+        # Defecto: la parte nueva se llevaba por delante las preguntas de reclamos de `programar`.
+        self.apretar_subir()
+        self.subido()
+
+        self.programado(con_reclamo=True, reclamantes=["Sello X"], reclamantes_en_lista_negra=[])
+
+        self.assertIn("impugnar", [p["tipo"] for p in self.servicio.estado["preguntas"].values()])
+        self.assertEqual(self.lanzador.lanzados("papelera_original"), [["papelera_original", "--archivo", self.ARCHIVO]])
+
+    def test_el_programar_de_un_album_no_manda_a_la_papelera_el_video_propio_en_curso(self):
+        # Defecto: tomar cualquier `programar` terminado por el del video propio.
+        self.apretar_subir()
+        self.subido("VIDEO_PROPIO")
+
+        self.servicio.lanzar_paso("programar", "--video-id", "VID_ALBUM", "--esperar")
+        self.terminar_el_ultimo("programar", {"ok": True, "video_id": "VID_ALBUM", "resumen": "✓ Banda - Disco"})
+        self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("papelera_original"), [])
+
+    def programar_termina_sin_copia_en_youtube(self, motivo):
+        pa.anotar_original_subido(self.ARCHIVO, "VID1", self.TITULO, huella={"tamano": 1, "modificado_ns": 1})
+        self.apretar_subir()
+        self.subido()
+        self.lanzador.terminar("programar", {"ok": False, "motivo": motivo, "video_id": "VID1"})
+        self.servicio.paso()
+
+    def test_si_youtube_ya_no_tiene_el_video_propio_lo_vuelve_a_ofrecer(self):
+        # Defecto: sin copia en YouTube, el archivo quedaba fuera de las preguntas para siempre.
+        self.programar_termina_sin_copia_en_youtube("inexistente")
+
+        self.assertTrue(pa.leer_originales_subidos()[self.ARCHIVO].get("reofrecer"))
+        self.assertIn("Te lo vuelvo a ofrecer", self.telegram.mensajes[-1]["texto"])
+        self.assertEqual(self.lanzador.lanzados("papelera_original"), [])
+
+    def test_si_youtube_no_pudo_procesar_el_video_propio_lo_vuelve_a_ofrecer(self):
+        self.programar_termina_sin_copia_en_youtube("fallo")
+
+        self.assertTrue(pa.leer_originales_subidos()[self.ARCHIVO].get("reofrecer"))
+        self.assertIn("Te lo vuelvo a ofrecer", self.telegram.mensajes[-1]["texto"])
+        self.assertEqual(self.lanzador.lanzados("papelera_original"), [])
+
+    def test_si_el_video_propio_cambio_desde_la_subida_dice_por_que_no_lo_aparta(self):
+        # Defecto: el aviso decía el código crudo y no que el archivo es otro render.
+        self.apretar_subir()
+        self.subido()
+        self.programado()
+
+        self.lanzador.terminar("papelera_original", {"ok": False, "motivo": "archivo_cambiado"})
+        self.servicio.paso()
+
+        self.assertIn("cambió desde que lo subí", self.telegram.mensajes[-1]["texto"])
+
+    def test_un_registro_de_originales_ilegible_no_rompe_la_cuenta_del_limite(self):
+        # Defecto: el registro de los videos propios roto hacía caer el manejo del límite de los
+        # álbumes, que antes no dependía de ese archivo.
+        pa.ORIGINALES_JSON.write_text("{", encoding="utf-8")
+
+        self.assertEqual(sp.subidas_recientes(datetime.now().astimezone()), [])
+
+    def test_si_la_papelera_falla_avisa_donde_quedo_y_no_lo_vuelve_a_ofrecer(self):
+        # Defecto: un fallo callado, o frenar para siempre las preguntas por videos propios.
+        self.apretar_subir()
+        self.subido()
+        self.programado()
+
+        self.lanzador.terminar("papelera_original", {"ok": False, "motivo": "archivo_no_existe"})
+        self.servicio.paso()
+
+        self.assertIn("No pude pasar anagnorisis.mp4 a la papelera", self.telegram.mensajes[-1]["texto"])
+        self.assertIsNone(self.servicio.estado["original"])
+        self.assertEqual(len(self.lanzador.lanzados("siguiente_original")), 2)
+
+    def test_si_la_subida_falla_avisa_y_lo_vuelve_a_preguntar_mas_tarde_sin_reintentar_en_cada_vuelta(self):
+        # Defecto: relanzar la subida en cada vuelta mientras falla (sin credenciales, sin red).
+        self.apretar_subir()
+
+        self.lanzador.terminar("subir_original", {"ok": False, "motivo": "sin_credenciales"})
+        self.servicio.paso()
+        for _ in range(3):
+            self.servicio.paso()
+
+        self.assertIn("No pude subir anagnorisis.mp4", self.telegram.mensajes[-1]["texto"])
+        self.assertIn(sp.MOTIVOS_SUBIDA["sin_credenciales"], self.telegram.mensajes[-1]["texto"])
+        self.assertEqual(len(self.lanzador.lanzados("subir_original")), 1)
+        self.assertEqual(len(self.lanzador.lanzados("siguiente_original")), 1)
+        self.ahora += sp.REINTENTO_S
+        self.servicio.paso()
+        self.assertEqual(len(self.lanzador.lanzados("siguiente_original")), 2)
+
+    def test_si_no_puede_devolver_un_video_propio_dice_por_que(self):
+        # Defecto: el aviso decía el código crudo, o hablaba de una «carpeta» siendo un archivo.
+        self.hasta_la_papelera()
+
+        for motivo, esperado in (
+            ("ya_existe", "ya hay un archivo con ese nombre en su lugar"),
+            ("carpeta_fuera_de_raiz", "su lugar de antes ya no es una carpeta mía"),
+        ):
+            self.telegram.apretar(self.ultima_pregunta(), "↩️ Deshacer")
+            self.servicio.paso()
+            self.lanzador.terminar(
+                "restaurar", {"ok": False, "motivo": motivo, "album": "anagnorisis.mp4", "original": True}
+            )
+            self.servicio.paso()
+            self.assertIn(esperado, self.telegram.mensajes[-1]["texto"], motivo)
+            self.servicio.preguntar("deshacer", "🗑 Pasé anagnorisis.mp4", papelera=self.PAPELERA, album="a")
+
+    # -- reinicio --------------------------------------------------------------------
+
+    def test_un_reinicio_a_mitad_de_la_subida_la_relanza_y_no_duplica_programar(self):
+        # Defecto: perder el video en curso (y con él las preguntas siguientes), o lanzar dos
+        # `programar` del mismo video cuando la subida ya había quedado registrada.
+        self.apretar_subir()
+        pa.guardar_pendientes([{"video_id": "VID1", "titulo": self.TITULO, "album": None, "subido_en": "x"}])
+
+        self.servicio = self.nuevo_servicio()
+        self.servicio.paso()
+        self.assertEqual(len(self.lanzador.lanzados("subir_original")), 2)
+        # `iniciar` ya relanzó `programar` por el pendiente: el resultado de la subida no suma otro.
+        self.terminar_el_ultimo(
+            "subir_original", {"ok": True, "video_id": "VID1", "titulo": self.TITULO, "ya_subido": True}
+        )
+        self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("programar"), [["programar", "--video-id", "VID1", "--esperar"]])
+        self.assertEqual(self.servicio.estado["original"]["paso"], "programar")
+
+    def test_un_reinicio_con_programar_en_marcha_lo_manda_a_la_papelera_al_terminar(self):
+        # Defecto: el servicio nuevo no sabía que ese video era propio y el archivo quedaba sin mover.
+        self.apretar_subir()
+        self.subido()
+        pa.guardar_pendientes([{"video_id": "VID1", "titulo": self.TITULO, "album": None, "subido_en": "x"}])
+
+        self.lanzador = LanzadorFalso()
+        self.servicio = self.nuevo_servicio()
+        self.servicio.paso()
+        self.assertEqual(self.lanzador.lanzados("programar"), [["programar", "--video-id", "VID1", "--esperar"]])
+        self.programado()
+
+        self.assertEqual(self.lanzador.lanzados("papelera_original"), [["papelera_original", "--archivo", self.ARCHIVO]])
+
+    def test_un_reinicio_con_el_video_ya_programado_y_el_resultado_perdido_lo_manda_a_la_papelera(self):
+        # Defecto: `programar` terminó y el servicio murió antes de leerlo: ya no hay pendiente
+        # que relance nada y el flujo de videos propios quedaba trabado para siempre.
+        self.apretar_subir()
+        self.subido()
+        pa.PROGRAMADOS_JSONL.write_text(
+            '{"video_id": "VID1", "titulo": "x", "publica_en": "2026-12-01T10:00:00-06:00"}\n', encoding="utf-8"
+        )
+
+        self.lanzador = LanzadorFalso()
+        self.servicio = self.nuevo_servicio()
+        self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("programar"), [])
+        self.assertEqual(self.lanzador.lanzados("papelera_original"), [["papelera_original", "--archivo", self.ARCHIVO]])
+
+    def test_un_reinicio_sin_rastro_del_video_no_lo_manda_a_la_papelera(self):
+        # Defecto: apartar un archivo cuando no se sabe si YouTube llegó a tener el video.
+        self.apretar_subir()
+        self.subido()
+
+        self.lanzador = LanzadorFalso()
+        self.servicio = self.nuevo_servicio()
+        self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("papelera_original"), [])
+        self.assertIn("sigue en su lugar", self.telegram.mensajes[-1]["texto"])
+        self.assertIsNone(self.servicio.estado["original"])
+
+    def test_un_reinicio_con_el_video_en_la_papelera_relanza_el_paso_para_dar_el_aviso(self):
+        # Defecto: el video ya estaba apartado pero el aviso con ↩️ Deshacer nunca salía.
+        self.apretar_subir()
+        self.subido()
+        self.programado()
+
+        self.lanzador = LanzadorFalso()
+        self.servicio = self.nuevo_servicio()
+        self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("papelera_original"), [["papelera_original", "--archivo", self.ARCHIVO]])
+
+    # -- límite diario de subidas ------------------------------------------------------
+
+    def subida_propia(self, hace_s, archivo="/lyric/songs/vieja/out/vieja.mp4"):
+        """Un video propio que se subió hace `hace_s` segundos, anotado como lo hace `subir_original`."""
+        pa.anotar_original_subido(
+            archivo, f"P{hace_s}", "Vieja", subido_en=datetime.fromtimestamp(self.ahora - hace_s).astimezone()
+        )
+
+    def subida_de_album(self, hace_s):
+        fecha = datetime.fromtimestamp(self.ahora - hace_s).astimezone().isoformat(timespec="seconds")
+        with open(pa.REGISTRO_PUBLICADOS, "a", encoding="utf-8") as archivo:
+            archivo.write(f"banda {hace_s}|disco\tBanda {hace_s} - Disco\tsubir\tV{hace_s}\t{fecha}\n")
+
+    def album_al_limite(self, nombre="Banda - Disco"):
+        carpeta, mensaje = self.pedir_aprobacion(nombre)
+        self.telegram.apretar(mensaje, "✅ Subir")
+        self.servicio.paso()
+        self.lanzador.terminar("subir", {"ok": False, "motivo": "limite_canal"})
+        self.servicio.paso()
+        return carpeta
+
+    def test_las_subidas_propias_cuentan_para_saber_cuando_se_libera_el_limite_diario(self):
+        # Defecto: ignorar las subidas propias hace calcular el reintento con otra subida que la
+        # más vieja de las últimas 24 h, y el reintento llega antes de tiempo (o tarde).
+        self.subida_propia(20 * self.HORA)
+        self.subida_de_album(10 * self.HORA)
+
+        self.album_al_limite()
+
+        aviso = self.telegram.mensajes[-1]["texto"]
+        libre = self.T0 + 4 * self.HORA + sp.MARGEN_LIMITE_S
+        self.assertIn("2 en 24 h", aviso)
+        self.assertIn(time.strftime("%H:%M", time.localtime(libre)), aviso)
+
+    def test_no_sube_un_video_propio_mientras_el_canal_esta_en_el_limite(self):
+        # Defecto: la subida propia chocaría con el límite que el álbum ya encontró, y suma un
+        # intento fallido más a las 24 h.
+        self.subida_propia(20 * self.HORA)
+        carpeta = self.album_al_limite()
+        self.telegram.apretar(self.preguntar_por_original(), "⬆️ Subir")
+        self.servicio.paso()
+        self.assertEqual(self.lanzador.lanzados("subir_original"), [])
+
+        self.ahora += 4 * self.HORA + sp.MARGEN_LIMITE_S
+        self.servicio.paso()
+        self.assertEqual(len(self.lanzador.lanzados("subir")), 2)  # el reintento del álbum
+        self.assertEqual(self.lanzador.lanzados("subir_original"), [])
+
+        shutil.rmtree(carpeta)
+        self.lanzador.terminar(
+            "subir", {"ok": True, "video_id": "VIDA", "titulo": "Banda - Disco", "carpeta_borrada": True}
+        )
+        self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("subir_original"), [["subir_original", "--archivo", self.ARCHIVO]])
+
+    def test_si_la_subida_propia_choca_con_el_limite_espera_y_se_reintenta_sola(self):
+        # Defecto: preguntar «¿Reintento?», relanzar en cada vuelta, o reintentar con `subir
+        # --carpeta <archivo>`, el paso de los álbumes.
+        self.subida_propia(20 * self.HORA)
+        self.apretar_subir()
+        self.lanzador.terminar("subir_original", {"ok": False, "motivo": "limite_canal"})
+        self.servicio.paso()
+        self.album_en_cola("Banda - Disco")
+        self.servicio.paso()
+
+        aviso = self.telegram.mensajes[-1]["texto"]
+        libre = self.T0 + 4 * self.HORA + sp.MARGEN_LIMITE_S
+        self.assertIn("límite de subidas", aviso)
+        self.assertIn(self.TITULO, aviso)
+        self.assertIn("1 en 24 h", aviso)
+        self.assertIn(time.strftime("%H:%M", time.localtime(libre)), aviso)
+        # Mientras espera, los álbumes tampoco suben: chocarían con el mismo límite.
+        self.assertEqual(self.lanzador.lanzados("buscar"), [])
+
+        self.servicio = self.nuevo_servicio()  # la espera sobrevive a un reinicio
+        self.ahora = libre - 1
+        self.servicio.paso()
+        self.assertEqual(len(self.lanzador.lanzados("subir_original")), 1)
+        self.ahora = libre
+        self.servicio.paso()
+        self.assertEqual(
+            self.lanzador.lanzados("subir_original"), [["subir_original", "--archivo", self.ARCHIVO]] * 2
+        )
+        self.assertEqual(self.lanzador.lanzados("subir"), [])
+
+        self.terminar_el_ultimo("subir_original", {"ok": True, "video_id": "VID1", "titulo": self.TITULO})
+        self.servicio.paso()
+        self.assertIsNone(self.servicio.estado["limite_canal"])
+        self.assertEqual(self.lanzador.lanzados("programar"), [["programar", "--video-id", "VID1", "--esperar"]])
+        self.assertEqual(len(self.lanzador.lanzados("buscar")), 1)  # los álbumes siguen
+
+
 class TestApelaciones(BaseServicio):
     DIA = sp.INTERVALO_APELACIONES_S
 
@@ -2827,6 +3375,37 @@ class TestTiempoMaximo(BaseServicio):
         self.assertEqual(
             self.lanzador.lanzados("programar"), [["programar", "--video-id", "VID1", "--esperar"]]
         )
+
+    def test_siguiente_original_colgado_se_corta_y_se_vuelve_a_buscar_pasada_la_pausa(self):
+        # Defecto: una búsqueda de videos propios colgada (un disco que no responde) frenaba para
+        # siempre las preguntas por videos propios, o se relanzaba en cada vuelta.
+        pa.DIR_LYRIC_VIDEOS.mkdir()
+        proceso = self.paso_lanzado("siguiente_original")
+
+        self.correr(sp.limite_del_paso("siguiente_original") + 1)
+
+        self.assertIsNotNone(proceso.popen.poll())
+        self.assertEqual(self.servicio.tareas, [])
+        self.assertIn("No pude buscar un video tuyo", self.telegram.mensajes[-1]["texto"])
+        self.servicio.lanzar = self.lanzador
+        self.servicio.paso()
+        self.assertEqual(self.lanzador.lanzados("siguiente_original"), [])
+        self.ahora += sp.INTERVALO_ORIGINALES_S + 1
+        self.servicio.paso()
+        self.assertEqual(self.lanzador.lanzados("siguiente_original"), [["siguiente_original"]])
+
+    def test_subir_original_aguanta_horas_y_no_se_corta_solo_se_avisa(self):
+        # Defecto: cortar a los 30 min la subida de un video de más de un giga la dejaba a medias.
+        proceso = self.paso_lanzado("subir_original", "--archivo", "/lyric/songs/a/out/a.mp4")
+
+        self.correr(sp.limite_del_paso("verificar") + 1)
+        self.assertIsNone(proceso.popen.poll())
+        self.assertEqual(self.telegram.mensajes, [])
+
+        self.correr(sp.limite_del_paso("subir_original") + 1)
+        self.assertIsNone(proceso.popen.poll())
+        self.assertEqual(len(self.telegram.mensajes), 1)
+        self.assertIn("subir_original", self.telegram.mensajes[0]["texto"])
 
     def test_cortar_mata_tambien_a_los_hijos_del_paso(self):
         self.guion = (

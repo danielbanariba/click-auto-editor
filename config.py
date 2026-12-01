@@ -91,6 +91,13 @@ DIRS_ORIGEN_RENDER = (DIR_AUDIO_SCRIPTS, DIR_ALBUM, DIR_EP)
 # Álbumes que el usuario mandó a censurar con el botón «🔞 Censurar»: esperan ahí el análisis de
 # la portada y su aprobación. No es un origen de render: `buscar` no la mira.
 DIR_CENSURA = BASE_DIR / "Censura"
+# Los videos propios que el servicio ofrece subir por Telegram (no son álbumes ni pasan por el
+# render). Cada canción de DIR_LYRIC_VIDEOS tiene su video final en `<slug>/out/<slug>.mp4` y su
+# título y descripción en `<slug>/work/youtube-description.txt`; DIR_LETRAS_VIEJAS tiene los
+# `* (Letra).mp4` sueltos. Los conciertos (`Videos/Conciertos`, arsenal-media) no se ofrecen: no
+# tienen que ver con el canal. La papelera de cada raíz es `Papelera/` al lado de ella.
+DIR_LYRIC_VIDEOS = Path.home() / "lyric-videos" / "songs"
+DIR_LETRAS_VIEJAS = Path.home() / "Downloads" / "DIsco Duro de 500GB" / "Daniel Banariba"
 # El modelo de visión (Ollama, local) que dice dónde tapar la portada de un álbum.
 MODELO_CENSURA = "qwen3.6:27b"
 # Cada caja crece esta fracción de su ancho a cada lado y de su alto arriba y abajo: con 0.5 mide

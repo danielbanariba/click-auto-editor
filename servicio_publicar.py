@@ -13,6 +13,9 @@ Corre siempre en segundo plano (systemd/publicar-albumes.service):
    Si el video tiene reclamo y ninguno es de la lista negra, pregunta si lo impugna.
 6. Una vez por día apela en hebreo la restricción de edad y los anuncios limitados de los
    videos del canal, sin preguntar, y después avisa qué mandó.
+7. Aparte de los álbumes, de a una pregunta por vez, ofrece subir un video propio terminado (lyric
+   video o letra vieja). Con Subir lo sube, lo programa como un álbum y, ya procesado por YouTube,
+   lo pasa 24 h a la papelera; con «No subir» no vuelve a preguntar por él. No frena a los álbumes.
 
 Cada paso lo hace pipeline_agente.py en un proceso aparte. Las preguntas
 abiertas y los álbumes rechazados viven en data/agente/servicio.json, así un
@@ -59,11 +62,23 @@ INTENTOS_AVISO = 5
 INTERVALO_APELACIONES_S = 24 * 3600
 # Cada cuánto se lanza `vaciar_papelera`, que borra lo que `eliminar` apartó hace más de 24 h.
 INTERVALO_PAPELERA_S = 3600
+# Sin videos propios para ofrecer (o con un fallo al buscarlos), se vuelve a mirar pasado este tiempo.
+INTERVALO_ORIGINALES_S = 3600
 # Por qué no se pudo devolver un álbum de la papelera (`restaurar`).
 MOTIVOS_RESTAURAR = {
     "ya_no_esta": "ya no está en la papelera (se vacía a las 24 h)",
     "ya_existe": "ya hay una carpeta con ese nombre en su lugar y no la piso; sigue en la papelera",
+    "carpeta_fuera_de_raiz": "su lugar de antes ya no es una carpeta mía; sigue en la papelera",
     "no_se_pudo_mover": "no se pudo mover; sigue en la papelera",
+}
+# Por qué `papelera_original` no apartó un video propio, cuando el código solo no se entiende.
+MOTIVOS_PAPELERA_ORIGINAL = {
+    "archivo_cambiado": "cambió desde que lo subí, ¿lo volviste a renderizar?; en YouTube quedó la versión anterior",
+}
+# Lo mismo para un video propio (`papelera_original`): es un archivo, no una carpeta.
+MOTIVOS_RESTAURAR_ORIGINAL = {
+    **MOTIVOS_RESTAURAR,
+    "ya_existe": "ya hay un archivo con ese nombre en su lugar y no lo piso; sigue en la papelera",
 }
 # Cuántos álbumes apartados (ya publicados o de la lista negra) lista un aviso; del resto, cuántos más.
 MAX_APARTADOS_EN_AVISO = 10
@@ -135,9 +150,13 @@ BOTONES = {
     "impugnar_ventana": [[("🖥 Impugnar con ventana", "impugnar_ventana")]],
     # El aviso de un álbum eliminado: hasta que se vacía la papelera, lo devuelve a su carpeta.
     "deshacer": [[("↩️ Deshacer", "deshacer")]],
+    # Un video propio terminado (lyric video o letra vieja): subirlo o no preguntar más por él.
+    "original": [[("⬆️ Subir", "subir_original"), ("🚫 No subir", "descartar_original")]],
 }
 AVISO_BOTON = {
     "deshacer": "Lo devuelvo a su carpeta…",
+    "subir_original": "Lo subo…",
+    "descartar_original": "No te lo vuelvo a preguntar",
     "renderizar": "Lo renderizo y lo subo",
     "a_la_lista": "Va a la lista",
     "renderizar_lista": "Renderizo la lista",
@@ -177,6 +196,7 @@ LIMITE_PASO_S = 30 * 60  # verificar, eliminar y cualquier paso que no esté aba
 LIMITES_PASO_S = {
     "renderizar": pa.ESPERA_RENDER_MAX_S,
     "subir": 4 * 3600,
+    "subir_original": 4 * 3600,  # un video de más de un giga: no se corta, solo se avisa
     "programar": 8 * 3600,  # espera el procesado de YouTube y el margen del reclamo
     "apelar": 90 * 60,  # tiene el candado de Studio: colgado, frenaría a `programar`
     "seguir_impugnaciones": 45 * 60,  # también; corta solo a los 30 min y sigue al otro día
@@ -195,6 +215,7 @@ LIMITES_PASO_S = {
 # del álbum.
 PASOS_CORTABLES = (
     "buscar", "verificar", "programar", "apelar", "seguir_impugnaciones", "mapear_canal", "censurar",
+    "siguiente_original",
 )
 # Lo que se le dice al usuario cuando el análisis de una portada o su Aceptar fallan; el resto
 # muestra el detalle que trae el paso.
@@ -218,6 +239,7 @@ MOTIVOS_SUBIDA = {
     "sin_credenciales": "no hay credenciales con cuota",
     "sin_conexion": "no hay conexión a internet",
     "sin_metadata": "no se pudo armar la descripción",
+    "no_es_candidato": "ya no es un video de los que ofrezco (¿lo moviste, o le falta la descripción?)",
 }
 MOTIVOS_MONETIZACION = {
     "cuestionario_ya_enviado": (
@@ -500,18 +522,32 @@ def lista_con_tope(lineas):
 
 
 def subidas_recientes(ahora):
-    """Momentos de las subidas del registro de publicados en las últimas 24 horas, en orden."""
+    """Momentos de las subidas de las últimas 24 horas, en orden: las del registro de publicados
+    (álbumes) y las de los videos propios, que YouTube cuenta igual en el límite del canal."""
+    fechas = [
+        fila["fecha"] for fila in registro_publicados.leer(pa.REGISTRO_PUBLICADOS).filas
+        if fila["origen"] == "subir"
+    ]
+    try:
+        fechas += [subido.get("subido_en") for subido in pa.leer_originales_subidos().values()]
+    except pa.RegistroOriginalesIlegible as exc:
+        # El límite de los álbumes no puede caer por el registro de los videos propios.
+        log.warning("No pude leer las subidas de videos propios para el límite: %s", exc)
     momentos = []
-    for fila in registro_publicados.leer(pa.REGISTRO_PUBLICADOS).filas:
-        if fila["origen"] != "subir":
-            continue
+    for fecha in fechas:
         try:
-            momento = datetime.fromisoformat(fila["fecha"]).timestamp()
-        except ValueError:
+            momento = datetime.fromisoformat(fecha).timestamp()
+        except (TypeError, ValueError):
             continue
         if ahora - VENTANA_LIMITE_S < momento <= ahora:
             momentos.append(momento)
     return sorted(momentos)
+
+
+def tamano_legible(bytes_):
+    if not bytes_:
+        return "tamaño desconocido"
+    return f"{bytes_ / 1e9:.1f} GB" if bytes_ >= 1e9 else f"{bytes_ / 1e6:.0f} MB"
 
 
 def carpetas_de_origen():
@@ -546,12 +582,16 @@ class Servicio:
         # paso es lo que les toca: a_censura (apartarlo), censurar (analizar, cuando la GPU esté
         # libre), pregunta (esperan la respuesta), aceptar_censura o eliminar.
         # limite_canal: la subida que chocó con el límite diario de YouTube y espera para
-        # reintentarse sola: {"carpeta", "hasta"}, con hasta en hora de pared.
+        # reintentarse sola: {"carpeta", "hasta"}, con hasta en hora de pared. La de un video propio
+        # lleva además "original": True y "carpeta" es su archivo.
+        # originales_descartados: los videos propios (archivos) a los que se contestó «No subir».
+        # original: el video propio que se está subiendo: {"archivo", "titulo", "paso", "video_id"};
+        # paso es subir, programar (espera el procesado de YouTube) o papelera. Hay uno solo a la vez.
         self.estado = {
             "offset": 0, "preguntas": {}, "rechazados": [], "subidos": [], "aceptados": [],
             "aleatorio": False, "modo_lista": False, "lista": [], "despues_de_lista": None,
             "lote_impugnar": None, "avisos_pendientes": [], "ventanas_en_curso": [], "censura": {},
-            "limite_canal": None,
+            "limite_canal": None, "originales_descartados": [], "original": None,
         }
         self.tareas = []
         self.inicios = {}  # proceso -> momento en que se lanzó
@@ -563,6 +603,8 @@ class Servicio:
         # nombra el id.
         self.titulos_por_borrar = {}
         self.album_pausado_hasta = 0.0
+        # Hora de pared hasta la que no se busca otro video propio para ofrecer.
+        self.original_pausado_hasta = 0.0
         # Álbum cuyo render se lanzó durante una subida: al terminar no se verifica enseguida.
         self.render_adelantado = None
         self.avisos = set()
@@ -622,6 +664,7 @@ class Servicio:
         self.enviar_preguntas()
         self.enviar_avisos_pendientes()
         self.avanzar_album()
+        self.avanzar_original()
         self.atender_telegram()
 
     def lanzar_paso(self, *argumentos):
@@ -802,6 +845,10 @@ class Servicio:
             )
 
     def reintentar_tras_el_limite(self):
+        if self.estado["limite_canal"].get("original"):
+            # La espera es de un video propio: `avanzar_original` lo relanza (y limpia la espera
+            # cuando entra); `subir --carpeta` no sabe subir un archivo.
+            return
         carpeta = self.estado["limite_canal"]["carpeta"]
         # Si el servicio se cortó durante el reintento, el video pudo quedar subido.
         if self.ya_subido(Path(carpeta).name):
@@ -826,6 +873,189 @@ class Servicio:
                 self.render_adelantado = nombre
                 self.lanzar_paso("renderizar", "--carpeta", nombre)
                 return
+
+    # -- videos propios -------------------------------------------------------
+
+    def originales_activos(self):
+        """Hay de dónde ofrecer videos propios: alguna de sus carpetas existe en este momento."""
+        return any(Path(raiz).is_dir() for raiz in pa.raices_de_originales())
+
+    def hay_paso(self, nombre, video_id=None):
+        """Si corre un paso con ese nombre (y, si se pide, ese `--video-id`)."""
+        return any(
+            argumentos[0] == nombre and (video_id is None or valor(argumentos, "--video-id") == video_id)
+            for argumentos, _ in self.tareas
+        )
+
+    def avanzar_original(self):
+        """Un solo video propio a la vez: busca el próximo para ofrecer cuando no hay pregunta ni
+        subida en curso, o sigue la subida en curso en el paso donde quedó. No frena a los álbumes."""
+        original = self.estado["original"]
+        if original:
+            self.seguir_original(original)
+            return
+        if not self.originales_activos() or self.ahora() < self.original_pausado_hasta:
+            return
+        if any(p["tipo"] == "original" for p in self.estado["preguntas"].values()):
+            return
+        if self.hay_paso("siguiente_original"):
+            return
+        self.lanzar_paso("siguiente_original", *[f"--excluir={a}" for a in self.estado["originales_descartados"]])
+
+    def seguir_original(self, original):
+        paso, archivo = original["paso"], original["archivo"]
+        if paso == "subir":
+            if self.hay_paso("subir_original"):
+                return
+            espera = self.estado["limite_canal"]
+            # Con el límite diario alcanzado no se sube: el reintento propio espera a su hora.
+            if espera and not (espera.get("original") and self.ahora() >= espera["hasta"]):
+                return
+            self.lanzar_paso("subir_original", "--archivo", archivo)
+        elif paso == "papelera":
+            if not self.hay_paso("papelera_original"):
+                self.lanzar_paso("papelera_original", "--archivo", archivo)
+        else:
+            self.retomar_programar_original(original)
+
+    def retomar_programar_original(self, original):
+        """El video propio espera a `programar`. Si el servicio se reinició justo cuando `programar`
+        terminaba, su resultado se perdió y nada lo relanza (ya no está en pendientes): si quedó
+        programado va a la papelera; si no hay rastro, el archivo se queda donde está."""
+        video_id = original["video_id"]
+        if (
+            self.hay_paso("programar", video_id=video_id)
+            or any(a[0] == "programar" and valor(a, "--video-id") == video_id for _, a in self.reintentos)
+            or any(p.get("video_id") == video_id for p in self.estado["preguntas"].values())
+            or pa.buscar_pendiente(video_id)
+        ):
+            return
+        if pa.video_programado(video_id):
+            self.mandar_original_a_la_papelera(video_id)
+        else:
+            self.cerrar_original(video_id, "no sé en qué quedó el video en YouTube")
+
+    def mandar_original_a_la_papelera(self, video_id):
+        """`programar` terminó bien, o sea que YouTube ya procesó el video: el archivo pasa a la papelera."""
+        original = self.estado["original"]
+        if not original or original.get("video_id") != video_id:
+            return
+        original["paso"] = "papelera"
+        self.guardar()
+        self.lanzar_paso("papelera_original", "--archivo", original["archivo"])
+
+    def cerrar_original(self, video_id, razon, reofrecer=False):
+        """El video propio no llegó a publicarse: el archivo se queda en su lugar y se sigue con otro.
+
+        Con `reofrecer` (YouTube no tiene una copia usable) se lo puede volver a ofrecer más adelante.
+        """
+        original = self.estado["original"]
+        if not original or original.get("video_id") != video_id:
+            return
+        self.estado["original"] = None
+        self.guardar()
+        texto = (
+            f"📁 {Path(original['archivo']).name} sigue en su lugar: no lo mandé a la papelera "
+            f"porque {razon}."
+        )
+        if reofrecer:
+            try:
+                pa.reofrecer_original(original["archivo"])
+                texto += " Te lo vuelvo a ofrecer más adelante."
+            except (OSError, pa.RegistroOriginalesIlegible) as exc:
+                log.warning("No pude marcar %s para volver a ofrecerlo: %s", original["archivo"], exc)
+        self.avisar(texto)
+
+    def texto_de_original(self, candidato):
+        tipo = {"lyric_video": "Lyric video terminado", "letra_vieja": "Letra vieja"}.get(
+            candidato.get("tipo"), "Video tuyo"
+        )
+        texto = (
+            f"🎬 ¿Subo este video tuyo?\n\n{candidato['titulo']}\n"
+            f"{tipo} · {Path(candidato['archivo']).name} · {tamano_legible(candidato.get('tamano'))}"
+        )
+        descripcion = (candidato.get("descripcion") or "").strip()
+        if descripcion:
+            texto += f"\n\n{descripcion[:300]}{'…' if len(descripcion) > 300 else ''}"
+        return (
+            f"{texto}\n\nSe sube como privado y se programa como un álbum. Cuando YouTube termine de "
+            "procesarlo, el archivo pasa 24 h a la papelera (↩️ Deshacer lo devuelve)."
+        )
+
+    def tras_siguiente_original(self, resultado, argumentos):
+        if resultado.get("ok"):
+            self.preguntar(
+                "original", self.texto_de_original(resultado),
+                archivo=resultado["archivo"], titulo=resultado["titulo"],
+            )
+            return
+        self.original_pausado_hasta = self.ahora() + INTERVALO_ORIGINALES_S
+        motivo = resultado.get("motivo")
+        if motivo == "sin_originales":
+            return
+        texto = f"⚠️ No pude buscar un video tuyo para ofrecerte ({motivo}). Reintento en 1 h."
+        if resultado.get("log"):
+            texto += f"\nLog: {resultado['log']}"
+        self.avisar_una_vez(f"siguiente_original_{motivo}", texto)
+
+    def tras_subir_original(self, resultado, argumentos):
+        archivo = valor(argumentos, "--archivo")
+        original = self.estado["original"]
+        if not original or original["archivo"] != archivo:
+            log.warning("Terminó la subida de %s, que ya no está en curso", archivo)
+            return
+        nombre = Path(archivo).name
+        motivo = resultado.get("motivo")
+        espera = self.estado["limite_canal"]
+        if espera and espera.get("original") and espera["carpeta"] == archivo and motivo != "limite_canal":
+            self.estado["limite_canal"] = None
+            self.guardar()
+        if resultado.get("ok"):
+            video_id = resultado["video_id"]
+            titulo = resultado.get("titulo") or original["titulo"]
+            original.update(paso="programar", video_id=video_id, titulo=titulo)
+            self.guardar()
+            self.avisar(
+                f"⏫ Subido como privado: {titulo}\n"
+                "Espero que YouTube lo procese, reviso reclamos, activo la monetización y te aviso "
+                f"cuándo sale. Cuando termine, {nombre} pasa 24 h a la papelera."
+            )
+            # Tras un reinicio, `iniciar` ya pudo haber relanzado `programar` por su pendiente.
+            if not self.hay_paso("programar", video_id=video_id):
+                self.lanzar_paso("programar", "--video-id", video_id, "--esperar")
+            return
+        if motivo == "limite_canal":
+            self.esperar_el_limite(archivo, original=True)
+            return
+        # No se descarta: se vuelve a preguntar más tarde, no en cada vuelta.
+        self.estado["original"] = None
+        self.guardar()
+        self.original_pausado_hasta = self.ahora() + REINTENTO_S
+        explicacion = MOTIVOS_SUBIDA.get(motivo) or resultado.get("detalle") or motivo
+        self.avisar(
+            f"❌ No pude subir {nombre}: {explicacion}. Si sigue en su carpeta, te lo vuelvo a "
+            f"preguntar en {duracion_legible(REINTENTO_S)}."
+        )
+
+    def tras_papelera_original(self, resultado, argumentos):
+        archivo = valor(argumentos, "--archivo")
+        nombre = Path(archivo).name
+        original = self.estado["original"]
+        if original and original["archivo"] == archivo:
+            self.estado["original"] = None
+            self.guardar()
+        if resultado.get("ok"):
+            self.preguntar(
+                "deshacer",
+                f"🗑 Pasé {nombre} a la papelera: ya está en YouTube, y esa copia es la que queda.\n\n"
+                "Queda 24 h en la papelera: ↩️ Deshacer lo devuelve a su carpeta.",
+                papelera=resultado["papelera"],
+                album=nombre,
+            )
+            return
+        motivo = resultado.get("motivo")
+        razon = MOTIVOS_PAPELERA_ORIGINAL.get(motivo) or resultado.get("detalle") or motivo
+        self.avisar(f"❌ No pude pasar {nombre} a la papelera ({razon}). Sigue donde estaba.")
 
     # -- resultados de cada paso -------------------------------------------
 
@@ -1039,10 +1269,11 @@ class Servicio:
             self.lanzar_paso("programar", "--video-id", subido["video_id"], "--esperar")
         return True
 
-    def esperar_el_limite(self, carpeta):
+    def esperar_el_limite(self, carpeta, original=False):
         """La subida chocó con el límite diario de YouTube: no se pregunta, porque cada intento
         fallaría igual, y se reintenta sola. El primer reintento es cuando la subida más vieja
-        de las últimas 24 h las cumple; los que siguen, cada hora."""
+        de las últimas 24 h las cumple; los que siguen, cada hora. `original`: la subida es la de
+        un video propio y `carpeta` es su archivo."""
         album = Path(carpeta).name
         ahora = self.ahora()
         espera = self.estado["limite_canal"]
@@ -1050,6 +1281,9 @@ class Servicio:
             # El reintento chocó otra vez: el aviso ya salió.
             espera["hasta"] = ahora + REINTENTO_LIMITE_S
             self.guardar()
+            return
+        if espera and original:
+            # Ya hay una espera (la de un álbum): la subida propia se relanza cuando termine.
             return
         if espera:
             # Otro álbum (un «✅ Subir» tocado durante la espera): la espera sigue con el primero.
@@ -1061,11 +1295,16 @@ class Servicio:
         subidas = subidas_recientes(ahora)
         hasta = subidas[0] + VENTANA_LIMITE_S + MARGEN_LIMITE_S if subidas else ahora + REINTENTO_LIMITE_S
         self.estado["limite_canal"] = {"carpeta": carpeta, "hasta": hasta}
+        if original:
+            self.estado["limite_canal"]["original"] = True
         self.guardar()
         cuantas = f" ({len(subidas)} en 24 h)" if subidas else ""
+        quien = (
+            f"«{self.estado['original']['titulo']}» espera"
+            if original else f"{album} espera en {Path(carpeta).parent.name}/"
+        )
         self.avisar(
-            f"⏸ Llegué al límite de subidas de YouTube{cuantas}. {album} espera en "
-            f"{Path(carpeta).parent.name}/ y lo reintento solo a las "
+            f"⏸ Llegué al límite de subidas de YouTube{cuantas}. {quien} y lo reintento solo a las "
             f"{time.strftime('%H:%M', time.localtime(hasta))}; si no entra, cada hora. "
             "Mientras tanto no subo otro."
         )
@@ -1225,13 +1464,21 @@ class Servicio:
     def tras_restaurar(self, resultado, argumentos):
         album = resultado.get("album") or Path(valor(argumentos, "--papelera")).name
         if resultado.get("ok"):
+            if resultado.get("original"):
+                # Ya está en YouTube: preguntar otra vez subiría un duplicado.
+                self.avisar(
+                    f"↩️ Volvió {album} a {Path(resultado['carpeta']).parent.name}/: ya está en "
+                    "YouTube y no te lo vuelvo a ofrecer."
+                )
+                return
             self.avisar(
                 f"↩️ Volvió {album} a {Path(resultado['carpeta']).parent.name}/. "
                 "Te lo vuelvo a preguntar cuando le toque."
             )
             return
         motivo = resultado.get("motivo")
-        self.avisar(f"❌ No pude devolver {album}: {MOTIVOS_RESTAURAR.get(motivo, motivo)}.")
+        motivos = MOTIVOS_RESTAURAR_ORIGINAL if resultado.get("original") else MOTIVOS_RESTAURAR
+        self.avisar(f"❌ No pude devolver {album}: {motivos.get(motivo, motivo)}.")
 
     def tras_programar(self, resultado, argumentos):
         video_id = valor(argumentos, "--video-id")
@@ -1250,6 +1497,7 @@ class Servicio:
                 )
             self.preguntar_por_lista_negra(resultado, video_id)
             self.preguntar_por_impugnar(resultado, video_id)
+            self.mandar_original_a_la_papelera(video_id)
         elif motivo == "reclamo_desconocido":
             titulo = resultado.get("titulo") or video_id
             # Un fallo pasajero del navegador se reintenta como los demás fallos; una página que
@@ -1274,6 +1522,7 @@ class Servicio:
             )
         elif motivo == "copia_retirada":
             self.preguntar_por_copia_retirada(resultado, video_id)
+            self.cerrar_original(video_id, "YouTube lo retiró como copia")
         elif motivo == "inexistente":
             self.fallos_programar.pop(video_id, None)
             titulo = resultado.get("titulo")
@@ -1282,10 +1531,15 @@ class Servicio:
                 f"🗑 YouTube ya no tiene {nombre}: no está ni en la API ni en Studio.\n"
                 "Lo saqué de los pendientes de programar y no vuelvo a avisar."
             )
+            self.cerrar_original(video_id, "YouTube ya no tiene el video", reofrecer=True)
         elif motivo in ("fallo", "no_existe"):
             self.avisar(f"❌ YouTube rechazó o perdió el video {video_id} ({motivo}).")
+            # "fallo": YouTube no pudo procesarlo, no hay copia usable. "no_existe" sin respuesta
+            # de Studio no asegura que no esté: volver a subirlo podría duplicarlo.
+            self.cerrar_original(video_id, "YouTube rechazó o perdió el video", reofrecer=motivo == "fallo")
         elif motivo == "no_es_privado":
             self.avisar(f"⚠️ {video_id} ya no es privado: no lo programo.")
+            self.cerrar_original(video_id, "el video ya no es privado")
         else:
             if not self.reintentar_programar(
                 video_id, argumentos, f"⚠️ No pude programar {video_id} ({motivo}). Reintento en 30 min."
@@ -2150,6 +2404,20 @@ class Servicio:
 
     def respuesta_deshacer(self, accion, pregunta):
         self.lanzar_paso("restaurar", "--papelera", pregunta["papelera"])
+
+    def respuesta_original(self, accion, pregunta):
+        archivo = pregunta["archivo"]
+        if accion == "descartar_original":
+            # Para siempre: se pasa a `siguiente_original` en cada búsqueda, también tras un reinicio.
+            if archivo not in self.estado["originales_descartados"]:
+                self.estado["originales_descartados"].append(archivo)
+            self.guardar()
+            return
+        self.estado["original"] = {
+            "archivo": archivo, "titulo": pregunta["titulo"], "paso": "subir", "video_id": None,
+        }
+        self.guardar()
+        self.avanzar_original()
 
 
 def main():

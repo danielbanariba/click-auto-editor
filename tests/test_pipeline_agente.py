@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import multiprocessing
+import os
 import select
 import shutil
 import socket
@@ -1640,6 +1641,462 @@ class TestSubir(unittest.TestCase):
         self.assertEqual(resultado["motivo"], "carpeta_fuera_de_raiz")
         self.assertEqual(self.subidas, [])
         self.assertTrue(afuera.exists())
+
+
+class TestVideosPropios(unittest.TestCase):
+    """Los videos propios que el servicio ofrece subir: los lyric videos terminados y las letras viejas."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.canciones = self.tmp / "lyric-videos" / "songs"
+        self.viejos = self.tmp / "disco" / "Daniel Banariba"
+        self.album = self.tmp / "Album"
+        for carpeta in (self.canciones, self.viejos, self.album):
+            carpeta.mkdir(parents=True)
+        parches = [
+            mock.patch.object(pa, "DIR_LYRIC_VIDEOS", self.canciones),
+            mock.patch.object(pa, "DIR_LETRAS_VIEJAS", self.viejos),
+            mock.patch.object(pa, "PENDIENTES_JSON", self.tmp / "agente" / "pendientes.json"),
+            mock.patch.object(pa, "ORIGINALES_JSON", self.tmp / "agente" / "originales_subidos.json"),
+            mock.patch.object(pa, "REGISTRO_PUBLICADOS", self.tmp / "agente" / "ya_publicados.tsv"),
+            mock.patch.object(pa, "DIR_LOGS", self.tmp / "agente" / "logs"),
+            # Nunca las raíces reales de los álbumes: vaciar_papelera borra lo que encuentra ahí.
+            mock.patch.object(pa, "raices_de_eliminar", return_value=(self.album,)),
+        ]
+        for parche in parches:
+            parche.start()
+            self.addCleanup(parche.stop)
+
+    def cancion(self, slug, descripcion="Titulo\n\nTexto", terminada=True):
+        """Una canción de lyric-videos con sus borradores y reels; devuelve su video final."""
+        carpeta = self.canciones / slug
+        (carpeta / "out" / "reels").mkdir(parents=True)
+        for nombre in (".draft", ".whatsapp", ".v1-first-render", ".pre-line40", ".whatsapp.v4"):
+            (carpeta / "out" / f"{slug}{nombre}.mp4").write_bytes(b"otra version")
+        (carpeta / "out" / "reels" / "corto.mp4").write_bytes(b"reel")
+        (carpeta / "work").mkdir()
+        if descripcion is not None:
+            (carpeta / "work" / "youtube-description.txt").write_text(descripcion, encoding="utf-8")
+        final = carpeta / "out" / f"{slug}.mp4"
+        if terminada:
+            final.write_bytes(b"video final")
+        return final
+
+    def letra_vieja(self, nombre="Delirium - Privados De Rostro (Letra).mp4"):
+        archivo = self.viejos / nombre
+        archivo.write_bytes(b"letra vieja")
+        return archivo
+
+    def subido(self, archivo, video_id="VID1"):
+        pa.anotar_original_subido(archivo, video_id, "Titulo")
+
+    # -- qué se ofrece -------------------------------------------------------------
+
+    def test_vaciar_papelera_no_borra_carpetas_ajenas_en_la_papelera_de_los_videos_propios(self):
+        # Esas papeleras quedan al lado de carpetas personales: una carpeta "Papelera" del usuario
+        # con cosas suyas no es una entrada de papelera_original y no se borra nunca.
+        hace_dos_dias = time.time() - 2 * 86400
+        papeleras = (self.canciones.parent / "Papelera", self.viejos.parent / "Papelera")
+        for papelera in papeleras:
+            ajena = papelera / "mis cosas"
+            ajena.mkdir(parents=True)
+            (ajena / "foto.jpg").write_bytes(b"irreemplazable")
+            os.utime(ajena, (hace_dos_dias, hace_dos_dias))
+
+        pa.vaciar_papelera()
+
+        for papelera in papeleras:
+            self.assertTrue((papelera / "mis cosas" / "foto.jpg").exists())
+
+    def test_ofrece_solo_el_video_final_de_cada_cancion_y_las_letras_viejas(self):
+        # Defecto: ofrecer un borrador, la copia de WhatsApp, un reel o un video en vivo, y
+        # subirlo al canal con un botón.
+        ninfa = self.cancion("a-una-ninfa")
+        anagnorisis = self.cancion("anagnorisis")
+        self.cancion("disparan", terminada=False)  # sin render final
+        (self.canciones / "di_face.pid").write_text("1", encoding="utf-8")  # no es una carpeta
+        letra = self.letra_vieja()
+        (self.viejos / "maxresdefault.webp").write_bytes(b"imagen")
+        (self.viejos / "Concierto en vivo.mp4").write_bytes(b"concierto")
+        (self.viejos / "Videos").mkdir()
+        (self.viejos / "Videos" / "Otro concierto (Letra).mp4").write_bytes(b"concierto")
+
+        archivos = [Path(c["archivo"]) for c in pa.candidatos_originales()]
+
+        self.assertEqual(archivos, [ninfa, anagnorisis, letra])
+
+    def test_titulo_y_descripcion_salen_del_archivo_de_descripcion_de_la_cancion(self):
+        # Defecto: subir con el nombre del archivo en vez del título que la canción ya trae.
+        self.cancion("anagnorisis", descripcion="\n\nHollow Kingdom - Anagnorisis\n\nLyric Video\n\nApoya\nhttps://x\n")
+
+        candidato = pa.candidatos_originales()[0]
+
+        self.assertEqual(candidato["titulo"], "Hollow Kingdom - Anagnorisis")
+        self.assertEqual(candidato["descripcion"], "Lyric Video\n\nApoya\nhttps://x")
+        self.assertEqual(candidato["tamano"], len(b"video final"))
+
+    def test_una_letra_vieja_lleva_el_nombre_del_archivo_de_titulo_y_no_inventa_descripcion(self):
+        letra = self.letra_vieja("Auténtico Yo - El Rock Suicida (Letra).mp4")
+
+        candidato = pa.candidatos_originales()[0]
+
+        self.assertEqual(candidato["archivo"], str(letra))
+        self.assertEqual(candidato["titulo"], "Auténtico Yo - El Rock Suicida (Letra)")
+        self.assertEqual(candidato["descripcion"], "")
+
+    def test_titulo_y_descripcion_van_sin_angulos_y_dentro_de_los_topes_de_youtube(self):
+        # Defecto: YouTube rechaza < y > (400 invalidDescription) y los títulos de más de 100
+        # caracteres o las descripciones de más de 5000 bytes; la subida fallaría cada vez.
+        self.cancion("x", descripcion=f"Banda >_< Tema {'z' * 120}\n<b>Letra</b> {'ñ' * 3000}")
+
+        candidato = pa.candidatos_originales()[0]
+
+        self.assertIn("›_‹", candidato["titulo"])
+        self.assertLessEqual(len(candidato["titulo"]), 100)
+        self.assertTrue(candidato["descripcion"].startswith("‹b›Letra‹/b›"))
+        self.assertLessEqual(len(candidato["descripcion"].encode("utf-8")), 5000)
+        for texto in (candidato["titulo"], candidato["descripcion"]):
+            self.assertNotIn("<", texto)
+            self.assertNotIn(">", texto)
+
+    def test_un_video_sin_titulo_en_su_descripcion_no_se_ofrece(self):
+        # Defecto: subir al canal un video sin título, o con uno inventado.
+        self.cancion("sin-archivo", descripcion=None)
+        self.cancion("vacio", descripcion="\n  \n")
+
+        self.assertEqual(pa.candidatos_originales(), [])
+
+    def test_siguiente_original_salta_lo_descartado_y_lo_que_ya_se_subio(self):
+        # Defecto: preguntar otra vez por lo que se contestó «No subir», o por un video que ya
+        # está en YouTube (por ejemplo, el que ↩️ Deshacer devolvió a su carpeta).
+        subido = self.cancion("a")
+        descartado = self.cancion("b")
+        libre = self.cancion("c")
+        self.subido(subido)
+
+        resultado = pa.siguiente_original(excluir=[str(descartado)])
+
+        self.assertEqual(
+            (resultado["ok"], resultado["archivo"], resultado["titulo"]), (True, str(libre), "Titulo")
+        )
+        sin_nada = pa.siguiente_original(excluir=[str(descartado), str(libre)])
+        self.assertEqual(sin_nada, {"ok": False, "motivo": "sin_originales"})
+
+    # -- subir ---------------------------------------------------------------------
+
+    def uploader(self, subir_video):
+        class QuotaExceededError(RuntimeError):
+            pass
+
+        class UploadLimitExceededError(RuntimeError):
+            pass
+
+        return SimpleNamespace(
+            QuotaExceededError=QuotaExceededError,
+            UploadLimitExceededError=UploadLimitExceededError,
+            cargar_env=lambda: None,
+            probar_credenciales_disponibles=lambda prefix, es_error_de_red=None: (object(), [], [], []),
+            subir_video=subir_video,
+            authenticate_next=lambda prefix: None,
+            is_invalid_grant_error=lambda exc: False,
+            is_quota_error=lambda exc: False,
+        )
+
+    def test_sube_privado_con_el_titulo_limpio_y_lo_deja_pendiente_de_programar(self):
+        # Defecto: sin la fila de pendientes `programar` nunca lo publica (queda privado y sin fecha).
+        final = self.cancion("anagnorisis", descripcion="Banda <3 - Tema\nTexto >")
+        subidas = []
+
+        def subir_video(youtube, video, titulo, descripcion, **kwargs):
+            subidas.append((Path(video), titulo, descripcion, kwargs))
+            return {"id": "VID1"}
+
+        resultado = pa.subir_original(final, uploader=self.uploader(subir_video))
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual((resultado["video_id"], resultado["titulo"]), ("VID1", "Banda ‹3 - Tema"))
+        video, titulo, descripcion, kwargs = subidas[0]
+        self.assertEqual((video, titulo, descripcion), (final, "Banda ‹3 - Tema", "Texto ›"))
+        self.assertEqual((kwargs["privacy"], kwargs["publish_at"]), ("private", None))
+        pendientes = json.loads(pa.PENDIENTES_JSON.read_text(encoding="utf-8"))
+        self.assertEqual(
+            [(p["video_id"], p["titulo"], p["album"]) for p in pendientes], [("VID1", "Banda ‹3 - Tema", None)]
+        )
+
+    def test_subir_un_video_propio_no_borra_el_archivo_ni_toca_el_registro_de_albumes(self):
+        # Defecto: borrar el archivo antes de que YouTube lo procese deja sin copia si falla; y
+        # una fila en el registro de álbumes haría que `buscar` aparte un álbum de igual nombre.
+        # El título tiene la forma "banda - álbum": con otra, el registro descartaría la fila igual.
+        final = self.cancion("anagnorisis", descripcion="Banda - Tema\n\nTexto")
+
+        resultado = pa.subir_original(final, uploader=self.uploader(lambda *a, **k: {"id": "VID1"}))
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(final.read_bytes(), b"video final")
+        self.assertFalse(pa.REGISTRO_PUBLICADOS.exists())
+        subido = pa.leer_originales_subidos()[str(final)]
+        self.assertEqual(subido["video_id"], "VID1")
+        # La hora cuenta para el límite diario de subidas del canal.
+        self.assertLess(abs(datetime.fromisoformat(subido["subido_en"]).timestamp() - time.time()), 60)
+
+    def test_el_limite_del_canal_deja_el_archivo_y_no_lo_da_por_subido(self):
+        # Defecto: anotarlo antes de que la subida entre lo sacaría de las preguntas sin estar en YouTube.
+        final = self.cancion("anagnorisis")
+        uploader = None
+
+        def subir_video(*args, **kwargs):
+            raise uploader.UploadLimitExceededError("limite")
+
+        uploader = self.uploader(subir_video)
+
+        resultado = pa.subir_original(final, uploader=uploader)
+
+        self.assertEqual((resultado["ok"], resultado["motivo"]), (False, "limite_canal"))
+        self.assertTrue(final.is_file())
+        self.assertEqual(pa.leer_originales_subidos(), {})
+        self.assertFalse(pa.PENDIENTES_JSON.exists())
+
+    def test_un_video_que_ya_se_subio_no_se_sube_otra_vez(self):
+        # Defecto: el servicio se reinicia a mitad del paso, vuelve a lanzarlo y YouTube recibe un duplicado.
+        final = self.cancion("anagnorisis")
+        self.subido(final, "VID9")
+
+        resultado = pa.subir_original(
+            final, uploader=self.uploader(lambda *a, **k: self.fail("subió un video ya subido"))
+        )
+
+        self.assertEqual((resultado["ok"], resultado["video_id"], resultado["ya_subido"]), (True, "VID9", True))
+
+    def test_no_sube_un_archivo_que_no_es_un_candidato(self):
+        # Defecto: un concierto (u otro archivo cualquiera) que llega a `--archivo` se subiría al canal.
+        concierto = self.tmp / "disco" / "Videos" / "Conciertos" / "ACDC en vivo.mp4"
+        concierto.parent.mkdir(parents=True)
+        concierto.write_bytes(b"concierto")
+        borrador = self.cancion("anagnorisis").with_name("anagnorisis.draft.mp4")
+
+        for archivo in (concierto, borrador):
+            resultado = pa.subir_original(
+                archivo, uploader=self.uploader(lambda *a, **k: self.fail("subió algo que no se ofrece"))
+            )
+            self.assertEqual(resultado["motivo"], "no_es_candidato", archivo)
+
+    # -- papelera ------------------------------------------------------------------
+
+    def test_la_papelera_aparta_solo_el_video_junto_a_su_raiz_y_no_toca_el_registro_de_albumes(self):
+        # Defecto: apartar la canción entera borra su trabajo, y escribir en el registro de álbumes
+        # haría que `buscar` aparte un álbum de igual nombre.
+        final = self.cancion("anagnorisis")
+        self.subido(final)
+
+        resultado = pa.papelera_original(final)
+
+        self.assertTrue(resultado["ok"], resultado)
+        entrada = Path(resultado["papelera"])
+        # Al lado de la raíz y en el mismo disco: mover es un rename y no una copia de 1,5 GB.
+        self.assertEqual(entrada.parent, self.canciones.parent / "Papelera")
+        self.assertEqual((entrada / "anagnorisis.mp4").read_bytes(), b"video final")
+        origen = json.loads((entrada / "origen.json").read_text(encoding="utf-8"))
+        self.assertEqual(origen["carpeta"], str(final))
+        self.assertAlmostEqual(origen["eliminado"], time.time(), delta=60)
+        self.assertFalse(final.exists())
+        self.assertTrue((final.parent / "anagnorisis.draft.mp4").is_file())
+        self.assertTrue((self.canciones / "anagnorisis" / "work" / "youtube-description.txt").is_file())
+        self.assertFalse(pa.REGISTRO_PUBLICADOS.exists())
+
+    def test_la_papelera_no_aparta_un_video_que_no_figura_como_subido(self):
+        # Defecto: mandar a la papelera, y a las 24 h borrar, el único ejemplar de un video que nunca llegó a YouTube.
+        final = self.cancion("anagnorisis")
+
+        resultado = pa.papelera_original(final)
+
+        self.assertEqual((resultado["ok"], resultado["motivo"]), (False, "no_esta_subido"))
+        self.assertTrue(final.is_file())
+        self.assertFalse((self.canciones.parent / "Papelera").exists())
+
+    def test_la_papelera_no_aparta_un_video_que_cambio_desde_que_se_subio(self):
+        # Defecto: un render nuevo hecho mientras `programar` esperaba iba a la papelera (y a las
+        # 24 h se borraba) aunque en YouTube quedó la versión anterior.
+        final = self.cancion("anagnorisis")
+        self.subido(final)
+        final.write_bytes(b"video final, render nuevo")
+
+        resultado = pa.papelera_original(final)
+
+        self.assertEqual((resultado["ok"], resultado["motivo"]), (False, "archivo_cambiado"))
+        self.assertEqual(final.read_bytes(), b"video final, render nuevo")
+        self.assertFalse((self.canciones.parent / "Papelera").exists())
+
+    def test_un_registro_de_originales_ilegible_no_ofrece_ni_sube_ni_aparta_nada(self):
+        # Defecto: con el registro roto, `siguiente_original` ofrecía de nuevo lo ya subido (o los
+        # pasos caían sin respuesta JSON).
+        final = self.cancion("anagnorisis")
+        for contenido in ("{", "[]"):
+            pa.ORIGINALES_JSON.parent.mkdir(parents=True, exist_ok=True)
+            pa.ORIGINALES_JSON.write_text(contenido, encoding="utf-8")
+
+            ofrecido = pa.siguiente_original()
+            subido = pa.subir_original(
+                final, uploader=self.uploader(lambda *a, **k: self.fail("subió con el registro roto"))
+            )
+            apartado = pa.papelera_original(final)
+
+            for resultado in (ofrecido, subido, apartado):
+                self.assertEqual((resultado["ok"], resultado["motivo"]), (False, "registro_ilegible"), contenido)
+            self.assertTrue(final.is_file())
+
+    def test_un_video_que_youtube_no_tiene_se_vuelve_a_ofrecer_y_no_va_a_la_papelera(self):
+        # Defecto: el archivo quedaba para siempre sin ofrecer y sin apartar, sin copia en YouTube.
+        final = self.cancion("anagnorisis")
+        self.subido(final)
+
+        pa.reofrecer_original(final)
+
+        self.assertEqual(pa.siguiente_original()["archivo"], str(final))
+        apartado = pa.papelera_original(final)
+        self.assertEqual((apartado["ok"], apartado["motivo"]), (False, "no_esta_subido"))
+        resubido = pa.subir_original(final, uploader=self.uploader(lambda *a, **k: {"id": "VID2"}))
+        self.assertEqual((resubido.get("ya_subido"), resubido["video_id"]), (None, "VID2"))
+        self.assertNotIn("reofrecer", pa.leer_originales_subidos()[str(final)])
+
+    def test_la_papelera_repetida_devuelve_la_misma_entrada(self):
+        # Defecto: el servicio se reinicia con el video ya apartado, relanza el paso y recibe un
+        # error en vez de la entrada: el aviso con ↩️ Deshacer nunca sale.
+        letra = self.letra_vieja()
+        self.subido(letra)
+        primera = pa.papelera_original(letra)
+
+        segunda = pa.papelera_original(letra)
+
+        self.assertEqual((segunda["ok"], segunda["papelera"]), (True, primera["papelera"]))
+        self.assertEqual(len(list((self.viejos.parent / "Papelera").iterdir())), 1)
+
+    def test_restaurar_devuelve_el_video_a_su_lugar_y_no_se_vuelve_a_ofrecer(self):
+        # Defecto: el video vuelve a su carpeta, se lo pregunta otra vez y se sube un duplicado.
+        final = self.cancion("anagnorisis")
+        self.subido(final)
+        entrada = pa.papelera_original(final)["papelera"]
+
+        resultado = pa.restaurar(entrada)
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual((resultado["album"], resultado["carpeta"]), ("anagnorisis.mp4", str(final)))
+        self.assertEqual(final.read_bytes(), b"video final")
+        self.assertFalse(Path(entrada).exists())
+        self.assertEqual(pa.siguiente_original()["motivo"], "sin_originales")
+
+    def test_restaurar_un_video_propio_no_toca_el_registro_de_albumes(self):
+        # Defecto: quitar del registro una fila de un álbum eliminado que se llama igual que el archivo.
+        letra = self.letra_vieja("Delirium - Privados De Rostro (Letra).mp4")
+        rp.anotar(pa.REGISTRO_PUBLICADOS, [(letra.name, "eliminar", "")])
+        antes = pa.REGISTRO_PUBLICADOS.read_text(encoding="utf-8")
+        self.subido(letra)
+        entrada = pa.papelera_original(letra)["papelera"]
+
+        self.assertTrue(pa.restaurar(entrada)["ok"])
+
+        self.assertEqual(pa.REGISTRO_PUBLICADOS.read_text(encoding="utf-8"), antes)
+
+    def test_restaurar_no_pisa_un_archivo_que_ya_esta_en_su_lugar(self):
+        # Defecto: devolverlo encima de otro video con el mismo nombre lo pisa.
+        letra = self.letra_vieja()
+        self.subido(letra)
+        entrada = Path(pa.papelera_original(letra)["papelera"])
+        letra.write_bytes(b"otro video")
+
+        resultado = pa.restaurar(entrada)
+
+        self.assertEqual(resultado["motivo"], "ya_existe")
+        self.assertEqual(letra.read_bytes(), b"otro video")
+        self.assertEqual((entrada / letra.name).read_bytes(), b"letra vieja")
+
+    def test_restaurar_un_video_propio_no_lo_mueve_fuera_de_sus_carpetas(self):
+        # Defecto: una ruta cualquiera en el estado del servicio movería el video a donde sea.
+        letra = self.letra_vieja()
+        self.subido(letra)
+        entrada = Path(pa.papelera_original(letra)["papelera"])
+        origen = json.loads((entrada / "origen.json").read_text(encoding="utf-8"))
+        afuera = self.tmp / "otro" / letra.name
+        afuera.parent.mkdir()
+        origen["carpeta"] = str(afuera)
+        (entrada / "origen.json").write_text(json.dumps(origen), encoding="utf-8")
+
+        resultado = pa.restaurar(entrada)
+
+        self.assertEqual(resultado["motivo"], "carpeta_fuera_de_raiz")
+        self.assertFalse(afuera.exists())
+        self.assertTrue((entrada / letra.name).is_file())
+
+    def vencer(self, entrada, segundos=1):
+        origen = json.loads((entrada / "origen.json").read_text(encoding="utf-8"))
+        origen["eliminado"] = time.time() - pa.PLAZO_PAPELERA_S - segundos
+        (entrada / "origen.json").write_text(json.dumps(origen), encoding="utf-8")
+
+    def test_vaciar_la_papelera_borra_los_videos_propios_a_las_24_horas_y_no_antes(self):
+        # Defecto: una papelera de videos de 1,5 GB que no se vacía nunca libera el disco que se
+        # buscaba; una que borra antes de las 24 h no deja deshacer.
+        vieja_cancion = self.cancion("anagnorisis")
+        reciente_cancion = self.cancion("a-una-ninfa")
+        letra = self.letra_vieja()
+        for archivo in (vieja_cancion, reciente_cancion, letra):
+            self.subido(archivo, video_id=archivo.stem)
+        vieja = Path(pa.papelera_original(vieja_cancion)["papelera"])
+        reciente = Path(pa.papelera_original(reciente_cancion)["papelera"])
+        de_letra = Path(pa.papelera_original(letra)["papelera"])
+        self.vencer(vieja)
+        self.vencer(de_letra)
+        origen = json.loads((reciente / "origen.json").read_text(encoding="utf-8"))
+        origen["eliminado"] = time.time() - pa.PLAZO_PAPELERA_S + 60
+        (reciente / "origen.json").write_text(json.dumps(origen), encoding="utf-8")
+
+        resultado = pa.vaciar_papelera()
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertCountEqual(resultado["vaciadas"], [str(vieja), str(de_letra)])
+        self.assertFalse(vieja.exists())
+        self.assertFalse(de_letra.exists())
+        self.assertTrue((reciente / "a-una-ninfa.mp4").is_file())
+
+    def test_vaciar_la_papelera_sigue_vaciando_la_de_los_albumes_y_restaurar_sus_filas(self):
+        # Defecto: sumar las papeleras de los videos propios dejó de vaciar la de los álbumes, o
+        # restaurar un álbum dejó de sacar del registro la fila que puso `eliminar`.
+        album = self.album / "Banda - Corto (2025) [EP]"
+        album.mkdir()
+        (album / "01. pista.flac").write_bytes(b"audio")
+        otro = self.album / "Banda - Otro (2024)"
+        otro.mkdir()
+        entrada = Path(pa.eliminar(album, raices=(self.album,))["papelera"])
+        viejo = Path(pa.eliminar(otro, raices=(self.album,))["papelera"])
+        self.vencer(viejo)
+        letra = self.letra_vieja()
+        self.subido(letra)
+        de_letra = Path(pa.papelera_original(letra)["papelera"])
+        self.vencer(de_letra)
+
+        resultado = pa.vaciar_papelera()
+
+        self.assertCountEqual(resultado["vaciadas"], [str(viejo), str(de_letra)])
+        self.assertTrue((entrada / album.name / "01. pista.flac").is_file())
+        self.assertTrue(pa.restaurar(str(entrada))["ok"])
+        filas = rp.leer(pa.REGISTRO_PUBLICADOS).filas
+        self.assertEqual([f["nombre"] for f in filas], ["Banda - Otro (2024)"])
+
+    # -- la línea de comandos --------------------------------------------------------
+
+    def test_los_subcomandos_de_videos_propios_llaman_a_sus_pasos(self):
+        # Defecto: el servicio los lanza por línea de comandos; sin el subcomando el paso termina
+        # con un error de argparse y el servicio no recibe ningún JSON.
+        salida = io.StringIO()
+        with mock.patch.object(pa, "siguiente_original", return_value={"ok": True}) as siguiente, \
+                mock.patch.object(pa, "subir_original", return_value={"ok": True}) as subir, \
+                mock.patch.object(pa, "papelera_original", return_value={"ok": True}) as papelera, \
+                contextlib.redirect_stdout(salida):
+            self.assertEqual(pa.main(["siguiente_original", "--excluir=/a/x.mp4", "--excluir=/b/y.mp4"]), 0)
+            self.assertEqual(pa.main(["subir_original", "--archivo=/a/x.mp4"]), 0)
+            self.assertEqual(pa.main(["papelera_original", "--archivo=/a/x.mp4"]), 0)
+        siguiente.assert_called_once_with(excluir=["/a/x.mp4", "/b/y.mp4"])
+        subir.assert_called_once_with("/a/x.mp4")
+        papelera.assert_called_once_with("/a/x.mp4")
 
 
 class TestCredencialesSinRed(unittest.TestCase):
