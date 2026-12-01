@@ -12,6 +12,9 @@ decida el paso siguiente; el resto de la salida va a data/agente/logs/.
     censurar     busca con un modelo local qué tapar de la portada y deja una candidata censurada
     aceptar_censura  pone la portada censurada en el álbum y lo devuelve a su carpeta de origen
     programar    espera el procesado, revisa reclamos, activa la monetización y programa
+    siguiente_original  el próximo video propio (lyric video o letra vieja) que se puede ofrecer subir
+    subir_original      sube como privado un video propio; `programar` lo programa después
+    papelera_original   aparta en la papelera el video propio ya subido (↩️ Deshacer lo devuelve)
     eliminar_video  borra un video de YouTube (no se puede deshacer; lo pide un botón)
     impugnar        impugna en Studio los reclamos de un video (declaración legal; lo pide un botón)
     estado       videos sin programar, álbumes sin aprobar y render en curso
@@ -48,7 +51,9 @@ from config import (
     CARPETA_RESCATE_RENDER,
     DIR_CENSURA,
     DIR_ERROR404,
+    DIR_LETRAS_VIEJAS,
     DIR_LISTA_NEGRA_BANDAS,
+    DIR_LYRIC_VIDEOS,
     DIR_RENDERIZANDO,
     DIR_UPLOAD,
     DIR_YA_PUBLICADOS,
@@ -86,6 +91,18 @@ DIR_CENSURA_DATOS = DIR_AGENTE / "censura"
 CARPETA_ORIGINALES = "originales"
 # Lo que aparta `eliminar` se puede devolver con `restaurar` hasta que `vaciar_papelera` lo borra.
 PLAZO_PAPELERA_S = 24 * 3600
+# Los videos propios que ya se subieron: {archivo: {"video_id", "titulo", "subido_en"}}. Va aparte
+# del registro de álbumes: sus nombres no son de álbumes y `buscar` no tiene que compararlos.
+ORIGINALES_JSON = DIR_AGENTE / "originales_subidos.json"
+# Lo que se marca en el `origen.json` de la papelera para que `restaurar` sepa que es un archivo
+# suelto y no un álbum: no toca el registro de álbumes y lo valida contra las raíces de videos propios.
+VIDEO_PROPIO = "video_propio"
+# Los topes de YouTube, los mismos de "3. subir_video_API.py" (TITLE_MAX_CHARS y DESCRIPTION_MAX_BYTES).
+TOPE_TITULO = 100
+TOPE_DESCRIPCION_BYTES = 5000
+# YouTube rechaza < y > en un título o una descripción (400 invalidDescription): mismo cambio que
+# `sin_angulos` de "3. subir_video_API.py".
+SIN_ANGULOS = str.maketrans({"<": "‹", ">": "›"})
 
 TOLERANCIA_DURACION_S = 3.0
 VOLUMEN_MEDIO_MINIMO_DB = -45.0
@@ -1328,24 +1345,33 @@ def entrada_de_papelera(carpeta):
     return str(max(entradas, key=lambda e: e.name)) if entradas else None
 
 
-def restaurar(entrada, raices=None):
+def restaurar(entrada, raices=None, raices_propias=None):
     """Devuelve a su carpeta un álbum que `eliminar` apartó y saca del registro su fila.
 
     Solo la fila que puso `eliminar`: una del canal o de una subida se queda. El registro va
     primero y con el candado de los orígenes, así `buscar` nunca ve el álbum de vuelta con la
     fila vieja. Nunca pisa una carpeta que ya está en el lugar del álbum.
+
+    Una entrada de `papelera_original` (un video propio, marcado en su `origen.json`) vuelve a su
+    lugar sin tocar el registro de álbumes, y solo si ese lugar está en las raíces de videos propios.
     """
     entrada = Path(entrada)
     if raices is None:
         raices = raices_de_eliminar()
+    if raices_propias is None:
+        raices_propias = raices_de_originales()
     raices = {Path(raiz).resolve() for raiz in raices}
-    if entrada.resolve().parent not in {papelera_de(raiz) for raiz in raices}:
+    propias = {Path(raiz).resolve() for raiz in raices_propias}
+    if entrada.resolve().parent not in {papelera_de(raiz) for raiz in raices | propias}:
         return {"ok": False, "motivo": "fuera_de_papelera", "papelera": str(entrada)}
     with bloqueo("papelera"), bloqueo("origenes"):
         try:
-            destino = Path(json.loads((entrada / "origen.json").read_text(encoding="utf-8"))["carpeta"])
+            origen = json.loads((entrada / "origen.json").read_text(encoding="utf-8"))
+            destino = Path(origen["carpeta"])
         except (OSError, ValueError, KeyError, TypeError):
             return {"ok": False, "motivo": "ya_no_esta", "papelera": str(entrada)}
+        if origen.get("tipo") == VIDEO_PROPIO:
+            return restaurar_original(entrada, destino, propias)
         album = destino.name
         apartado = entrada / album
         if not apartado.is_dir():
@@ -1376,14 +1402,34 @@ def eliminado_en(entrada):
         return entrada.stat().st_mtime
 
 
-def vaciar_papelera(raices=None):
-    """Borra de cada papelera las entradas apartadas hace más de PLAZO_PAPELERA_S."""
-    if raices is None:
-        raices = raices_de_eliminar()
+def es_entrada_de_video_propio(entrada):
+    """Si la entrada de papelera la creó `papelera_original` (su origen.json lleva la marca)."""
+    try:
+        origen = json.loads((Path(entrada) / "origen.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(origen, dict) and origen.get("tipo") == VIDEO_PROPIO
+
+
+def vaciar_papelera(raices=None, raices_propias=None):
+    """Borra de cada papelera las entradas apartadas hace más de PLAZO_PAPELERA_S.
+
+    Sin argumentos, las de los álbumes (`raices_de_eliminar`) y las de los videos propios
+    (`raices_de_originales`). La papelera de los videos propios queda al lado de carpetas personales
+    del usuario (~/lyric-videos, el disco viejo): ahí solo se borran las entradas que marcó
+    `papelera_original`, nunca otra carpeta que el usuario haya puesto en una "Papelera".
+    """
+    if raices is None and raices_propias is None:
+        raices, raices_propias = raices_de_eliminar(), raices_de_originales()
+    # True: la papelera es de álbumes y se vacía entera; False: solo las entradas de videos propios.
+    papeleras = {papelera_de(raiz): False for raiz in raices_propias or ()}
+    papeleras.update({papelera_de(raiz): True for raiz in raices or ()})
     vaciadas, fallos = [], []
-    for papelera in sorted({papelera_de(raiz) for raiz in raices}):
+    for papelera, entera in sorted(papeleras.items()):
         for nombre in listar_carpetas(papelera):
             entrada = papelera / nombre
+            if not entera and not es_entrada_de_video_propio(entrada):
+                continue
             # De a una entrada: `restaurar` no espera a que se vacíe toda la papelera.
             with bloqueo("papelera"):
                 try:
@@ -1458,6 +1504,292 @@ def subir(carpeta, uploader=None, sin_deathgrind=False, raices=RAICES_BORRABLES)
         "studio": f"https://studio.youtube.com/video/{video_id}/edit",
         "log": str(log),
     }
+
+
+# ---------------------------------------------------------------------------
+# Videos propios (lyric videos y letras viejas)
+# ---------------------------------------------------------------------------
+
+
+def raices_de_originales():
+    """Las carpetas de donde salen los videos propios; la papelera de cada una va a su lado."""
+    return (DIR_LYRIC_VIDEOS, DIR_LETRAS_VIEJAS)
+
+
+def sin_angulos(texto):
+    return texto.translate(SIN_ANGULOS)
+
+
+def titulo_de_youtube(titulo):
+    """El título sin ángulos, en una línea y de hasta TOPE_TITULO caracteres."""
+    titulo = re.sub(r"\s+", " ", sin_angulos(titulo)).strip()
+    if len(titulo) <= TOPE_TITULO:
+        return titulo
+    return titulo[: TOPE_TITULO - 3].rstrip() + "..."
+
+
+def descripcion_de_youtube(descripcion):
+    """La descripción sin ángulos y de hasta TOPE_DESCRIPCION_BYTES bytes (sin cortar una letra)."""
+    descripcion = sin_angulos(descripcion).rstrip()
+    bruto = descripcion.encode("utf-8")
+    if len(bruto) <= TOPE_DESCRIPCION_BYTES:
+        return descripcion
+    return bruto[:TOPE_DESCRIPCION_BYTES].decode("utf-8", errors="ignore").rstrip()
+
+
+def titulo_y_descripcion(texto):
+    """La primera línea con texto es el título; el resto, sin las líneas en blanco del comienzo,
+    la descripción. (None, None) si no hay ninguna línea con texto."""
+    lineas = texto.replace("\r\n", "\n").split("\n")
+    primera = next((n for n, linea in enumerate(lineas) if linea.strip()), None)
+    if primera is None:
+        return None, None
+    resto = lineas[primera + 1:]
+    while resto and not resto[0].strip():
+        resto.pop(0)
+    return lineas[primera].strip(), "\n".join(resto)
+
+
+def candidato_lyric(nombre):
+    """El video final `<slug>/out/<slug>.mp4` de una canción de DIR_LYRIC_VIDEOS, con el título y la
+    descripción de `<slug>/work/youtube-description.txt`; None si falta el video o el título.
+
+    Los borradores, las copias de WhatsApp, las versiones anteriores y los reels de `out/` no se
+    ofrecen: solo el archivo que lleva el nombre de la canción.
+    """
+    cancion = Path(DIR_LYRIC_VIDEOS) / nombre
+    archivo = cancion / "out" / f"{nombre}.mp4"
+    try:
+        if not archivo.is_file():
+            return None
+        texto = (cancion / "work" / "youtube-description.txt").read_text(encoding="utf-8")
+        tamano = archivo.stat().st_size
+    except (OSError, ValueError):
+        return None
+    titulo, descripcion = titulo_y_descripcion(texto)
+    if not titulo:
+        return None
+    return {
+        "archivo": str(archivo),
+        "titulo": titulo_de_youtube(titulo),
+        "descripcion": descripcion_de_youtube(descripcion),
+        "tamano": tamano,
+        "tipo": "lyric_video",
+    }
+
+
+def candidatos_letras_viejas():
+    """Los `* (Letra).mp4` sueltos de DIR_LETRAS_VIEJAS: el nombre sin extensión es el título y no
+    llevan descripción. Las subcarpetas (conciertos y demás) no se miran."""
+    try:
+        nombres = sorted(os.listdir(DIR_LETRAS_VIEJAS))
+    except OSError:
+        return []
+    candidatos = []
+    for nombre in nombres:
+        archivo = Path(DIR_LETRAS_VIEJAS) / nombre
+        if nombre.startswith(".") or not nombre.endswith(" (Letra).mp4"):
+            continue
+        try:
+            if not archivo.is_file():
+                continue
+            tamano = archivo.stat().st_size
+        except OSError:
+            continue
+        candidatos.append({
+            "archivo": str(archivo),
+            "titulo": titulo_de_youtube(archivo.stem),
+            "descripcion": "",
+            "tamano": tamano,
+            "tipo": "letra_vieja",
+        })
+    return candidatos
+
+
+def candidatos_originales():
+    """Todo lo que se puede ofrecer subir: los lyric videos terminados y las letras viejas."""
+    candidatos = []
+    for nombre in listar_carpetas(Path(DIR_LYRIC_VIDEOS)):
+        candidato = candidato_lyric(nombre)
+        if candidato:
+            candidatos.append(candidato)
+    return candidatos + candidatos_letras_viejas()
+
+
+def leer_originales_subidos():
+    try:
+        return json.loads(ORIGINALES_JSON.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+
+
+def anotar_original_subido(archivo, video_id, titulo, subido_en=None):
+    """Anota que el video propio ya está en YouTube. `subido_en` cuenta para el límite diario."""
+    subido_en = subido_en or datetime.now().astimezone()
+    with bloqueo("originales"):
+        subidos = leer_originales_subidos()
+        subidos[str(archivo)] = {
+            "video_id": video_id,
+            "titulo": titulo,
+            "subido_en": subido_en.isoformat(timespec="seconds"),
+        }
+        ORIGINALES_JSON.parent.mkdir(parents=True, exist_ok=True)
+        temporal = ORIGINALES_JSON.with_name(f"{ORIGINALES_JSON.name}.{os.getpid()}.tmp")
+        temporal.write_text(json.dumps(subidos, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporal.replace(ORIGINALES_JSON)
+
+
+def siguiente_original(excluir=()):
+    """El próximo video propio para ofrecer, sin subirlo: el primero que no se descartó (`excluir`,
+    los que el usuario contestó «No subir») ni se subió ya (aunque ↩️ Deshacer lo haya devuelto)."""
+    excluidos = set(excluir) | set(leer_originales_subidos())
+    for candidato in candidatos_originales():
+        if candidato["archivo"] not in excluidos:
+            return {"ok": True, **candidato}
+    return {"ok": False, "motivo": "sin_originales"}
+
+
+def subir_original(archivo, uploader=None):
+    """Sube como privado un video propio, sin fecha, y lo deja en pendientes para `programar`.
+
+    No borra ni mueve el archivo: `papelera_original` lo aparta cuando YouTube ya lo procesó. Solo
+    sube lo que `candidatos_originales` ofrece, así un concierto o un borrador nunca llega al canal.
+    Un video ya subido (el servicio se reinició a mitad del paso) devuelve el mismo `video_id`.
+    """
+    archivo = Path(archivo)
+    previo = leer_originales_subidos().get(str(archivo))
+    if previo:
+        return {"ok": True, "ya_subido": True, "video_id": previo["video_id"], "titulo": previo["titulo"]}
+    candidato = next((c for c in candidatos_originales() if c["archivo"] == str(archivo)), None)
+    if candidato is None:
+        return {"ok": False, "motivo": "no_es_candidato", "archivo": str(archivo)}
+
+    uploader = uploader or uploader_real()
+    log = ruta_log("subir_original")
+    metadata = {"title": candidato["titulo"], "description": candidato["descripcion"]}
+    with open(log, "w", encoding="utf-8") as salida, contextlib.redirect_stdout(salida):
+        uploader.cargar_env()
+        youtube, fallo = cliente_de_subida(uploader)
+        if not youtube:
+            return {"ok": False, **fallo, "log": str(log)}
+        try:
+            respuesta = subir_con_rotacion(uploader, youtube, archivo, metadata)
+        except uploader.UploadLimitExceededError:
+            return {"ok": False, "motivo": "limite_canal", "log": str(log)}
+        except SinCredenciales:
+            return {"ok": False, "motivo": "sin_credenciales", "log": str(log)}
+        except HttpError as exc:
+            print(f"Error YouTube API: {exc}")
+            return {"ok": False, "motivo": "error_api", "detalle": str(exc), "log": str(log)}
+
+    video_id = (respuesta or {}).get("id")
+    if not video_id:
+        return {"ok": False, "motivo": "sin_id", "log": str(log)}
+    # Sin álbum: `programar` no anota nada en el registro de álbumes para este video.
+    registrar_pendiente(video_id, metadata["title"], None, datetime.now().astimezone())
+    anotar_original_subido(archivo, video_id, metadata["title"])
+    return {
+        "ok": True,
+        "video_id": video_id,
+        "titulo": metadata["title"],
+        "studio": f"https://studio.youtube.com/video/{video_id}/edit",
+        "log": str(log),
+    }
+
+
+def entrada_de_papelera_original(archivo):
+    """La entrada más nueva de la papelera que guarda ese video propio, o None.
+
+    Sirve cuando `papelera_original` lo movió y su resultado se perdió (el servicio se reinició).
+    """
+    archivo = Path(archivo)
+    entradas = []
+    for raiz in raices_de_originales():
+        papelera = papelera_de(raiz)
+        for nombre in listar_carpetas(papelera):
+            entrada = papelera / nombre
+            try:
+                origen = json.loads((entrada / "origen.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if origen.get("carpeta") == str(archivo) and (entrada / archivo.name).is_file():
+                entradas.append(entrada)
+    return str(max(entradas, key=lambda e: e.name)) if entradas else None
+
+
+def papelera_original(archivo):
+    """Aparta en la papelera de su disco un video propio que YouTube ya procesó.
+
+    Solo mueve el archivo del video (la canción y su trabajo se quedan) y solo si figura como
+    subido: la copia de YouTube es la que queda. La entrada lleva `origen.json` con la marca
+    VIDEO_PROPIO: `restaurar` lo devuelve y `vaciar_papelera` lo borra pasado PLAZO_PAPELERA_S.
+    Nunca escribe en el registro de álbumes. Si ya estaba apartado devuelve la misma entrada.
+    """
+    archivo = Path(archivo)
+    if not archivo.is_file():
+        entrada = entrada_de_papelera_original(archivo)
+        if entrada:
+            return {"ok": True, "album": archivo.name, "papelera": entrada, "original": True}
+        return {"ok": False, "motivo": "archivo_no_existe", "archivo": str(archivo)}
+    raiz = raiz_borrable(archivo, raices_de_originales())
+    if raiz is None:
+        return {"ok": False, "motivo": "archivo_fuera_de_raiz", "archivo": str(archivo)}
+    if str(archivo) not in leer_originales_subidos():
+        return {"ok": False, "motivo": "no_esta_subido", "archivo": str(archivo)}
+    entrada = papelera_de(raiz) / f"{datetime.now():%Y%m%d-%H%M%S}-{os.urandom(3).hex()}"
+    try:
+        # Sin exist_ok: una entrada con el mismo nombre es de otro video y no se toca.
+        entrada.mkdir(parents=True)
+    except OSError as exc:
+        return {"ok": False, "motivo": "no_se_pudo_mover", "archivo": str(archivo), "detalle": str(exc)}
+    try:
+        origen = {"carpeta": str(archivo), "album": archivo.name, "eliminado": time.time(), "tipo": VIDEO_PROPIO}
+        (entrada / "origen.json").write_text(json.dumps(origen, ensure_ascii=False), encoding="utf-8")
+        # rename y no shutil.move: si falla, shutil.move copiaría un video de gigas.
+        archivo.rename(entrada / archivo.name)
+    except OSError as exc:
+        shutil.rmtree(entrada, ignore_errors=True)
+        return {"ok": False, "motivo": "no_se_pudo_mover", "archivo": str(archivo), "detalle": str(exc)}
+    return {"ok": True, "album": archivo.name, "papelera": str(entrada), "original": True}
+
+
+def restaurar_original(entrada, destino, raices):
+    """La parte de `restaurar` que devuelve un video propio. Corre con el candado de la papelera."""
+    nombre = destino.name
+    apartado = entrada / nombre
+    if not apartado.is_file():
+        return {"ok": False, "motivo": "ya_no_esta", "album": nombre, "papelera": str(entrada), "original": True}
+    if raiz_borrable(destino, raices) is None:
+        return {"ok": False, "motivo": "carpeta_fuera_de_raiz", "album": nombre, "carpeta": str(destino), "original": True}
+    if destino.exists():
+        return {"ok": False, "motivo": "ya_existe", "album": nombre, "carpeta": str(destino), "original": True}
+    try:
+        apartado.rename(destino)
+    except OSError as exc:
+        return {"ok": False, "motivo": "no_se_pudo_mover", "album": nombre, "detalle": str(exc), "original": True}
+    try:
+        (entrada / "origen.json").unlink()
+        entrada.rmdir()
+    except OSError:
+        pass  # el video ya volvió; lo que quede de la entrada lo borra vaciar_papelera
+    return {"ok": True, "album": nombre, "carpeta": str(destino), "original": True}
+
+
+def video_programado(video_id):
+    """Si `programar` ya dejó programado ese video (su línea en programados.jsonl, que va justo
+    antes de sacarlo de pendientes)."""
+    try:
+        with open(PROGRAMADOS_JSONL, "r", encoding="utf-8") as archivo:
+            lineas = archivo.read().splitlines()
+    except FileNotFoundError:
+        return False
+    for linea in lineas:
+        try:
+            if json.loads(linea).get("video_id") == video_id:
+                return True
+        except (ValueError, AttributeError):
+            continue
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -3326,6 +3658,24 @@ def parse_args(argv=None):
 
     sub.add_parser("vaciar_papelera", help="Borra lo que lleva más de 24 h en la papelera.")
 
+    p = sub.add_parser(
+        "siguiente_original",
+        help="El próximo video propio (lyric video o letra vieja) para ofrecer subir, sin subirlo.",
+    )
+    p.add_argument(
+        "--excluir", action="append", default=[], help="Archivo que se salta (repetible): los que el usuario descartó."
+    )
+
+    p = sub.add_parser(
+        "subir_original", help="Sube como privado un video propio; `programar` lo programa después."
+    )
+    p.add_argument("--archivo", required=True, help="Archivo devuelto por siguiente_original.")
+
+    p = sub.add_parser(
+        "papelera_original", help="Aparta en la papelera un video propio que YouTube ya procesó."
+    )
+    p.add_argument("--archivo", required=True, help="Archivo que subir_original subió.")
+
     p = sub.add_parser("programar", help="Revisa reclamos y programa la fecha de publicación.")
     p.add_argument("--video-id", required=True)
     p.add_argument(
@@ -3436,6 +3786,12 @@ def main(argv=None):
         return responder(restaurar(args.papelera))
     if args.comando == "vaciar_papelera":
         return responder(vaciar_papelera())
+    if args.comando == "siguiente_original":
+        return responder(siguiente_original(excluir=args.excluir))
+    if args.comando == "subir_original":
+        return responder(subir_original(args.archivo))
+    if args.comando == "papelera_original":
+        return responder(papelera_original(args.archivo))
     if args.comando == "programar":
         reclamo = None if args.reclamo is None else args.reclamo == "si"
         return responder(programar(args.video_id, esperar=args.esperar, reclamo=reclamo))

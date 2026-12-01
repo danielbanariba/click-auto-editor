@@ -54,6 +54,7 @@ User decisions that hold everywhere:
 - Nothing deletes or disputes a video on YouTube without a Telegram button press.
 - `eliminar` never deletes an album: it moves it to `Papelera/` for 24 h ("↩️ Deshacer"). The
   published registry and the band blacklist only move folders aside.
+- Own videos (finished lyric videos and old `(Letra)` files, never concerts) are offered one at a time, and the local file goes to the 24 h trash only once YouTube processed the upload.
 - Claims are disputed, never appealed. The daily `apelar` covers age restrictions and limited ads.
 - The monetization questionnaire is always answered "Nada de lo anterior".
 - Cover censorship fills solid black boxes, never blur or pixelation.
