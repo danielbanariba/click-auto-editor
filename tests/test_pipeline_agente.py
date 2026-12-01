@@ -1827,7 +1827,8 @@ class TestVideosPropios(unittest.TestCase):
     def test_subir_un_video_propio_no_borra_el_archivo_ni_toca_el_registro_de_albumes(self):
         # Defecto: borrar el archivo antes de que YouTube lo procese deja sin copia si falla; y
         # una fila en el registro de álbumes haría que `buscar` aparte un álbum de igual nombre.
-        final = self.cancion("anagnorisis")
+        # El título tiene la forma "banda - álbum": con otra, el registro descartaría la fila igual.
+        final = self.cancion("anagnorisis", descripcion="Banda - Tema\n\nTexto")
 
         resultado = pa.subir_original(final, uploader=self.uploader(lambda *a, **k: {"id": "VID1"}))
 

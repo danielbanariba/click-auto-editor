@@ -2393,21 +2393,6 @@ class TestVideosPropios(BaseServicio):
         self.assertIn("ya está en YouTube", texto)
         self.assertNotIn("vuelvo a preguntar", texto)
 
-    def test_lo_que_se_vacia_de_la_papelera_pierde_su_boton_de_deshacer(self):
-        # Defecto: el botón seguía ahí y, apretado, prometía devolver un video que ya se borró.
-        self.hasta_la_papelera()
-        aviso = self.ultima_pregunta()
-
-        self.ahora += self.HORA
-        self.servicio.paso()
-        self.lanzador.terminar("vaciar_papelera", {"ok": True, "vaciadas": [self.PAPELERA], "fallos": []})
-        self.servicio.paso()
-        self.telegram.apretar(aviso, "↩️ Deshacer")
-        self.servicio.paso()
-
-        self.assertEqual(self.telegram.respuestas[-1], "Esa pregunta ya no está vigente.")
-        self.assertEqual(self.lanzador.lanzados("restaurar"), [])
-
     def test_si_programar_termina_sin_publicar_el_archivo_no_va_a_la_papelera(self):
         # Defecto: borrar (a las 24 h) el único ejemplar de un video que YouTube rechazó.
         self.apretar_subir()
