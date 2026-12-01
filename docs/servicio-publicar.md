@@ -314,9 +314,15 @@ liricos, y el video de los conciertos en vivo para ir vaciando poco a poco el di
      that file to `Papelera/` next to its root (`~/lyric-videos/Papelera`, `.../DIsco Duro de
      500GB/Papelera`: the same disk, so it is a rename). The song's other files stay. The notice
      "🗑 Pasé … a la papelera" carries "↩️ Deshacer".
-  4. `papelera_original` refuses a file that is not in `originales_subidos.json`. If `programar`
-     ends without a published video (`fallo`, `no_existe`, `copia_retirada`, `inexistente`,
-     `no_es_privado`), the file stays in place and the service says so. Once the service restarts it
+  4. `papelera_original` refuses a file that is not in `originales_subidos.json`, and a file whose
+     size or modification time differs from the upload's (`archivo_cambiado`: a new render made
+     while `programar` waited is not the copy on YouTube). If `programar` ends without a published
+     video (`fallo`, `no_existe`, `copia_retirada`, `inexistente`, `no_es_privado`), the file stays
+     in place and the service says so. After `inexistente` or `fallo` YouTube has no usable copy, so
+     the row gets `"reofrecer": true` and the file is offered again; its `subido_en` still counts for
+     the daily limit. `no_existe` without an answer from Studio is not proof, so it is not offered
+     again. An unreadable `originales_subidos.json` makes the three steps answer
+     `registro_ilegible` (nothing is offered, uploaded or moved) and the limit counts albums only. Once the service restarts it
      takes the video up where it was: `subir_original` again (it returns the same video id if the
      upload had finished), `programar` from `pendientes.json`, or the trash move; if `programar`
      finished while the service was down it checks `programados.jsonl`, and with no trace of the video it

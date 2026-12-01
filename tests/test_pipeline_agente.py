@@ -1913,6 +1913,51 @@ class TestVideosPropios(unittest.TestCase):
         self.assertTrue(final.is_file())
         self.assertFalse((self.canciones.parent / "Papelera").exists())
 
+    def test_la_papelera_no_aparta_un_video_que_cambio_desde_que_se_subio(self):
+        # Defecto: un render nuevo hecho mientras `programar` esperaba iba a la papelera (y a las
+        # 24 h se borraba) aunque en YouTube quedó la versión anterior.
+        final = self.cancion("anagnorisis")
+        self.subido(final)
+        final.write_bytes(b"video final, render nuevo")
+
+        resultado = pa.papelera_original(final)
+
+        self.assertEqual((resultado["ok"], resultado["motivo"]), (False, "archivo_cambiado"))
+        self.assertEqual(final.read_bytes(), b"video final, render nuevo")
+        self.assertFalse((self.canciones.parent / "Papelera").exists())
+
+    def test_un_registro_de_originales_ilegible_no_ofrece_ni_sube_ni_aparta_nada(self):
+        # Defecto: con el registro roto, `siguiente_original` ofrecía de nuevo lo ya subido (o los
+        # pasos caían sin respuesta JSON).
+        final = self.cancion("anagnorisis")
+        for contenido in ("{", "[]"):
+            pa.ORIGINALES_JSON.parent.mkdir(parents=True, exist_ok=True)
+            pa.ORIGINALES_JSON.write_text(contenido, encoding="utf-8")
+
+            ofrecido = pa.siguiente_original()
+            subido = pa.subir_original(
+                final, uploader=self.uploader(lambda *a, **k: self.fail("subió con el registro roto"))
+            )
+            apartado = pa.papelera_original(final)
+
+            for resultado in (ofrecido, subido, apartado):
+                self.assertEqual((resultado["ok"], resultado["motivo"]), (False, "registro_ilegible"), contenido)
+            self.assertTrue(final.is_file())
+
+    def test_un_video_que_youtube_no_tiene_se_vuelve_a_ofrecer_y_no_va_a_la_papelera(self):
+        # Defecto: el archivo quedaba para siempre sin ofrecer y sin apartar, sin copia en YouTube.
+        final = self.cancion("anagnorisis")
+        self.subido(final)
+
+        pa.reofrecer_original(final)
+
+        self.assertEqual(pa.siguiente_original()["archivo"], str(final))
+        apartado = pa.papelera_original(final)
+        self.assertEqual((apartado["ok"], apartado["motivo"]), (False, "no_esta_subido"))
+        resubido = pa.subir_original(final, uploader=self.uploader(lambda *a, **k: {"id": "VID2"}))
+        self.assertEqual((resubido.get("ya_subido"), resubido["video_id"]), (None, "VID2"))
+        self.assertNotIn("reofrecer", pa.leer_originales_subidos()[str(final)])
+
     def test_la_papelera_repetida_devuelve_la_misma_entrada(self):
         # Defecto: el servicio se reinicia con el video ya apartado, relanza el paso y recibe un
         # error en vez de la entrada: el aviso con ↩️ Deshacer nunca sale.

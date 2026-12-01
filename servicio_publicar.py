@@ -71,6 +71,10 @@ MOTIVOS_RESTAURAR = {
     "carpeta_fuera_de_raiz": "su lugar de antes ya no es una carpeta mía; sigue en la papelera",
     "no_se_pudo_mover": "no se pudo mover; sigue en la papelera",
 }
+# Por qué `papelera_original` no apartó un video propio, cuando el código solo no se entiende.
+MOTIVOS_PAPELERA_ORIGINAL = {
+    "archivo_cambiado": "cambió desde que lo subí, ¿lo volviste a renderizar?; en YouTube quedó la versión anterior",
+}
 # Lo mismo para un video propio (`papelera_original`): es un archivo, no una carpeta.
 MOTIVOS_RESTAURAR_ORIGINAL = {
     **MOTIVOS_RESTAURAR,
@@ -524,7 +528,11 @@ def subidas_recientes(ahora):
         fila["fecha"] for fila in registro_publicados.leer(pa.REGISTRO_PUBLICADOS).filas
         if fila["origen"] == "subir"
     ]
-    fechas += [subido.get("subido_en") for subido in pa.leer_originales_subidos().values()]
+    try:
+        fechas += [subido.get("subido_en") for subido in pa.leer_originales_subidos().values()]
+    except pa.RegistroOriginalesIlegible as exc:
+        # El límite de los álbumes no puede caer por el registro de los videos propios.
+        log.warning("No pude leer las subidas de videos propios para el límite: %s", exc)
     momentos = []
     for fecha in fechas:
         try:
@@ -936,17 +944,27 @@ class Servicio:
         self.guardar()
         self.lanzar_paso("papelera_original", "--archivo", original["archivo"])
 
-    def cerrar_original(self, video_id, razon):
-        """El video propio no llegó a publicarse: el archivo se queda en su lugar y se sigue con otro."""
+    def cerrar_original(self, video_id, razon, reofrecer=False):
+        """El video propio no llegó a publicarse: el archivo se queda en su lugar y se sigue con otro.
+
+        Con `reofrecer` (YouTube no tiene una copia usable) se lo puede volver a ofrecer más adelante.
+        """
         original = self.estado["original"]
         if not original or original.get("video_id") != video_id:
             return
         self.estado["original"] = None
         self.guardar()
-        self.avisar(
+        texto = (
             f"📁 {Path(original['archivo']).name} sigue en su lugar: no lo mandé a la papelera "
             f"porque {razon}."
         )
+        if reofrecer:
+            try:
+                pa.reofrecer_original(original["archivo"])
+                texto += " Te lo vuelvo a ofrecer más adelante."
+            except (OSError, pa.RegistroOriginalesIlegible) as exc:
+                log.warning("No pude marcar %s para volver a ofrecerlo: %s", original["archivo"], exc)
+        self.avisar(texto)
 
     def texto_de_original(self, candidato):
         tipo = {"lyric_video": "Lyric video terminado", "letra_vieja": "Letra vieja"}.get(
@@ -1036,10 +1054,8 @@ class Servicio:
             )
             return
         motivo = resultado.get("motivo")
-        self.avisar(
-            f"❌ No pude pasar {nombre} a la papelera ({resultado.get('detalle') or motivo}). "
-            "Sigue donde estaba."
-        )
+        razon = MOTIVOS_PAPELERA_ORIGINAL.get(motivo) or resultado.get("detalle") or motivo
+        self.avisar(f"❌ No pude pasar {nombre} a la papelera ({razon}). Sigue donde estaba.")
 
     # -- resultados de cada paso -------------------------------------------
 
@@ -1515,10 +1531,12 @@ class Servicio:
                 f"🗑 YouTube ya no tiene {nombre}: no está ni en la API ni en Studio.\n"
                 "Lo saqué de los pendientes de programar y no vuelvo a avisar."
             )
-            self.cerrar_original(video_id, "YouTube ya no tiene el video")
+            self.cerrar_original(video_id, "YouTube ya no tiene el video", reofrecer=True)
         elif motivo in ("fallo", "no_existe"):
             self.avisar(f"❌ YouTube rechazó o perdió el video {video_id} ({motivo}).")
-            self.cerrar_original(video_id, "YouTube rechazó o perdió el video")
+            # "fallo": YouTube no pudo procesarlo, no hay copia usable. "no_existe" sin respuesta
+            # de Studio no asegura que no esté: volver a subirlo podría duplicarlo.
+            self.cerrar_original(video_id, "YouTube rechazó o perdió el video", reofrecer=motivo == "fallo")
         elif motivo == "no_es_privado":
             self.avisar(f"⚠️ {video_id} ya no es privado: no lo programo.")
             self.cerrar_original(video_id, "el video ya no es privado")

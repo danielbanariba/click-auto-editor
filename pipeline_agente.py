@@ -1616,33 +1616,82 @@ def candidatos_originales():
     return candidatos + candidatos_letras_viejas()
 
 
+class RegistroOriginalesIlegible(ValueError):
+    """originales_subidos.json existe pero no se puede leer: nada se ofrece, sube ni aparta con él."""
+
+
 def leer_originales_subidos():
     try:
-        return json.loads(ORIGINALES_JSON.read_text(encoding="utf-8"))
+        subidos = json.loads(ORIGINALES_JSON.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
+    except ValueError as exc:
+        raise RegistroOriginalesIlegible(f"{ORIGINALES_JSON}: {exc}") from exc
+    if not isinstance(subidos, dict):
+        raise RegistroOriginalesIlegible(f"{ORIGINALES_JSON}: no es un objeto JSON")
+    return subidos
 
 
-def anotar_original_subido(archivo, video_id, titulo, subido_en=None):
-    """Anota que el video propio ya está en YouTube. `subido_en` cuenta para el límite diario."""
+def guardar_originales_subidos(subidos):
+    ORIGINALES_JSON.parent.mkdir(parents=True, exist_ok=True)
+    temporal = ORIGINALES_JSON.with_name(f"{ORIGINALES_JSON.name}.{os.getpid()}.tmp")
+    temporal.write_text(json.dumps(subidos, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporal.replace(ORIGINALES_JSON)
+
+
+def huella_de(archivo):
+    """Tamaño y fecha de modificación: si cambian, el archivo ya no es el que se subió."""
+    datos = Path(archivo).stat()
+    return {"tamano": datos.st_size, "modificado_ns": datos.st_mtime_ns}
+
+
+def anotar_original_subido(archivo, video_id, titulo, subido_en=None, huella=None):
+    """Anota que el video propio ya está en YouTube. `subido_en` cuenta para el límite diario.
+
+    `huella` es la del archivo que se subió (por defecto, la de ahora): `papelera_original` no
+    aparta un archivo que cambió desde entonces, por ejemplo un render nuevo. Sin archivo no hay
+    huella, y entonces `papelera_original` no lo aparta nunca.
+    """
     subido_en = subido_en or datetime.now().astimezone()
+    if huella is None:
+        try:
+            huella = huella_de(archivo)
+        except FileNotFoundError:
+            huella = {}
     with bloqueo("originales"):
         subidos = leer_originales_subidos()
         subidos[str(archivo)] = {
             "video_id": video_id,
             "titulo": titulo,
             "subido_en": subido_en.isoformat(timespec="seconds"),
+            **huella,
         }
-        ORIGINALES_JSON.parent.mkdir(parents=True, exist_ok=True)
-        temporal = ORIGINALES_JSON.with_name(f"{ORIGINALES_JSON.name}.{os.getpid()}.tmp")
-        temporal.write_text(json.dumps(subidos, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporal.replace(ORIGINALES_JSON)
+        guardar_originales_subidos(subidos)
+
+
+def reofrecer_original(archivo):
+    """YouTube no tiene una copia usable del video (la perdió o falló al procesarlo): se puede volver
+    a ofrecer y subir. La fila se queda, con su `subido_en`, porque esa subida contó en el límite."""
+    with bloqueo("originales"):
+        subidos = leer_originales_subidos()
+        if str(archivo) not in subidos:
+            return
+        subidos[str(archivo)]["reofrecer"] = True
+        guardar_originales_subidos(subidos)
+
+
+def ya_subidos(subidos):
+    """Los archivos que tienen una copia en YouTube (sin los que se pueden volver a ofrecer)."""
+    return {archivo for archivo, fila in subidos.items() if not fila.get("reofrecer")}
 
 
 def siguiente_original(excluir=()):
     """El próximo video propio para ofrecer, sin subirlo: el primero que no se descartó (`excluir`,
     los que el usuario contestó «No subir») ni se subió ya (aunque ↩️ Deshacer lo haya devuelto)."""
-    excluidos = set(excluir) | set(leer_originales_subidos())
+    try:
+        excluidos = set(excluir) | ya_subidos(leer_originales_subidos())
+    except RegistroOriginalesIlegible as exc:
+        return {"ok": False, "motivo": "registro_ilegible", "detalle": str(exc)}
     for candidato in candidatos_originales():
         if candidato["archivo"] not in excluidos:
             return {"ok": True, **candidato}
@@ -1657,8 +1706,11 @@ def subir_original(archivo, uploader=None):
     Un video ya subido (el servicio se reinició a mitad del paso) devuelve el mismo `video_id`.
     """
     archivo = Path(archivo)
-    previo = leer_originales_subidos().get(str(archivo))
-    if previo:
+    try:
+        previo = leer_originales_subidos().get(str(archivo))
+    except RegistroOriginalesIlegible as exc:
+        return {"ok": False, "motivo": "registro_ilegible", "detalle": str(exc), "archivo": str(archivo)}
+    if previo and not previo.get("reofrecer"):
         return {"ok": True, "ya_subido": True, "video_id": previo["video_id"], "titulo": previo["titulo"]}
     candidato = next((c for c in candidatos_originales() if c["archivo"] == str(archivo)), None)
     if candidato is None:
@@ -1667,6 +1719,8 @@ def subir_original(archivo, uploader=None):
     uploader = uploader or uploader_real()
     log = ruta_log("subir_original")
     metadata = {"title": candidato["titulo"], "description": candidato["descripcion"]}
+    # La del archivo que se sube: un render nuevo durante la subida ya no es el que quedó en YouTube.
+    huella = huella_de(archivo)
     with open(log, "w", encoding="utf-8") as salida, contextlib.redirect_stdout(salida):
         uploader.cargar_env()
         youtube, fallo = cliente_de_subida(uploader)
@@ -1687,7 +1741,7 @@ def subir_original(archivo, uploader=None):
         return {"ok": False, "motivo": "sin_id", "log": str(log)}
     # Sin álbum: `programar` no anota nada en el registro de álbumes para este video.
     registrar_pendiente(video_id, metadata["title"], None, datetime.now().astimezone())
-    anotar_original_subido(archivo, video_id, metadata["title"])
+    anotar_original_subido(archivo, video_id, metadata["title"], huella=huella)
     return {
         "ok": True,
         "video_id": video_id,
@@ -1734,8 +1788,14 @@ def papelera_original(archivo):
     raiz = raiz_borrable(archivo, raices_de_originales())
     if raiz is None:
         return {"ok": False, "motivo": "archivo_fuera_de_raiz", "archivo": str(archivo)}
-    if str(archivo) not in leer_originales_subidos():
+    try:
+        fila = leer_originales_subidos().get(str(archivo))
+    except RegistroOriginalesIlegible as exc:
+        return {"ok": False, "motivo": "registro_ilegible", "detalle": str(exc), "archivo": str(archivo)}
+    if not fila or fila.get("reofrecer"):
         return {"ok": False, "motivo": "no_esta_subido", "archivo": str(archivo)}
+    if huella_de(archivo) != {"tamano": fila.get("tamano"), "modificado_ns": fila.get("modificado_ns")}:
+        return {"ok": False, "motivo": "archivo_cambiado", "archivo": str(archivo)}
     entrada = papelera_de(raiz) / f"{datetime.now():%Y%m%d-%H%M%S}-{os.urandom(3).hex()}"
     try:
         # Sin exist_ok: una entrada con el mismo nombre es de otro video y no se toca.

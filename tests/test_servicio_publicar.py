@@ -2462,6 +2462,46 @@ class TestVideosPropios(BaseServicio):
 
         self.assertEqual(self.lanzador.lanzados("papelera_original"), [])
 
+    def programar_termina_sin_copia_en_youtube(self, motivo):
+        pa.anotar_original_subido(self.ARCHIVO, "VID1", self.TITULO, huella={"tamano": 1, "modificado_ns": 1})
+        self.apretar_subir()
+        self.subido()
+        self.lanzador.terminar("programar", {"ok": False, "motivo": motivo, "video_id": "VID1"})
+        self.servicio.paso()
+
+    def test_si_youtube_ya_no_tiene_el_video_propio_lo_vuelve_a_ofrecer(self):
+        # Defecto: sin copia en YouTube, el archivo quedaba fuera de las preguntas para siempre.
+        self.programar_termina_sin_copia_en_youtube("inexistente")
+
+        self.assertTrue(pa.leer_originales_subidos()[self.ARCHIVO].get("reofrecer"))
+        self.assertIn("Te lo vuelvo a ofrecer", self.telegram.mensajes[-1]["texto"])
+        self.assertEqual(self.lanzador.lanzados("papelera_original"), [])
+
+    def test_si_youtube_no_pudo_procesar_el_video_propio_lo_vuelve_a_ofrecer(self):
+        self.programar_termina_sin_copia_en_youtube("fallo")
+
+        self.assertTrue(pa.leer_originales_subidos()[self.ARCHIVO].get("reofrecer"))
+        self.assertIn("Te lo vuelvo a ofrecer", self.telegram.mensajes[-1]["texto"])
+        self.assertEqual(self.lanzador.lanzados("papelera_original"), [])
+
+    def test_si_el_video_propio_cambio_desde_la_subida_dice_por_que_no_lo_aparta(self):
+        # Defecto: el aviso decía el código crudo y no que el archivo es otro render.
+        self.apretar_subir()
+        self.subido()
+        self.programado()
+
+        self.lanzador.terminar("papelera_original", {"ok": False, "motivo": "archivo_cambiado"})
+        self.servicio.paso()
+
+        self.assertIn("cambió desde que lo subí", self.telegram.mensajes[-1]["texto"])
+
+    def test_un_registro_de_originales_ilegible_no_rompe_la_cuenta_del_limite(self):
+        # Defecto: el registro de los videos propios roto hacía caer el manejo del límite de los
+        # álbumes, que antes no dependía de ese archivo.
+        pa.ORIGINALES_JSON.write_text("{", encoding="utf-8")
+
+        self.assertEqual(sp.subidas_recientes(datetime.now().astimezone()), [])
+
     def test_si_la_papelera_falla_avisa_donde_quedo_y_no_lo_vuelve_a_ofrecer(self):
         # Defecto: un fallo callado, o frenar para siempre las preguntas por videos propios.
         self.apretar_subir()
