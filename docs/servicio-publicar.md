@@ -260,7 +260,15 @@ Channel. Since 2026-11-30 the service publishes to `UCq7P63C7hEXTbBajaE99Y1Q`
   - the playlist cache and checkpoint;
   - a copy of `servicio.json` taken before its 35 video questions were removed.
 - The old tokens are in `credentials/canal_suspendido_2026-11-30/`.
-- The published registry, `subidos` and `rechazados` were kept.
+- `rechazados` was kept. The rest of the old channel's state was moved out the same day:
+  - The registry rows with origin `canal` and `subir` (2527) were removed. They named videos of
+    the closed channel, and `buscar` kept moving those albums to `Ya publicados/` (Mutilated By
+    Zombies was the first notice). The full registry is backed up in the folder above.
+  - The 451 `eliminar` rows stay: they are the user's own "🗑 Eliminar (ya está publicado)".
+  - The 25 albums in `Ya publicados/` no longer matched any row and went back to `Album/`.
+  - `subidos` in `servicio.json` now only holds uploads to the new channel. With the 522 old
+    names, `sembrar_publicados` (which reads that list) would have written them back as `subir`
+    rows.
 
 Studio (claim check and monetization) runs Brave headless with a copy of the
 signed-in profile (`.runtime_browser_profiles/agente`). It must launch without
