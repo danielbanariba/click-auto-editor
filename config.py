@@ -101,6 +101,11 @@ MARGEN_CENSURA = 0.5
 # (strike por desnudos y otro por derechos de autor) y se quitó el 2026-11-30: YouTube suspendió
 # ese canal y el servicio pasó a uno nuevo, sin strikes.
 NO_PUBLICAR_ANTES = None
+# Si `programar` abre Studio para activar los anuncios de cada video sin reclamo. Apagado desde el
+# 2026-11-30: el canal nuevo no está en el Programa de Socios (la API da
+# isChannelMonetizationEnabled=False), así que el paso fallaba siempre, demoraba cada publicación
+# y mandaba un aviso por video. Encenderlo cuando YouTube acepte el canal.
+ACTIVAR_MONETIZACION = False
 
 # ============================================================================
 # ARCHIVOS DEL PROYECTO

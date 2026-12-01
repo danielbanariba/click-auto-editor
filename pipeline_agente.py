@@ -43,6 +43,7 @@ from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 
 from config import (
+    ACTIVAR_MONETIZACION,
     AUDIO_FORMATS,
     CARPETA_RESCATE_RENDER,
     DIR_CENSURA,
@@ -2043,11 +2044,14 @@ def programar(
     esperar=False,
     reclamo=None,
     revisar=revisar_reclamo_en_studio,
-    activar=activar_monetizacion_en_studio,
+    activar=None,
     uploader=None,
     leer_retiro=leer_retiro_en_studio,
 ):
     uploader = uploader or uploader_real()
+    # Sin un `activar` propio decide ACTIVAR_MONETIZACION: apagado, no se abre Studio para anuncios.
+    if activar is None and ACTIVAR_MONETIZACION:
+        activar = activar_monetizacion_en_studio
     # Un video que se vuelve a programar (su reclamo se liberó) ya no está en pendientes.
     titulo = (buscar_pendiente(video_id) or {}).get("titulo") or titulo_conocido(video_id)
     log = ruta_log("programar")
@@ -2134,6 +2138,9 @@ def programar(
                 # Con reclamo el video no genera ingresos: no se intenta activar nada.
                 if con_reclamo:
                     monetizacion = {"estado": "omitida", "motivo": "con_reclamo"}
+                elif activar is None:
+                    # El canal no está en el Programa de Socios: el paso fallaría siempre.
+                    monetizacion = {"estado": "omitida", "motivo": "canal_sin_monetizacion"}
                 else:
                     monetizacion = activar_sin_frenar(activar, video_id)
                 # La fecha se elige DESPUÉS del paso de Studio, que tarda minutos: una fecha
