@@ -207,7 +207,7 @@ env/bin/python pipeline_agente.py vaciar_papelera  # deletes the trash entries o
 env/bin/python pipeline_agente.py a_censura --carpeta "<dir>"  # 🔞 Censurar: moves the album (a direct child of a source folder) to Censura/
 env/bin/python pipeline_agente.py censurar --carpeta "<Censura/dir>" --intento N  # asks the local Qwen what to cover and writes the censored candidate outside the album (never during a render)
 env/bin/python pipeline_agente.py aceptar_censura --carpeta "<Censura/dir>"  # makes the candidate the album cover, keeps the original and moves the album back to where it was
-env/bin/python pipeline_agente.py programar --video-id ID --esperar  # claim check → monetization on → public now / first free moment, or +2 years if claimed
+env/bin/python pipeline_agente.py programar --video-id ID --esperar  # claim check → monetization on (if ACTIVAR_MONETIZACION) → public now / first free moment, or +2 years if claimed
 env/bin/python pipeline_agente.py eliminar_video --video-id ID [--retirado]  # deletes the video from YouTube (irreversible; the service only runs it from a Telegram button); --retirado skips the existence check for a video YouTube removed as a copy
 env/bin/python pipeline_agente.py impugnar --video-id ID [--sin-enviar]  # disputes every claim of the video in Studio (a legal statement in the user's name); --sin-enviar fills the first form and closes it without sending
 env/bin/python pipeline_agente.py impugnar_con_ventana --video-id ID [--video-id ID]... [--sin-enviar]  # the same for several videos, in one visible Brave window that waits for the user to pass "Verifica que eres tú"
@@ -260,7 +260,15 @@ Channel. Since 2026-11-30 the service publishes to `UCq7P63C7hEXTbBajaE99Y1Q`
   - the playlist cache and checkpoint;
   - a copy of `servicio.json` taken before its 35 video questions were removed.
 - The old tokens are in `credentials/canal_suspendido_2026-11-30/`.
-- The published registry, `subidos` and `rechazados` were kept.
+- `rechazados` was kept. The rest of the old channel's state was moved out the same day:
+  - The registry rows with origin `canal` and `subir` (2527) were removed. They named videos of
+    the closed channel, and `buscar` kept moving those albums to `Ya publicados/` (Mutilated By
+    Zombies was the first notice). The full registry is backed up in the folder above.
+  - The 451 `eliminar` rows stay: they are the user's own "🗑 Eliminar (ya está publicado)".
+  - The 25 albums in `Ya publicados/` no longer matched any row and went back to `Album/`.
+  - `subidos` in `servicio.json` now only holds uploads to the new channel. With the 522 old
+    names, `sembrar_publicados` (which reads that list) would have written them back as `subir`
+    rows.
 
 Studio (claim check and monetization) runs Brave headless with a copy of the
 signed-in profile (`.runtime_browser_profiles/agente`). It must launch without
@@ -527,6 +535,16 @@ anuncios"; with anything else, or no checkbox, it cancels and the video is left
 as it was. A failure after Enviar returns `motivo = cuestionario_ya_enviado`.
 Any monetization failure never stops the video: the service sends a Telegram
 notice with the `/monetization` link of that video.
+
+`ACTIVAR_MONETIZACION` (`config.py`) turns this step on or off.
+- It has been off since 2026-11-30. The new channel is not in the YouTube Partner Program: the
+  API reports `isChannelMonetizationEnabled: False`.
+- With the step on, it failed on every unclaimed video. Each failure added minutes of Studio to
+  the publication and sent the notice above.
+- While it is off, `programar` does not open Studio for ads. It returns
+  `monetizacion = {"estado": "omitida", "motivo": "canal_sin_monetizacion"}` and sends no notice.
+- Turn it on once YouTube accepts the channel.
+- A test that passes its own `activar` to `programar` always runs it, whatever the setting.
 
 Appeals (`apelar`, `studio_apelaciones.py`) run once a day, launched by the service
 without asking (the user's decision: "Mandalo solo"); the time of the last run is

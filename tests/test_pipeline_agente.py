@@ -2326,6 +2326,41 @@ class TestProgramar(unittest.TestCase):
         self.assertEqual(resultado["monetizacion"], fallo)
         self.assertEqual(len(youtube.videos_falsos.actualizaciones), 1)
 
+    def programar_sin_activar_propio(self, youtube, monetizar):
+        """`programar` como lo corre el servicio: sin `activar`, decide ACTIVAR_MONETIZACION.
+
+        Studio no se abre de verdad: cada apertura se anota y falla como sin navegador.
+        """
+        aperturas = []
+
+        def pagina_de_studio(*args, **kwargs):
+            aperturas.append(args)
+            raise pa.NavegadorNoDisponible("prueba")
+
+        with mock.patch.object(pa, "ACTIVAR_MONETIZACION", monetizar), mock.patch.object(
+            pa, "pagina_de_studio", pagina_de_studio
+        ):
+            resultado = pa.programar("V1", reclamo=False, uploader=uploader_para_programar(youtube))
+        return resultado, aperturas
+
+    def test_con_la_monetizacion_apagada_no_abre_studio_y_publica_sin_avisar_un_fallo(self):
+        youtube = YouTubeFalso(["succeeded"])
+        resultado, aperturas = self.programar_sin_activar_propio(youtube, False)
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(aperturas, [])
+        self.assertEqual(
+            resultado["monetizacion"], {"estado": "omitida", "motivo": "canal_sin_monetizacion"}
+        )
+        self.assertEqual(len(youtube.videos_falsos.actualizaciones), 1)
+        self.assertNotIn("Monetización", resultado["resumen"])
+
+    def test_con_la_monetizacion_encendida_sigue_intentando_activarla_en_studio(self):
+        youtube = YouTubeFalso(["succeeded"])
+        resultado, aperturas = self.programar_sin_activar_propio(youtube, True)
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(len(aperturas), 1)
+        self.assertEqual(resultado["monetizacion"], {"estado": "fallo", "motivo": "prueba"})
+        self.assertEqual(len(youtube.videos_falsos.actualizaciones), 1)
 
     def test_un_fallo_inesperado_del_paso_de_studio_no_frena_la_publicacion(self):
         errores = [
