@@ -97,9 +97,10 @@ MODELO_CENSURA = "qwen3.6:27b"
 # el doble en cada dimensión.
 MARGEN_CENSURA = 0.5
 # Ningún video sin reclamo sale público antes de este día (medianoche, hora local): `programar`
-# lo programa desde ahí. El 2026-11-16 el canal recibió un strike por desnudos y otro por derechos
-# de autor. None quita la veda; pasado ese día no cambia nada.
-NO_PUBLICAR_ANTES = "2027-01-06"
+# lo programa desde ahí. None quita la veda; pasado ese día no cambia nada. Se puso el 2026-11-16
+# (strike por desnudos y otro por derechos de autor) y se quitó el 2026-11-30: YouTube suspendió
+# ese canal y el servicio pasó a uno nuevo, sin strikes.
+NO_PUBLICAR_ANTES = None
 
 # ============================================================================
 # ARCHIVOS DEL PROYECTO

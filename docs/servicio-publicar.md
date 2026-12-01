@@ -226,17 +226,41 @@ otherwise it is scheduled for the earliest moment that keeps one hour from
 every published or scheduled video. Claimed videos go two years ahead, on the
 first free hour, and monetization is not attempted for them.
 
-No unclaimed video goes public before `NO_PUBLICAR_ANTES` (`config.py`, currently
-"2027-01-06", local midnight).
+No unclaimed video goes public before `NO_PUBLICAR_ANTES` (`config.py`, a date at local
+midnight; currently `None`, so there is no embargo).
 - Until that day `programar` schedules the video, private, for the first moment from that
   midnight that keeps one hour from every other video. The upload notice then says
   "programado para ...".
 - This holds for every path through `programar`: a new upload, a video freed from its claim, and
   "▶️ Programar" on a private video with no date.
-- This was added on 2026-11-16, after the channel got a nudity strike and a copyright strike on
-  the same day.
+- This was added on 2026-11-16 ("2027-01-06"), after the channel got a nudity strike and a
+  copyright strike on the same day. It was removed on 2026-11-30, when the service moved to a new
+  channel (see "Channel" below).
 - Once the day has passed it changes nothing, and `None` removes it.
 - `3. subir_video_API.py`, run by hand, does not read it.
+
+Channel. Since 2026-11-30 the service publishes to `UCq7P63C7hEXTbBajaE99Y1Q`
+(@DanielBanariba-c8t), on a different Google account. YouTube suspended the previous
+"Daniel Banariba" channel: every token got 403 `authenticatedUserAccountSuspended`.
+- The new channel is also named "Daniel Banariba", so check any new token with
+  `channels.list(mine=True)` against that id, never against the name.
+- Studio uses the Brave profile "Profile 1", which is signed in to the new account. `.env`
+  carries `PLAYWRIGHT_PROFILE_NAME=Profile 1`, with no quotes: `cargar_env` does not strip them.
+- Signing out of that profile breaks every Studio step.
+- `token_upload_1` and `token_upload_2` cannot be authorized with the new account. Their Google
+  Cloud projects are in testing mode, which blocks any account that is not a test user
+  (Error 403 `access_denied`) and expires tokens after 7 days. The other 3 upload and 5
+  playlist credentials are enough.
+- The old channel's state, which describes videos and playlists that no longer exist, is in
+  `data/agente/canal_suspendido_2026-11-30/`:
+  - `programados.jsonl`, `impugnaciones.json`, `apelaciones.json` and `mapeo_canal.json`;
+  - `pendientes.json`, with 5 videos the old channel uploaded that were still waiting to be
+    scheduled. Left in place, `programar` relaunched them on every start and sent one ❌ each:
+    the API no longer finds them, and Studio does not report them as gone;
+  - the playlist cache and checkpoint;
+  - a copy of `servicio.json` taken before its 35 video questions were removed.
+- The old tokens are in `credentials/canal_suspendido_2026-11-30/`.
+- The published registry, `subidos` and `rechazados` were kept.
 
 Studio (claim check and monetization) runs Brave headless with a copy of the
 signed-in profile (`.runtime_browser_profiles/agente`). It must launch without
