@@ -239,6 +239,29 @@ midnight; currently `None`, so there is no embargo).
 - Once the day has passed it changes nothing, and `None` removes it.
 - `3. subir_video_API.py`, run by hand, does not read it.
 
+Channel. Since 2026-11-30 the service publishes to `UCq7P63C7hEXTbBajaE99Y1Q`
+(@DanielBanariba-c8t), on a different Google account. YouTube suspended the previous
+"Daniel Banariba" channel: every token got 403 `authenticatedUserAccountSuspended`.
+- The new channel is also named "Daniel Banariba", so check any new token with
+  `channels.list(mine=True)` against that id, never against the name.
+- Studio uses the Brave profile "Profile 1", which is signed in to the new account. `.env`
+  carries `PLAYWRIGHT_PROFILE_NAME=Profile 1`, with no quotes: `cargar_env` does not strip them.
+- Signing out of that profile breaks every Studio step.
+- `token_upload_1` and `token_upload_2` cannot be authorized with the new account. Their Google
+  Cloud projects are in testing mode, which blocks any account that is not a test user
+  (Error 403 `access_denied`) and expires tokens after 7 days. The other 3 upload and 5
+  playlist credentials are enough.
+- The old channel's state, which describes videos and playlists that no longer exist, is in
+  `data/agente/canal_suspendido_2026-11-30/`:
+  - `programados.jsonl`, `impugnaciones.json`, `apelaciones.json` and `mapeo_canal.json`;
+  - `pendientes.json`, with 5 videos the old channel uploaded that were still waiting to be
+    scheduled. Left in place, `programar` relaunched them on every start and sent one ❌ each:
+    the API no longer finds them, and Studio does not report them as gone;
+  - the playlist cache and checkpoint;
+  - a copy of `servicio.json` taken before its 35 video questions were removed.
+- The old tokens are in `credentials/canal_suspendido_2026-11-30/`.
+- The published registry, `subidos` and `rechazados` were kept.
+
 Studio (claim check and monetization) runs Brave headless with a copy of the
 signed-in profile (`.runtime_browser_profiles/agente`). It must launch without
 Playwright's `--password-store=basic` / `--use-mock-keychain` flags (so Brave
