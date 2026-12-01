@@ -67,9 +67,14 @@ INTERVALO_ORIGINALES_S = 3600
 # Por qué no se pudo devolver un álbum de la papelera (`restaurar`).
 MOTIVOS_RESTAURAR = {
     "ya_no_esta": "ya no está en la papelera (se vacía a las 24 h)",
-    "ya_existe": "ya hay algo con ese nombre en su lugar y no lo piso; sigue en la papelera",
+    "ya_existe": "ya hay una carpeta con ese nombre en su lugar y no la piso; sigue en la papelera",
     "carpeta_fuera_de_raiz": "su lugar de antes ya no es una carpeta mía; sigue en la papelera",
     "no_se_pudo_mover": "no se pudo mover; sigue en la papelera",
+}
+# Lo mismo para un video propio (`papelera_original`): es un archivo, no una carpeta.
+MOTIVOS_RESTAURAR_ORIGINAL = {
+    **MOTIVOS_RESTAURAR,
+    "ya_existe": "ya hay un archivo con ese nombre en su lugar y no lo piso; sigue en la papelera",
 }
 # Cuántos álbumes apartados (ya publicados o de la lista negra) lista un aviso; del resto, cuántos más.
 MAX_APARTADOS_EN_AVISO = 10
@@ -1456,7 +1461,8 @@ class Servicio:
             )
             return
         motivo = resultado.get("motivo")
-        self.avisar(f"❌ No pude devolver {album}: {MOTIVOS_RESTAURAR.get(motivo, motivo)}.")
+        motivos = MOTIVOS_RESTAURAR_ORIGINAL if resultado.get("original") else MOTIVOS_RESTAURAR
+        self.avisar(f"❌ No pude devolver {album}: {motivos.get(motivo, motivo)}.")
 
     def tras_programar(self, resultado, argumentos):
         video_id = valor(argumentos, "--video-id")

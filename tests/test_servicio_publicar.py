@@ -445,6 +445,18 @@ class TestAntesDeRenderizar(BaseServicio):
         self.assertIn("No pude devolver Banda - Disco", texto)
         self.assertIn("ya no está en la papelera", texto)
 
+    def test_deshacer_un_album_con_otra_carpeta_en_su_lugar_habla_de_una_carpeta(self):
+        # Defecto: el aviso de los videos propios ("ya hay algo", "un archivo") reemplazó al de los
+        # álbumes, que siempre son carpetas.
+        _, aviso = self.eliminar_desde_la_pregunta()
+
+        self.telegram.apretar(aviso, "↩️ Deshacer")
+        self.servicio.paso()
+        self.lanzador.terminar("restaurar", {"ok": False, "motivo": "ya_existe", "album": "Banda - Disco"})
+        self.servicio.paso()
+
+        self.assertIn("ya hay una carpeta con ese nombre en su lugar", self.telegram.mensajes[-1]["texto"])
+
     def test_si_no_se_puede_eliminar_avisa_que_quedo_en_la_cola(self):
         _, pregunta = self.preguntar_antes_de_renderizar()
 
@@ -2485,7 +2497,7 @@ class TestVideosPropios(BaseServicio):
         self.hasta_la_papelera()
 
         for motivo, esperado in (
-            ("ya_existe", "ya hay algo con ese nombre en su lugar"),
+            ("ya_existe", "ya hay un archivo con ese nombre en su lugar"),
             ("carpeta_fuera_de_raiz", "su lugar de antes ya no es una carpeta mía"),
         ):
             self.telegram.apretar(self.ultima_pregunta(), "↩️ Deshacer")
