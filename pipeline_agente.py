@@ -80,6 +80,12 @@ DIR_CAPTURAS = DIR_AGENTE / "capturas"
 LISTA_NEGRA_RECLAMANTES = PROJECT_ROOT / "lista_negra_reclamantes.txt"
 # Las bandas cuyos álbumes no se renderizan ni se suben (pidieron bajar sus videos o dieron strike).
 LISTA_NEGRA_BANDAS = PROJECT_ROOT / "lista_negra_bandas.txt"
+# Palabras que bloquean un género: `subir` no sube un álbum cuyo género (no su banda ni su nombre)
+# contenga alguna, sin importar mayúsculas: Porngrind, Pornogrind, "Porn Grind", "Goregrind/Porngrind".
+# El 2026-12-02 el canal recibió su primer strike de Pautas de la comunidad ("Desnudez y contenido
+# sexual": "se prohíben los audios con contenido sexual explícito") por un álbum de porngrind, y un
+# día antes un aviso por otro; un canal anterior ya fue cerrado.
+PALABRAS_GENERO_BLOQUEADO = ("porn",)
 # Los videos que ya se apelaron (o que no se pueden apelar): a ninguno se le manda nada dos veces.
 APELACIONES_JSON = DIR_AGENTE / "apelaciones.json"
 DIR_LOGS = DIR_AGENTE / "logs"
@@ -1445,6 +1451,16 @@ def vaciar_papelera(raices=None, raices_propias=None):
     return {"ok": not fallos, "vaciadas": vaciadas, "fallos": fallos}
 
 
+def genero_bloqueado(metadata):
+    """El género de la metadata, como va en el título ("Goregrind/Porngrind"), si alguno de los
+    géneros contiene una palabra de PALABRAS_GENERO_BLOQUEADO; si no, None. Solo mira el género."""
+    generos = metadata.get("genres") or []
+    for genero in generos:
+        if any(palabra in genero.casefold() for palabra in PALABRAS_GENERO_BLOQUEADO):
+            return "/".join(generos)
+    return None
+
+
 def subir(carpeta, uploader=None, sin_deathgrind=False, raices=RAICES_BORRABLES):
     carpeta = Path(carpeta)
     if not carpeta.is_dir():
@@ -1471,6 +1487,16 @@ def subir(carpeta, uploader=None, sin_deathgrind=False, raices=RAICES_BORRABLES)
         )
         if not metadata:
             return {"ok": False, "motivo": "sin_metadata", "log": str(log)}
+        genero = genero_bloqueado(metadata)
+        if genero:
+            # Antes de cualquier llamada de subida. Sin borrar nada: la carpeta (con el video 4K) se
+            # aparta en `Lista negra/` al lado de su raíz, en el mismo disco, y es un rename.
+            print(f"Género bloqueado ({genero}): {carpeta.name} no se sube.")
+            apartado = apartar_album(
+                carpeta.parent, carpeta.name, raiz.parent / DIR_LISTA_NEGRA_BANDAS.name,
+                {"album": carpeta.name, "genero": genero},
+            )
+            return {"ok": False, "motivo": "genero_bloqueado", **apartado, "log": str(log)}
         try:
             respuesta = subir_con_rotacion(uploader, youtube, video, metadata)
         except uploader.UploadLimitExceededError:

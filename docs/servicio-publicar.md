@@ -117,6 +117,33 @@ claimants). One band per line; blank lines and `#` lines are ignored.
 - It matches by band name only: a different band with the same name is blocked too, and that is
   accepted. The notice is the way to see it; move the folder back by hand if it was a namesake.
 
+Genre block (added on 2026-12-02): `subir` never uploads an album whose genre contains "porn". On
+2026-12-02 the channel got its first Community Guidelines strike, under "Nudity and sexual content":
+"En YouTube, se prohíben los audios con contenido sexual explícito". The video was a porngrind album,
+"Lesbian Tribbing Squirt - Squirt Development Clinic Princesses", and the title the service built ended
+"• [Porngrind] ⟨FULL ALBUM⟩". A day earlier a warning had come for "69 Squad - Depravada Orgia De Sangre •
+[Goregrind/Porngrind]", and a previous channel was already terminated. The user approved blocking porngrind.
+- The words are in `PALABRAS_GENERO_BLOQUEADO` (`pipeline_agente.py`, `"porn"`), matched without case, so
+  Porngrind, Pornogrind, "Porn Grind" and "Goregrind/Porngrind" are all blocked. Only the genre list of the
+  metadata `procesar_carpeta` builds is read (DeathGrind, or the audio tags when DeathGrind has none), never
+  the band or the album name: a band called "Pornography" that plays death metal still uploads. An album
+  with no genre is not blocked.
+- The check sits in `subir` right after the metadata is built and before `videos.insert`; nothing is
+  uploaded and no thumbnail, pending row or registry row is written. `subir` returns `ok: false`,
+  `motivo = genero_bloqueado`, `album`, `genero` (as in the title, "Goregrind/Porngrind"), and `destino`
+  or, when the move failed, `error`.
+- Nothing is deleted. The folder is renamed to `Lista negra/` next to its root, on the same disk
+  (`apartar_album`): `/mnt/Render/Lista negra/` for `Renderizando/`, and `BASE_DIR/Lista negra/` (the
+  band blacklist's folder) for `upload_video/`. The trash is not used: it empties itself after 24 h and
+  records the album as already published. `Lista negra/` and `Error404/` of `BASE_DIR` are on the NTFS
+  drive, and moving the 4K video there from the SSD would be a copy.
+- The service sends one notice ("⛔ No subí ... el porngrind está bloqueado desde el strike del
+  2026-12-02. Moví la carpeta a ... y no la borré. Sigo con el próximo.") and asks nothing, since trying
+  again never changes the genre. If the move failed, the notice says so, and the album is added to
+  `rechazados` so it is not checked or offered again while it sits in `Renderizando/`.
+- The genre is only known at upload, so such an album is still rendered once. To skip the render of a
+  band, add it to `lista_negra_bandas.txt`. `3. subir_video_API.py`, run by hand, does not read this rule.
+
 `eliminar` never deletes: added on 2026-11-11, after two albums that were not on YouTube were
 deleted by a mistaken press (the drive is NTFS and had no trash). It renames the album into
 `Papelera/<date>-<id>/` next to its root, on the same disk (`BASE_DIR/Papelera` for the source
@@ -201,7 +228,7 @@ option and the step ends with "expected one argument". The service does it by it
 env/bin/python pipeline_agente.py buscar [--aleatorio] [--excluir NAME]...  # next album (or a random one) (cola, Album/, EP/), skipping the excluded ones, without rendering: its folder, cover and YouTube search screenshot; already published ones → Ya publicados/, blacklisted bands → Lista negra/
 env/bin/python pipeline_agente.py renderizar             # next album (cola, Album/, EP/) → Renderizando/; already published ones → Ya publicados/, blacklisted bands → Lista negra/
 env/bin/python pipeline_agente.py verificar --carpeta "<dir>"  # audio/duration/4K checks, screenshot + YouTube search screenshot
-env/bin/python pipeline_agente.py subir --carpeta "<dir>"      # private upload, mid-video frame as thumbnail, then deletes the album folder
+env/bin/python pipeline_agente.py subir --carpeta "<dir>"      # private upload, mid-video frame as thumbnail, then deletes the album folder; a porngrind genre uploads nothing and moves the folder to Lista negra/ (genero_bloqueado)
 env/bin/python pipeline_agente.py eliminar --carpeta "<dir>"   # moves the album folder to the trash of its disk without uploading (already published); a direct child of Renderizando/, upload_video/ or a source folder
 env/bin/python pipeline_agente.py restaurar --papelera "<entry>"  # puts back an album that eliminar moved to the trash and removes its eliminar row from the registry
 env/bin/python pipeline_agente.py vaciar_papelera  # deletes the trash entries older than 24 h, albums and own videos (the service runs it every hour)

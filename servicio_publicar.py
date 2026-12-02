@@ -1245,6 +1245,9 @@ class Servicio:
             self.avisar(texto)
             self.lanzar_paso("programar", "--video-id", resultado["video_id"], "--esperar")
             return
+        if motivo == "genero_bloqueado":
+            self.avisar_genero_bloqueado(resultado, carpeta)
+            return
         # Pudo morir después de subir: si el video quedó registrado, no se pregunta otra vez.
         if self.ya_subido(album):
             return
@@ -1256,6 +1259,25 @@ class Servicio:
             self.avisar(f"❌ No pude subir {album}: {explicacion}. La carpeta ya no existe.")
             return
         self.preguntar("subir", f"❌ No pude subir {album}: {explicacion}.\n\n¿Reintento?", carpeta=carpeta)
+
+    def avisar_genero_bloqueado(self, resultado, carpeta):
+        """`subir` no subió el álbum por su género: un aviso, sin preguntar, porque reintentar no
+        cambia el género. Si la carpeta no se pudo apartar, sigue en su sitio y no se vuelve a ofrecer."""
+        album = Path(carpeta).name
+        texto = (
+            f"⛔ No subí {album} ({resultado.get('genero')}): el porngrind está bloqueado desde el "
+            "strike del 2026-12-02."
+        )
+        if resultado.get("destino"):
+            texto += f"\nMoví la carpeta a {resultado['destino']} y no la borré. Sigo con el próximo."
+        else:
+            self.estado["rechazados"].append(album)
+            self.guardar()
+            texto += (
+                f"\n⚠️ No pude moverla ({resultado.get('error')}): sigue en {Path(carpeta).parent.name}/ "
+                "y no la ofrezco otra vez. Sigo con el próximo."
+            )
+        self.avisar(texto)
 
     def ya_subido(self, album):
         """Si el video del álbum ya quedó registrado, lo da por subido y sigue con su fecha."""

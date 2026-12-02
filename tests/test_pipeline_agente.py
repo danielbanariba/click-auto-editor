@@ -1629,6 +1629,97 @@ class TestSubir(unittest.TestCase):
         self.assertTrue(afuera.exists())
         self.assertFalse(pa.REGISTRO_PUBLICADOS.exists())
 
+    def uploader_con_generos(self, generos, subir_video, banda="Banda", titulo="Banda - Album"):
+        """Un uploader cuya metadata trae esos géneros, como la que arma `procesar_carpeta`."""
+        uploader = self.uploader(subir_video)
+        uploader.procesar_carpeta = lambda *a: {
+            "title": titulo, "description": "D", "band": banda, "genres": generos,
+        }
+        return uploader
+
+    def subir_con_generos(self, generos, carpeta=None, banda="Banda", titulo="Banda - Album"):
+        def subir_video(youtube, video, titulo_video, descripcion, **kwargs):
+            self.subidas.append(titulo_video)
+            return {"id": "abc123"}
+
+        return pa.subir(
+            carpeta or self.carpeta,
+            uploader=self.uploader_con_generos(generos, subir_video, banda, titulo),
+            sin_deathgrind=True,
+            raices=(self.raiz,),
+        )
+
+    def test_un_album_de_porngrind_no_se_sube_y_su_carpeta_se_aparta_sin_borrarse(self):
+        # Defecto: el 2026-12-02 YouTube dio un strike por un álbum de porngrind ("se prohíben los
+        # audios con contenido sexual explícito") y la subida no miraba el género.
+        resultado = self.subir_con_generos(["Goregrind", "Porngrind"])
+
+        self.assertEqual(self.subidas, [])
+        self.assertEqual(self.youtube.puestas, [])
+        self.assertEqual(
+            {k: resultado[k] for k in ("ok", "motivo", "album", "genero")},
+            {"ok": False, "motivo": "genero_bloqueado", "album": "Banda - Album",
+             "genero": "Goregrind/Porngrind"},
+        )
+        # Al lado de Renderizando/, en el mismo disco: apartarlo es un rename y no copia el video 4K.
+        destino = self.tmp / "Lista negra" / "Banda - Album"
+        self.assertEqual(resultado["destino"], str(destino))
+        self.assertFalse(self.carpeta.exists())
+        self.assertEqual((destino / "Banda - Album.mp4").read_bytes(), b"video")
+        self.assertEqual((destino / "01. pista.flac").read_bytes(), b"audio")
+        # No es un álbum subido ni uno ya publicado: ni pendiente ni fila en el registro.
+        self.assertFalse(pa.PENDIENTES_JSON.exists())
+        self.assertFalse(pa.REGISTRO_PUBLICADOS.exists())
+
+    def test_cualquier_escritura_de_porngrind_en_el_genero_bloquea_la_subida(self):
+        for generos in (["Porngrind"], ["PORNGRIND"], ["Pornogrind"], ["Porn Grind"], ["Death Metal", "Pornogore"]):
+            with self.subTest(generos=generos):
+                self.carpeta.mkdir(parents=True, exist_ok=True)
+                (self.carpeta / "Banda - Album.mp4").write_bytes(b"video")
+                destino = self.tmp / "Lista negra" / "Banda - Album"
+                shutil.rmtree(destino, ignore_errors=True)
+
+                resultado = self.subir_con_generos(generos)
+
+                self.assertEqual(resultado["motivo"], "genero_bloqueado", resultado)
+                self.assertEqual(self.subidas, [])
+                self.assertTrue((destino / "Banda - Album.mp4").is_file())
+
+    def test_si_no_puede_apartar_la_carpeta_igual_no_sube_y_lo_dice(self):
+        # Defecto: un fallo al mover llevaba a subir el álbum, o dejaba el resultado sin motivo.
+        (self.tmp / "Lista negra").write_text("un archivo ocupa el lugar de la carpeta", encoding="utf-8")
+
+        resultado = self.subir_con_generos(["Porngrind"])
+
+        self.assertEqual(resultado["motivo"], "genero_bloqueado")
+        self.assertEqual(self.subidas, [])
+        self.assertIn("error", resultado)
+        self.assertNotIn("destino", resultado)
+        self.assertEqual((self.carpeta / "Banda - Album.mp4").read_bytes(), b"video")
+
+    def test_un_genero_que_no_es_porngrind_se_sube_como_siempre(self):
+        resultado = self.subir_con_generos(["Brutal Death Metal", "Goregrind"])
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(self.subidas, ["Banda - Album"])
+        self.assertFalse(self.carpeta.exists())
+        self.assertFalse((self.tmp / "Lista negra").exists())
+
+    def test_una_banda_con_porn_en_el_nombre_pero_otro_genero_se_sube(self):
+        # Defecto posible: mirar el nombre de la banda o del álbum en vez del género.
+        carpeta = self.raiz / "Pornography - Pornographic Death"
+        carpeta.mkdir()
+        (carpeta / "Pornography - Pornographic Death.mp4").write_bytes(b"video")
+        (carpeta / "01. pista.flac").write_bytes(b"audio")
+
+        resultado = self.subir_con_generos(
+            ["Death Metal"], carpeta, banda="Pornography", titulo="Pornography - Pornographic Death"
+        )
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(self.subidas, ["Pornography - Pornographic Death"])
+        self.assertFalse((self.tmp / "Lista negra").exists())
+
     def test_carpeta_fuera_de_las_raices_no_se_sube_ni_se_borra(self):
         afuera = self.tmp / "otra" / "Banda - Album"
         shutil.copytree(self.carpeta, afuera)

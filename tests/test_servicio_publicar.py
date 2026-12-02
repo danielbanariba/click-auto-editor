@@ -1330,6 +1330,29 @@ class TestCrearLista(BaseServicio):
         self.assertEqual(len(self.lanzador.lanzados("verificar")), 1)
         self.assertEqual(len(self.lanzador.lanzados("subir")), 1)
 
+    def test_un_album_bloqueado_por_su_genero_no_frena_el_resto_de_la_lista(self):
+        # Defecto: sin tratarlo aparte, un álbum que sigue en Renderizando/ (no se pudo apartar)
+        # caía en «¿Reintento?» y frenaba la lista hasta contestar, y reintentar no cambia el género.
+        self.empezar_la_lista("Banda A - Uno", "Banda B - Dos")
+        carpeta_a = self.subiendo("Banda A - Uno")
+        carpeta_b = self.renderizado_por_adelantado("Banda B - Dos")
+        preguntas = len([m for m in self.telegram.mensajes if m["botones"]])
+
+        self.lanzador.terminar(
+            "subir",
+            {"ok": False, "motivo": "genero_bloqueado", "album": "Banda A - Uno", "genero": "Porngrind",
+             "error": "[Errno 13] Permission denied"},
+        )
+        self.servicio.paso()
+        self.lanzador.terminar("verificar", self.verificado("Banda B - Dos"))
+        self.servicio.paso()
+
+        self.assertEqual(len([m for m in self.telegram.mensajes if m["botones"]]), preguntas)
+        self.assertEqual(
+            self.lanzador.lanzados("subir"),
+            [["subir", "--carpeta", carpeta_a], ["subir", "--carpeta", carpeta_b]],
+        )
+
     def test_con_el_limite_del_canal_la_lista_espera_y_sigue_cuando_la_subida_entra(self):
         # Defecto: con el límite del canal, cada álbum restante se renderizaría y fallaría igual.
         # Solo queda el que se adelantó durante la subida: espera en Renderizando/ sin verificarse.
@@ -1573,6 +1596,74 @@ class TestLimiteDelCanal(BaseServicio):
         texto = self.ultima_pregunta()["texto"]
         self.assertIn("¿Reintento?", texto)
         self.assertIn(Path(carpeta).name, texto)
+
+
+class TestGeneroBloqueado(BaseServicio):
+    """`subir` se negó a subir un álbum de porngrind: un aviso, ninguna pregunta, y la cola sigue.
+
+    El 2026-12-02 el canal recibió un primer strike de Pautas de la comunidad por un álbum de
+    porngrind ("se prohíben los audios con contenido sexual explícito"). Reintentar no cambia el
+    género, así que no se pregunta nada.
+    """
+
+    def subir_bloqueado(self, **extra):
+        """Lleva un álbum hasta su subida y la hace terminar con `genero_bloqueado`."""
+        carpeta, mensaje = self.pedir_aprobacion("Banda - Disco")
+        self.album_en_cola("Banda - Siguiente")
+        self.telegram.apretar(mensaje, "✅ Subir")
+        self.servicio.paso()
+        self.antes = len(self.telegram.mensajes)
+        shutil.rmtree(carpeta)  # `subir` la apartó de Renderizando/
+        resultado = {
+            "ok": False, "motivo": "genero_bloqueado", "album": "Banda - Disco",
+            "genero": "Goregrind/Porngrind", "destino": "/mnt/Render/Lista negra/Banda - Disco",
+        }
+        resultado.update(extra)
+        self.lanzador.terminar("subir", resultado)
+        self.servicio.paso()
+        return carpeta
+
+    def test_avisa_una_vez_con_el_album_el_genero_y_donde_quedo_la_carpeta_sin_preguntar(self):
+        # Defecto: caía en «❌ No pude subir ...¿Reintento?» y volvía a mandar el álbum a subir.
+        carpeta = self.subir_bloqueado()
+        nuevos = self.telegram.mensajes[self.antes:]
+
+        self.assertEqual(len(nuevos), 1, nuevos)
+        aviso = nuevos[0]["texto"]
+        for dato in (
+            "Banda - Disco", "Goregrind/Porngrind", "porngrind está bloqueado", "2026-12-02",
+            "/mnt/Render/Lista negra/Banda - Disco", "no la borré",
+        ):
+            self.assertIn(dato, aviso)
+        self.assertEqual(nuevos[0]["botones"], [])
+        # Sin pregunta ni reintento: sigue con el próximo álbum de la cola.
+        self.servicio.paso()
+        self.assertEqual(len([m for m in self.telegram.mensajes if m["botones"]]), 1)
+        self.assertEqual(self.lanzador.lanzados("subir"), [["subir", "--carpeta", carpeta]])
+        self.assertEqual(self.lanzador.lanzados("buscar"), [["buscar"]])
+
+    def test_si_no_pudo_apartar_la_carpeta_lo_dice_y_no_la_vuelve_a_ofrecer(self):
+        # Defecto: el álbum seguía en Renderizando/, se verificaba otra vez y se volvía a preguntar.
+        carpeta, mensaje = self.pedir_aprobacion("Banda - Disco")
+        self.telegram.apretar(mensaje, "✅ Subir")
+        self.servicio.paso()
+        self.lanzador.terminar(
+            "subir",
+            {"ok": False, "motivo": "genero_bloqueado", "album": "Banda - Disco",
+             "genero": "Porngrind", "error": "[Errno 13] Permission denied"},
+        )
+        self.servicio.paso()
+        self.servicio.paso()
+
+        avisos = [m["texto"] for m in self.telegram.mensajes if "porngrind" in m["texto"]]
+        self.assertEqual(len(avisos), 1, avisos)
+        aviso = avisos[0]
+        self.assertIn("Banda - Disco", aviso)
+        self.assertIn("Porngrind", aviso)
+        self.assertIn("Permission denied", aviso)
+        self.assertIn("Renderizando/", aviso)
+        self.assertEqual(len(self.lanzador.lanzados("verificar")), 1)
+        self.assertEqual(len([m for m in self.telegram.mensajes if m["botones"]]), 1)
 
 
 class TestReclamos(BaseServicio):
