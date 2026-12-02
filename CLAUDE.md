@@ -58,6 +58,7 @@ User decisions that hold everywhere:
 - Claims are disputed, never appealed. The daily `apelar` covers age restrictions and limited ads.
 - The monetization questionnaire is always answered "Nada de lo anterior".
 - Cover censorship fills solid black boxes, never blur or pixelation.
+- Porngrind is never uploaded (strike of 2026-12-02): `subir` refuses an album whose genre contains "porn", moves its folder to `Lista negra/` next to its root and the service only sends a notice.
 - An ollama analysis (~17 GB of VRAM) and a render never run together.
 - No unclaimed video goes public before `NO_PUBLICAR_ANTES` (`config.py`).
 - A video id that starts with "-" goes as `--video-id=<id>`.
