@@ -19,6 +19,7 @@ content/vhs_noise.mp4
 
 data/impugnar_evidencia/
 data/agente/
+data/senales/
 
 # Artefactos de compilación y salidas de prueba
 cpp/build/

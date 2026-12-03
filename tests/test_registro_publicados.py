@@ -78,6 +78,25 @@ class TestClaveBanda(unittest.TestCase):
                 self.assertIsNone(rp.clave_banda(nombre))
 
 
+class TestBanda(unittest.TestCase):
+    def test_banda_es_el_texto_de_la_banda_sin_normalizar_y_da_la_misma_clave(self):
+        # Defecto: quien busca la banda en un sitio necesita su nombre legible (con mayúsculas y
+        # acentos), no la clave compacta; y si `banda` limpiara distinto que `clave_banda`, la clave
+        # del archivo de popularidad no coincidiría con la de la lista negra ni la del registro.
+        casos = [
+            ("Suppuration - Ecclesiastical Blasphemy (2022) [EP]", "Suppuration"),
+            ("  Ângel Dust – Álbum__2", "Ângel Dust"),
+            ("Carcass | Heartwork (1993) • [Death Metal]", "Carcass"),
+            ("Suppuration(UKR) - Discography (1992 - 1993)", "Suppuration(UKR)"),
+            ("Sin Separador", "Sin Separador"),
+            (None, ""),
+        ]
+        for nombre, esperada in casos:
+            with self.subTest(nombre=nombre):
+                self.assertEqual(rp.banda(nombre), esperada)
+                self.assertEqual(rp.clave_banda(rp.banda(nombre)), rp.clave_banda(nombre))
+
+
 class TestLeerBandas(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())

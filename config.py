@@ -119,6 +119,9 @@ ACTIVAR_MONETIZACION = False
 # ============================================================================
 
 PROJECT_ROOT = Path(__file__).parent
+# Descargas en metal-tracker de cada banda de la cola (`python -m senales metal-tracker bandas`).
+# `buscar` las usa para alternar: un álbum de la banda más bajada, otro en el orden de siempre.
+RUTA_POPULARIDAD_BANDAS = PROJECT_ROOT / "data" / "senales" / "popularidad_bandas.json"
 INTRO_VIDEO = PROJECT_ROOT / "content" / "0000000000000000.mp4"
 PLAYWRIGHT_PROFILE_DIR = PROJECT_ROOT / ".playwright_profile"
 PLAYWRIGHT_SELECTORS_DIR = PROJECT_ROOT / "selectores"

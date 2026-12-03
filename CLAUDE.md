@@ -60,6 +60,9 @@ User decisions that hold everywhere:
 - Cover censorship fills solid black boxes, never blur or pixelation.
 - Porngrind is never uploaded (strike of 2026-12-02): `subir` refuses an album whose genre contains "porn", moves its folder to `Lista negra/` next to its root and the service only sends a notice.
 - An ollama analysis (~17 GB of VRAM) and a render never run together.
+- Outside `/aleatorio`, `buscar` alternates (user's choice of 2026-12-03): one album from the queue band most
+  downloaded on metal-tracker, one in the usual order (newest first). Each offer is logged as `popular` or `nuevo`
+  so the views of each side can be compared. metal-tracker is read for metadata only, never a torrent.
 - No unclaimed video goes public before `NO_PUBLICAR_ANTES` (`config.py`).
 - A video id that starts with "-" goes as `--video-id=<id>`.
 
@@ -202,6 +205,11 @@ Central config for all scripts. Key settings:
 - `data/agente/ya_publicados.tsv`: registry of already published albums; `renderizar` moves the matching ones to `Ya publicados/` (under `BASE_DIR`) instead of rendering them
 - `lista_negra_bandas.txt`: blacklist of bands (one per line); `buscar` and `renderizar` move their albums to `Lista negra/` (under `BASE_DIR`) instead of offering or rendering them
 - `generos_activos.txt`: tab-separated list of active music genres with IDs
+- `data/senales/popularidad_bandas.json`: metal-tracker downloads per queue band, keyed by `registro_publicados.clave_banda`;
+  written hourly by `systemd/senales-metal-tracker.timer` (`python -m senales metal-tracker bandas`, see `docs/senales.md`)
+- `data/senales/metal_tracker.json`: the metal-tracker releases read so far, with their download history
+- `data/agente/turno_cola.json` / `data/agente/turnos_cola.tsv`: the side `buscar` offers next, and one row per offer
+  (date, side, downloads, album)
 
 ## Credentials and Secrets (never commit)
 

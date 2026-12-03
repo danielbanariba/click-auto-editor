@@ -354,6 +354,10 @@ class TestOrigenes(unittest.TestCase):
             # Nunca la lista ni la carpeta reales: la lista del repo podría apartar un álbum de prueba.
             mock.patch.object(pa, "LISTA_NEGRA_BANDAS", self.tmp / "lista_negra_bandas.txt"),
             mock.patch.object(pa, "DIR_LISTA_NEGRA_BANDAS", self.tmp / "Lista negra"),
+            # Nunca el turno, el registro de turnos ni las descargas reales: `buscar` los lee y
+            # escribe en cada llamada.
+            mock.patch.object(pa, "DIR_AGENTE", self.tmp / "agente"),
+            mock.patch.object(pa, "RUTA_POPULARIDAD_BANDAS", self.tmp / "senales" / "popularidad_bandas.json"),
         ]
         for parche in parches:
             parche.start()
@@ -929,6 +933,424 @@ class TestPreguntarAntesDeRenderizar(unittest.TestCase):
             self.assertEqual(pa.main(["vaciar_papelera"]), 0)
         restaurar.assert_called_once_with("/Papelera/x")
         vaciar.assert_called_once_with()
+
+
+class TestColaAlternada(unittest.TestCase):
+    """`buscar` alterna: un álbum de la banda más bajada en metal-tracker y otro en el orden de hoy.
+
+    La decisión del usuario (2026-12-03): de cada dos discos, uno es el de la banda más bajada y el
+    otro sigue el orden de hoy (el más nuevo). El modo aleatorio y `renderizar` sin `--carpeta` no
+    cambian.
+    """
+
+    lista_negra = TestOrigenes.lista_negra
+    renderizar = TestOrigenes.renderizar
+    CAPTURA = (None, "busqueda")
+
+    def setUp(self):
+        TestPreguntarAntesDeRenderizar.setUp(self)
+        self.turno_json = pa.DIR_AGENTE / "turno_cola.json"
+        self.turnos_tsv = pa.DIR_AGENTE / "turnos_cola.tsv"
+
+    def popularidad(self, **descargas_por_banda):
+        """Escribe el archivo de popularidad: `Banda_G=900` es la banda "Banda G" con 900 descargas."""
+        bandas = {
+            rp.clave_banda(banda.replace("_", " ")): {
+                "banda": banda.replace("_", " "), "descargas": descargas, "lanzamientos": 1,
+                "estilo": "death metal", "consultada": "2026-12-03T10:00:00-06:00",
+            }
+            for banda, descargas in descargas_por_banda.items()
+        }
+        pa.RUTA_POPULARIDAD_BANDAS.parent.mkdir(parents=True, exist_ok=True)
+        pa.RUTA_POPULARIDAD_BANDAS.write_text(
+            json.dumps({"actualizado": "2026-12-03T10:00:00-06:00", "bandas": bandas}), encoding="utf-8"
+        )
+
+    def poner_turno(self, turno):
+        self.turno_json.parent.mkdir(parents=True, exist_ok=True)
+        self.turno_json.write_text(json.dumps({"turno": turno}), encoding="utf-8")
+
+    def turno_guardado(self):
+        return json.loads(self.turno_json.read_text(encoding="utf-8"))["turno"]
+
+    def filas_de_turnos(self):
+        if not self.turnos_tsv.exists():
+            return []
+        lineas = self.turnos_tsv.read_text(encoding="utf-8").split("\n")
+        return [linea.split("\t") for linea in lineas if linea]
+
+    def buscar(self, **kwargs):
+        with mock.patch.object(pa, "capturar_busqueda", return_value=self.CAPTURA):
+            return pa.buscar(**kwargs)
+
+    def cola_con_una_banda_popular(self):
+        """Una cola donde el más nuevo no es de la banda más bajada, y esta tiene un disco en EP/."""
+        for carpeta, nombre in (
+            (self.album, "Banda N - Nueva (2025)"),
+            (self.album, "Banda P - Chica (2018)"),
+            (self.album, "Banda M - Media (2012)"),
+            (self.ep, "Banda G - Grande (2010) [EP]"),
+        ):
+            (carpeta / nombre).mkdir()
+        self.popularidad(Banda_G=1234, Banda_P=100)
+
+    def test_con_el_archivo_de_popularidad_buscar_alterna_popular_nuevo_popular(self):
+        # Defecto: sin la alternancia, el canal ve siempre el orden de hoy (o siempre las bandas
+        # grandes, que son las que traen más reclamos).
+        self.cola_con_una_banda_popular()
+        excluidos = []
+
+        ofrecidos = []
+        for _ in range(4):
+            resultado = self.buscar(excluir=excluidos)
+            ofrecidos.append((resultado["turno"], resultado["album"], resultado["descargas_metal_tracker"]))
+            excluidos.append(resultado["album"])
+
+        self.assertEqual(
+            ofrecidos,
+            [
+                # La banda más bajada primero, aunque su disco esté en EP/ y sea el más viejo.
+                ("popular", "Banda G - Grande (2010) [EP]", 1234),
+                # El orden de hoy: el más nuevo de la primera carpeta con algo.
+                ("nuevo", "Banda N - Nueva (2025)", None),
+                ("popular", "Banda P - Chica (2018)", 100),
+                ("nuevo", "Banda M - Media (2012)", None),
+            ],
+        )
+
+    def test_el_orden_popular_desempata_por_el_orden_de_hoy_y_deja_el_resto_como_estaba(self):
+        # Defecto: un orden inestable (o por nombre) cambia el año más nuevo primero dentro de la
+        # misma cantidad de descargas, y mezcla las bandas sin datos.
+        for carpeta, nombre in (
+            (self.album, "Banda A - Vieja (2015)"),
+            (self.album, "Banda B - Nueva (2022)"),
+            (self.album, "Banda C - Sin datos (2020)"),
+            (self.album, "Banda D - Sin datos antiguos (2001)"),
+            (self.ep, "Banda E - Tambien (2024) [EP]"),
+        ):
+            (carpeta / nombre).mkdir()
+        self.popularidad(Banda_A=500, Banda_B=500, Banda_E=700)
+        elegidos, excluir = [], []
+
+        for _ in range(5):
+            album, _, _ = pa.siguiente_sin_publicar(popular=True, excluir=excluir)
+            elegidos.append(album.name)
+            excluir.append(album.name)
+
+        self.assertEqual(
+            elegidos,
+            [
+                "Banda E - Tambien (2024) [EP]",  # 700
+                "Banda B - Nueva (2022)",  # 500, el más nuevo de los empatados
+                "Banda A - Vieja (2015)",  # 500
+                "Banda C - Sin datos (2020)",  # sin descargas: el orden de hoy
+                "Banda D - Sin datos antiguos (2001)",
+            ],
+        )
+
+    def test_el_turno_se_lee_del_archivo_y_no_de_la_memoria_del_proceso(self):
+        # Defecto: guardar el turno solo en una variable del proceso; `buscar` corre en un proceso
+        # nuevo cada vez y volvería siempre al turno de arranque.
+        self.cola_con_una_banda_popular()
+
+        self.poner_turno("nuevo")
+        primero = self.buscar()
+        self.assertEqual((primero["turno"], primero["album"]), ("nuevo", "Banda N - Nueva (2025)"))
+        # La primera llamada dejó el siguiente turno en el archivo...
+        self.assertEqual(self.turno_guardado(), "popular")
+        # ...y otro proceso que lo cambia a mano manda sobre lo que quedó en memoria.
+        self.poner_turno("popular")
+        segundo = self.buscar()
+        self.assertEqual((segundo["turno"], segundo["album"]), ("popular", "Banda G - Grande (2010) [EP]"))
+        self.assertEqual(self.turno_guardado(), "nuevo")
+
+    def test_sin_archivo_de_turno_arranca_en_popular(self):
+        self.cola_con_una_banda_popular()
+
+        self.assertFalse(self.turno_json.exists())
+        self.assertEqual(self.buscar()["turno"], "popular")
+
+    def test_un_turno_ilegible_arranca_en_popular_sin_fallar(self):
+        # Defecto: un archivo cortado a mitad de escritura frena `buscar` y con él, la cola.
+        self.cola_con_una_banda_popular()
+        self.turno_json.parent.mkdir(parents=True, exist_ok=True)
+        for contenido in (b"{no es json", b"[]", b'{"turno": "otro"}', b'{"turno": 3}', b"\xff\xfe", b""):
+            with self.subTest(contenido=contenido):
+                self.turno_json.write_bytes(contenido)
+                resultado = self.buscar()
+                self.assertEqual(resultado["turno"], "popular")
+                self.assertEqual(self.turno_guardado(), "nuevo")
+
+    def test_el_orden_popular_sigue_saltando_excluidos_y_apartando_publicados_y_lista_negra(self):
+        # Defecto: reordenar antes de apartar dejaba salir un álbum ya publicado o de una banda
+        # de la lista negra, solo porque la banda es de las más bajadas.
+        for nombre in (
+            "Banda X - Excluida (2024)",  # la más bajada, pero está en la lista del /crear_lista
+            "Banda L - Negra (2023)",  # de una banda de la lista negra
+            "Banda R - Publicada (2022)",
+            "Banda P - Chica (2018)",
+            "Banda N - Nueva (2025)",
+        ):
+            (self.album / nombre).mkdir()
+        self.popularidad(Banda_X=9000, Banda_L=800, Banda_R=700, Banda_P=100)
+        self.lista_negra("Banda L")
+        rp.anotar(pa.REGISTRO_PUBLICADOS, [("Banda R - Publicada (2022)", "canal", "")])
+        self.poner_turno("popular")
+
+        resultado = self.buscar(excluir=["Banda X - Excluida (2024)"])
+
+        self.assertEqual(resultado["album"], "Banda P - Chica (2018)")
+        self.assertEqual([a["album"] for a in resultado["lista_negra_bandas"]], ["Banda L - Negra (2023)"])
+        self.assertEqual([a["album"] for a in resultado["ya_publicados"]], ["Banda R - Publicada (2022)"])
+        self.assertTrue((pa.DIR_LISTA_NEGRA_BANDAS / "Banda L - Negra (2023)").is_dir())
+        self.assertTrue((pa.DIR_YA_PUBLICADOS / "Banda R - Publicada (2022)").is_dir())
+        # El excluido no se mueve y los que quedaron detrás del elegido tampoco se tocan.
+        self.assertEqual(
+            pa.listar_carpetas(self.album),
+            ["Banda N - Nueva (2025)", "Banda P - Chica (2018)", "Banda X - Excluida (2024)"],
+        )
+
+    def test_en_modo_aleatorio_no_mira_la_popularidad_ni_voltea_el_turno_ni_anota(self):
+        # Defecto: el /aleatorio del servicio gastaría turnos de la alternancia y ensuciaría la
+        # comparación de qué rinde más cada uno.
+        (self.cola / "Banda A - Cola (2024)").mkdir()
+        (self.album / "Banda G - Grande (2010)").mkdir()
+        (self.ep / "Banda C - Corto (2010) [EP]").mkdir()
+        self.popularidad(Banda_G=900)
+        self.poner_turno("popular")
+
+        # El azar falso da vuelta la lista: lo último de EP/ queda primero.
+        with mock.patch.object(pa.random, "shuffle", side_effect=lambda lista: lista.reverse()):
+            resultado = self.buscar(aleatorio=True)
+
+        self.assertEqual(resultado["album"], "Banda C - Corto (2010) [EP]")
+        self.assertNotIn("turno", resultado)
+        self.assertIsNone(resultado["descargas_metal_tracker"])
+        self.assertEqual(self.turno_guardado(), "popular")
+        self.assertEqual(self.filas_de_turnos(), [])
+
+    def test_el_modo_aleatorio_sin_archivo_de_turno_no_lo_crea(self):
+        (self.album / "Banda G - Grande (2010)").mkdir()
+
+        self.buscar(aleatorio=True)
+
+        self.assertFalse(self.turno_json.exists())
+        self.assertFalse(self.turnos_tsv.exists())
+
+    def test_sin_albumes_no_voltea_el_turno_ni_anota(self):
+        # Defecto: gastar el turno cuando no se ofreció nada desfasa la alternancia.
+        self.popularidad(Banda_G=900)
+        self.poner_turno("popular")
+
+        resultado = self.buscar()
+
+        self.assertEqual(resultado["motivo"], "sin_albumes")
+        self.assertEqual(self.turno_guardado(), "popular")
+        self.assertEqual(self.filas_de_turnos(), [])
+
+    def test_si_el_turno_no_se_puede_guardar_el_album_se_ofrece_igual(self):
+        # Defecto: un fallo al guardar la alternancia (disco lleno, permisos) frena la cola entera,
+        # cuando el turno es solo el orden de la oferta.
+        (self.ep / "Banda G - Grande (2010) [EP]").mkdir()
+        self.popularidad(Banda_G=900)
+        self.turno_json.mkdir(parents=True)  # un directorio donde iba el archivo: no se puede escribir
+
+        with contextlib.redirect_stdout(io.StringIO()) as salida:
+            resultado = self.buscar()
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(Path(resultado["carpeta"]).name, "Banda G - Grande (2010) [EP]")
+        self.assertIn("No se pudo guardar el turno de la cola", salida.getvalue())
+        self.assertEqual([fila[1:] for fila in self.filas_de_turnos()],
+                         [["popular", "900", "Banda G - Grande (2010) [EP]"]])
+
+    def test_un_nombre_de_carpeta_que_no_es_utf8_no_frena_la_cola(self):
+        # Defecto: el registro de turnos se escribe en UTF-8, y una carpeta cuyo nombre en disco no
+        # es UTF-8 (Python lo lee con surrogates) levantaba UnicodeEncodeError, que no es OSError:
+        # `buscar` se caía sin resultado con el turno ya volteado, y ese álbum trababa la cola.
+        nombre = "Banda G - Grande \udcff (2010)"
+        (self.album / nombre).mkdir()
+        self.popularidad(Banda_G=900)
+
+        with contextlib.redirect_stdout(io.StringIO()) as salida:
+            resultado = self.buscar()
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(Path(resultado["carpeta"]).name, nombre)
+        self.assertEqual(resultado["turno"], "popular")
+        self.assertEqual(self.turno_guardado(), "nuevo")
+        self.assertIn("No se pudo anotar el turno", salida.getvalue())
+
+    def test_sin_archivo_o_con_uno_malformado_el_orden_es_el_de_hoy_y_no_falla(self):
+        # Defecto: un archivo de popularidad a medio escribir (el temporizador lo reescribe) frena
+        # la cola entera.
+        for nombre in ("Banda N - Nueva (2025)", "Banda G - Grande (2010)"):
+            (self.album / nombre).mkdir()
+        clave = rp.clave_banda("Banda G")
+        casos = {
+            "no existe": None,
+            "vacío": b"",
+            "no es JSON": b"{ruido",
+            "bytes inválidos": b"\xff\xfe\x00",
+            "lista en vez de objeto": b"[]",
+            "texto en vez de objeto": b'"popular"',
+            "sin bandas": b'{"actualizado": "2026-12-03"}',
+            "bandas es una lista": b'{"bandas": []}',
+            "banda sin datos": json.dumps({"bandas": {clave: 900}}).encode(),
+            "descargas en texto": json.dumps({"bandas": {clave: {"descargas": "900"}}}).encode(),
+            "descargas negativas": json.dumps({"bandas": {clave: {"descargas": -5}}}).encode(),
+            "descargas en cero": json.dumps({"bandas": {clave: {"descargas": 0}}}).encode(),
+            "descargas booleanas": json.dumps({"bandas": {clave: {"descargas": True}}}).encode(),
+            "descargas nulas": json.dumps({"bandas": {clave: {"descargas": None}}}).encode(),
+        }
+        for descripcion, contenido in casos.items():
+            with self.subTest(descripcion):
+                pa.RUTA_POPULARIDAD_BANDAS.parent.mkdir(parents=True, exist_ok=True)
+                pa.RUTA_POPULARIDAD_BANDAS.unlink(missing_ok=True)
+                if contenido is not None:
+                    pa.RUTA_POPULARIDAD_BANDAS.write_bytes(contenido)
+                self.poner_turno("popular")
+
+                resultado = self.buscar()
+
+                self.assertEqual(resultado["album"], "Banda N - Nueva (2025)")
+                self.assertEqual(resultado["turno"], "nuevo")
+                self.assertIsNone(resultado["descargas_metal_tracker"])
+
+    def test_la_popularidad_se_lee_en_cada_llamada(self):
+        # Defecto: leer el archivo una sola vez obliga a reiniciar el servicio cada vez que el
+        # temporizador lo actualiza.
+        self.cola_con_una_banda_popular()
+        pa.RUTA_POPULARIDAD_BANDAS.unlink()
+        self.poner_turno("popular")
+        antes = self.buscar()
+
+        self.popularidad(Banda_G=1234)
+        self.poner_turno("popular")
+        despues = self.buscar()
+
+        self.assertEqual(antes["album"], "Banda N - Nueva (2025)")
+        self.assertEqual(despues["album"], "Banda G - Grande (2010) [EP]")
+
+    def test_la_linea_del_registro_anota_el_turno_real(self):
+        # Defecto: anotar siempre "popular" en el turno popular, aunque no hubiera banda conocida,
+        # mezcla discos del orden de hoy con los de la banda más bajada y la comparación no sirve.
+        (self.album / "Banda N - Nueva (2025)").mkdir()
+        (self.album / "Banda G - Grande (2010)").mkdir()
+        (self.album / "Banda Q - Conocida (2005)").mkdir()
+        self.popularidad(Banda_G=1234, Banda_Q=40)
+        excluidos = []
+
+        for _ in range(3):
+            excluidos.append(self.buscar(excluir=excluidos)["album"])
+
+        filas = self.filas_de_turnos()
+        self.assertEqual(
+            [fila[1:] for fila in filas[:3]],
+            [
+                ["popular", "1234", "Banda G - Grande (2010)"],
+                # El turno del orden de hoy: se anota "nuevo" aunque el más nuevo fuera conocido.
+                ["nuevo", "0", "Banda N - Nueva (2025)"],
+                ["popular", "40", "Banda Q - Conocida (2005)"],
+            ],
+        )
+        self.assertEqual(len(filas), 3, filas)
+
+    def test_el_turno_popular_sin_banda_conocida_se_anota_como_nuevo(self):
+        (self.album / "Banda N - Nueva (2025)").mkdir()
+        self.popularidad(Banda_G=1234)
+        self.poner_turno("popular")
+
+        resultado = self.buscar()
+
+        self.assertEqual(resultado["turno"], "nuevo")
+        (fila,) = self.filas_de_turnos()
+        self.assertEqual(fila[1:], ["nuevo", "0", "Banda N - Nueva (2025)"])
+        # El turno se gastó igual: el siguiente es del orden de hoy.
+        self.assertEqual(self.turno_guardado(), "nuevo")
+
+    def test_el_turno_del_orden_de_hoy_anota_las_descargas_de_una_banda_conocida(self):
+        # La banda del más nuevo puede ser conocida: el turno sigue siendo el del orden de hoy.
+        (self.album / "Banda N - Nueva (2025)").mkdir()
+        self.popularidad(Banda_N=75)
+        self.poner_turno("nuevo")
+
+        resultado = self.buscar()
+
+        self.assertEqual((resultado["turno"], resultado["descargas_metal_tracker"]), ("nuevo", 75))
+        (fila,) = self.filas_de_turnos()
+        self.assertEqual(fila[1:], ["nuevo", "75", "Banda N - Nueva (2025)"])
+
+    def test_la_linea_del_registro_lleva_fecha_iso_y_cuatro_columnas(self):
+        (self.album / "Banda G - Grande (2010)").mkdir()
+        self.popularidad(Banda_G=1234)
+
+        antes = datetime.now().astimezone()
+        self.buscar()
+        despues = datetime.now().astimezone()
+
+        (fila,) = self.filas_de_turnos()
+        self.assertEqual(len(fila), 4, fila)
+        self.assertTrue(antes.replace(microsecond=0) <= datetime.fromisoformat(fila[0]) <= despues)
+
+    def test_el_turno_se_guarda_dentro_del_mismo_candado_que_la_eleccion(self):
+        # Defecto: voltear el turno después de soltar el candado deja que dos `buscar` a la vez
+        # lean el mismo turno y ofrezcan dos álbumes del mismo lado.
+        self.cola_con_una_banda_popular()
+        self.poner_turno("popular")
+        al_soltar = []
+        real = pa.bloqueo
+
+        @contextlib.contextmanager
+        def espia(nombre):
+            with real(nombre):
+                yield
+                if nombre == "origenes":
+                    al_soltar.append((self.turno_guardado(), len(self.filas_de_turnos())))
+
+        with mock.patch.object(pa, "bloqueo", espia):
+            self.buscar()
+
+        self.assertEqual(al_soltar, [("nuevo", 1)])
+
+    def test_renderizar_sin_carpeta_elige_el_mismo_album_de_antes_y_no_toca_el_turno(self):
+        # Defecto: el render a mano o por reintento seguiría el orden popular y gastaría turnos.
+        self.cola_con_una_banda_popular()
+        self.poner_turno("popular")
+
+        resultado, renderizados = self.renderizar()
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual([r.name for r in renderizados], ["Banda N - Nueva (2025)"])
+        self.assertEqual(self.turno_guardado(), "popular")
+        self.assertEqual(self.filas_de_turnos(), [])
+
+    def test_renderizar_sin_carpeta_no_crea_el_turno_ni_el_registro(self):
+        self.cola_con_una_banda_popular()
+
+        self.renderizar()
+
+        self.assertFalse(self.turno_json.exists())
+        self.assertFalse(self.turnos_tsv.exists())
+
+    def test_sin_archivo_de_popularidad_buscar_devuelve_el_mismo_album_que_antes(self):
+        # Protege el comportamiento de hoy: la misma cola de `test_buscar_aparta_lo_publicado...`
+        # ofrece lo mismo en los dos turnos y aparta lo mismo.
+        rp.anotar(pa.REGISTRO_PUBLICADOS, [("Banda A - Nuevo (2021)", "eliminar", "")])
+        (self.album / "Banda A - Nuevo (2021)").mkdir()
+        (self.album / "Banda B - Viejo (2019)").mkdir()
+        (self.ep / "Banda Z - Corto (2025) [EP]").mkdir()
+        self.assertFalse(pa.RUTA_POPULARIDAD_BANDAS.exists())
+
+        primero = self.buscar()
+        segundo = self.buscar()
+
+        for resultado in (primero, segundo):
+            self.assertEqual(resultado["album"], "Banda B - Viejo (2019)")
+            self.assertEqual(resultado["carpeta"], str(self.album / "Banda B - Viejo (2019)"))
+        self.assertEqual([a["album"] for a in primero["ya_publicados"]], ["Banda A - Nuevo (2021)"])
+        self.assertEqual([primero["turno"], segundo["turno"]], ["nuevo", "nuevo"])
+        self.assertEqual(pa.listar_carpetas(self.ep), ["Banda Z - Corto (2025) [EP]"])
 
 
 class TestRetomar(unittest.TestCase):

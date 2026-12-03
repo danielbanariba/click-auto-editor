@@ -1,0 +1,14 @@
+# Cada hora, 150 peticiones como máximo (una cada 3,5 s): la primera pasada por las ~3.600 bandas
+# de la cola lleva unas 37 corridas; después solo se consultan las nuevas y las de hace más de 30 días.
+# OnCalendar y no OnUnitInactiveSec: una corrida fallida no frena las siguientes.
+[Unit]
+Description=Descargas en metal-tracker de las bandas de la cola (cada hora)
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Persistent=true
+Unit=senales-metal-tracker.service
+
+[Install]
+WantedBy=timers.target
