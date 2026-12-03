@@ -1,4 +1,4 @@
-"""`python -m senales metal-tracker <recolectar|tendencias|paises>`: señales de metal-tracker.
+"""`python -m senales metal-tracker <recolectar|tendencias|paises|bandas>`: señales de metal-tracker.
 
 Códigos de salida: 0 si salió bien, 1 si falló el sitio, la red o el archivo de datos (con el motivo en español),
 2 si los argumentos están mal (lo avisa argparse).
@@ -8,6 +8,8 @@ import logging
 import sys
 from pathlib import Path
 
+import config
+from senales import bandas
 from senales import metal_tracker as mt
 
 
@@ -93,6 +95,35 @@ def _paises(args, ahora):
     return 0
 
 
+def _bandas(args, pedir, dormir, ahora, listar_cola):
+    try:
+        resumen = bandas.consultar_bandas(pedir=pedir, dormir=dormir, ahora=ahora, listar_cola=listar_cola,
+                                          ruta_popularidad=args.popularidad, ruta_almacen=args.almacen,
+                                          max_peticiones=args.max_peticiones)
+    except mt.ErrorSitio:
+        if args.popularidad.exists():
+            print(f"Lo consultado antes del error quedó guardado en {args.popularidad}.", file=sys.stderr)
+        raise
+    if not resumen["total_cola"]:
+        print("La cola de DeathGrind está vacía (¿están montados los discos?): no hay bandas que consultar.")
+        return 0
+    print(f"Listo: {resumen['consultadas']} bandas consultadas en esta corrida "
+          f"({resumen['encontradas']} con lanzamientos en metal-tracker); {resumen['peticiones']} peticiones.")
+    if resumen["limite_alcanzado"]:
+        print(f"Se llegó al tope de {args.max_peticiones} peticiones: la banda en curso se rehace en la próxima corrida.")
+    print(f"Pendientes en la cola: {resumen['pendientes']} de {resumen['total_cola']} bandas. "
+          f"Datos en {args.popularidad}.")
+    if resumen["top"]:
+        print(f"\nLas {len(resumen['top'])} bandas de la cola con más descargas")
+        _imprimir_tabla(
+            ["#", "Banda", "Descargas", "Lanzamientos", "Estilo"],
+            [[i, _recortar(f["banda"], 36), f["descargas"], f["lanzamientos"], _recortar(f["estilo"], 24)]
+             for i, f in enumerate(resumen["top"], 1)],
+            "<<>><",
+        )
+    return 0
+
+
 def _crear_parser():
     parser = argparse.ArgumentParser(prog="python -m senales", description="Señales de tendencia para elegir temas.")
     fuentes = parser.add_subparsers(dest="fuente", required=True, metavar="fuente")
@@ -108,6 +139,13 @@ def _crear_parser():
     rec.add_argument("--max-peticiones", type=_entero_positivo, default=mt.MAX_PETICIONES,
                      help="tope de peticiones por corrida (por defecto %(default)s)")
 
+    ban = ordenes.add_parser(
+        "bandas", parents=[comun], help="descargas en metal-tracker de cada banda de la cola de DeathGrind")
+    ban.add_argument("--popularidad", type=Path, default=config.RUTA_POPULARIDAD_BANDAS,
+                     help="archivo de popularidad que se escribe (por defecto %(default)s)")
+    ban.add_argument("--max-peticiones", type=_entero_positivo, default=mt.MAX_PETICIONES,
+                     help="tope de peticiones por corrida (por defecto %(default)s)")
+
     ten = ordenes.add_parser("tendencias", parents=[comun], help="lanzamientos que más descargas ganan por día")
     ten.add_argument("--dias", type=_entero_positivo, default=7)
     ten.add_argument("--pais", help="nombre del país, en inglés o español")
@@ -119,13 +157,15 @@ def _crear_parser():
     return parser
 
 
-def main(argv=None, pedir=None, dormir=None, ahora=None):
-    """Punto de entrada. `pedir`, `dormir` y `ahora` se inyectan en las pruebas; en uso real quedan en None."""
+def main(argv=None, pedir=None, dormir=None, ahora=None, listar_cola=None):
+    """Punto de entrada. `pedir`, `dormir`, `ahora` y `listar_cola` se inyectan en las pruebas; en uso real quedan en None."""
     args = _crear_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     try:
         if args.orden == "recolectar":
             return _recolectar(args, pedir, dormir, ahora)
+        if args.orden == "bandas":
+            return _bandas(args, pedir, dormir, ahora, listar_cola)
         if args.orden == "tendencias":
             return _tendencias(args, ahora)
         return _paises(args, ahora)

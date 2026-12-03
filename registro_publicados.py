@@ -65,6 +65,19 @@ def clave(nombre):
     return f"{banda}|{album}" if banda and album else None
 
 
+def banda(nombre):
+    """El texto de la banda de una carpeta o de un título, sin normalizar: lo que se escribe en una búsqueda.
+
+    Sigue los mismos pasos que `clave_banda` (limpia y corta en el mismo separador), así que
+    `clave_banda(banda(x)) == clave_banda(x)`. Sin separador devuelve el nombre entero; sin nombre, "".
+    """
+    texto = _limpiar(nombre)
+    for separador in SEPARADORES:
+        if separador in texto:
+            return texto.split(separador, 1)[0].strip()
+    return texto.strip()
+
+
 def clave_banda(nombre):
     """La clave de la banda: la parte de banda de `clave`, y para un nombre sin separador, él entero.
 

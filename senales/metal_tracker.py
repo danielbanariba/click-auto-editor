@@ -64,7 +64,7 @@ class ErrorAlmacen(Exception):
     """El archivo de datos no se puede leer."""
 
 
-class _TopeDePeticiones(Exception):
+class TopeDePeticiones(Exception):
     """Se llegó al máximo de peticiones de la corrida (no es un error)."""
 
 
@@ -99,6 +99,60 @@ def parsear_listado(html):
         if encontrado and int(encontrado.group(1)) not in ids:
             ids.append(int(encontrado.group(1)))
     return ids
+
+
+def quitar_parentesis(texto):
+    """El texto sin las partes entre paréntesis ("Suppuration(UKR)" -> "Suppuration") y con los espacios compactos.
+
+    Si no queda nada, devuelve el texto original compactado.
+    """
+    sin_etiquetas = re.sub(r"\s+", " ", re.sub(r"\([^)]*\)", " ", texto)).strip()
+    return sin_etiquetas or re.sub(r"\s+", " ", texto).strip()
+
+
+_FILA_BUSQUEDA = re.compile(r'<div\b[^>]*\bclass="smallalbum"[^>]*\bid="torrent(\d+)"[^>]*>'
+                            r'|<div\b[^>]*\bid="torrent(\d+)"[^>]*\bclass="smallalbum"[^>]*>')
+
+
+def parsear_busqueda(html):
+    """Las filas de una página de resultados de búsqueda: `[{"id", "titulo", "banda", "estilo"}]`, en su orden.
+
+    - `titulo`: "Banda - Álbum ..." tal cual. `banda`: la parte antes de " - " sin lo que va entre paréntesis
+      (la etiqueta de país de "Suppuration(UKR) - ..."); None si el título no tiene " - ".
+    - `estilo`: el texto de "Style:" (por ejemplo "Heavy Power Metal (Thrash Metal)"); None si la fila no lo trae.
+    - Los dos números pequeños de la fila son seeders y leechers, no descargas: no se leen. Las descargas
+      solo están en la ficha (`parsear_lanzamiento`).
+    - Una página sin la tabla de resultados no es una búsqueda: levanta `ErrorPagina`. Una búsqueda sin
+      resultados ("Torrents not found") devuelve una lista vacía.
+    """
+    if "id='torrenttable'" not in html and 'id="torrenttable"' not in html:
+        raise ErrorPagina("la página no es un resultado de búsqueda de metal-tracker")
+    inicios = [(m.start(), int(m.group(1) or m.group(2))) for m in _FILA_BUSQUEDA.finditer(html)]
+    filas, vistos = [], set()
+    for i, (inicio, id_fila) in enumerate(inicios):
+        if id_fila in vistos:
+            continue
+        vistos.add(id_fila)
+        fin = inicios[i + 1][0] if i + 1 < len(inicios) else len(html)
+        fragmento = html[inicio:fin]
+        # El título sale del atributo del enlace (con las comillas escapadas), no del <h3>: su atributo
+        # va entre comillas simples y un apóstrofe sin escapar ("Don't") lo rompe.
+        enlace = re.search(r'<a\s+title="([^"]*)"\s+href="/torrents/\d+\.html"', fragmento)
+        encabezado = re.search(r"<h3\b[^>]*>(.*?)</h3>", fragmento, flags=re.DOTALL)
+        titulo = html_lib.unescape(enlace.group(1)) if enlace else _texto(encabezado.group(1)) if encabezado else ""
+        titulo = re.sub(r"\s+", " ", titulo.replace("\xa0", " ")).strip()
+        banda, separador, _ = titulo.partition(" - ")
+        estilo = re.search(r"Style:(.*?)(?:<br|</div>|</td>|$)", fragmento, flags=re.DOTALL)
+        texto_estilo = _texto(estilo.group(1)) if estilo else ""
+        # Restos sueltos de etiquetas rotas: un ">" solo no es parte del estilo.
+        texto_estilo = re.sub(r"(?:^|\s)>+(?=\s|$)", " ", texto_estilo)
+        filas.append({
+            "id": id_fila,
+            "titulo": titulo,
+            "banda": quitar_parentesis(banda) if separador and banda.strip() else None,
+            "estilo": re.sub(r"\s+", " ", texto_estilo).strip() or None,
+        })
+    return filas
 
 
 def _filas_info(html):
@@ -226,6 +280,21 @@ def parsear_lanzamiento(html, id_lanzamiento=None):
 
 # --- almacén -----------------------------------------------------------------------------------------
 
+def escribir_json_atomico(ruta, datos):
+    """Escribe `datos` como JSON a un temporal junto a `ruta` y lo renombra: un corte deja el archivo anterior entero."""
+    ruta = Path(ruta)
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    temporal = ruta.with_name(f"{ruta.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(temporal, "w", encoding="utf-8") as archivo:
+            json.dump(datos, archivo, ensure_ascii=False, indent=1)
+            archivo.flush()
+            os.fsync(archivo.fileno())
+        temporal.replace(ruta)
+    finally:
+        temporal.unlink(missing_ok=True)
+
+
 class Almacen:
     """Los lanzamientos vistos, en un JSON: `{"version": 1, "lanzamientos": {"<id>": {...}}}`.
 
@@ -252,19 +321,10 @@ class Almacen:
 
     def guardar(self):
         """Escribe todo a un temporal junto al archivo y lo renombra: un corte deja el archivo anterior entero."""
-        self.ruta.parent.mkdir(parents=True, exist_ok=True)
-        temporal = self.ruta.with_name(f"{self.ruta.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        try:
-            with open(temporal, "w", encoding="utf-8") as archivo:
-                json.dump({"version": 1, "lanzamientos": self.lanzamientos}, archivo, ensure_ascii=False, indent=1)
-                archivo.flush()
-                os.fsync(archivo.fileno())
-            temporal.replace(self.ruta)
-        finally:
-            temporal.unlink(missing_ok=True)
+        escribir_json_atomico(self.ruta, {"version": 1, "lanzamientos": self.lanzamientos})
 
 
-def _fecha(texto):
+def fecha_iso(texto):
     try:
         fecha = datetime.fromisoformat(texto)
     except (TypeError, ValueError):
@@ -272,7 +332,7 @@ def _fecha(texto):
     return fecha if fecha.tzinfo else fecha.replace(tzinfo=timezone.utc)
 
 
-def _resolver_ahora(ahora):
+def resolver_ahora(ahora):
     """`ahora` puede ser None (el momento real), un datetime con zona o una función que lo devuelve."""
     if ahora is None:
         return datetime.now(timezone.utc)
@@ -284,12 +344,32 @@ def _fotos(entrada):
     fotos = []
     for fila in entrada.get("historial") or []:
         try:
-            fecha, descargas = _fecha(fila[0]), int(fila[1])
+            fecha, descargas = fecha_iso(fila[0]), int(fila[1])
         except (IndexError, TypeError, ValueError):
             continue
         if fecha is not None:
             fotos.append((fecha, descargas))
     return sorted(fotos)
+
+
+def ultima_foto(entrada):
+    """(fecha, descargas) de la foto más reciente de un lanzamiento guardado, o None si no tiene ninguna."""
+    fotos = _fotos(entrada)
+    return fotos[-1] if fotos else None
+
+
+def guardar_lanzamiento(almacen, datos, ahora=None):
+    """Guarda en el almacén los `datos` de `parsear_lanzamiento` y suma una foto de descargas al historial.
+
+    Un dato que esta vez no vino no borra el que ya se tenía. Devuelve la entrada guardada. No escribe el
+    archivo: quien llama decide cuándo hacer `almacen.guardar()`.
+    """
+    entrada = almacen.lanzamientos.setdefault(str(datos["id"]), {"historial": []})
+    historial = entrada.setdefault("historial", [])
+    entrada.update({k: v for k, v in datos.items() if v is not None or k not in entrada})
+    if datos["descargas"] is not None:
+        historial.append([resolver_ahora(ahora).isoformat(timespec="seconds"), datos["descargas"]])
+    return entrada
 
 
 # --- cliente HTTP ------------------------------------------------------------------------------------
@@ -329,7 +409,7 @@ def pedir_http(url, datos=None, timeout=TIMEOUT_S):
     return estado, crudo.decode("utf-8", errors="replace")
 
 
-class _Cliente:
+class Cliente:
     """Todas las peticiones de una corrida pasan por aquí: URL validada, espera, tope y corte en 429/503."""
 
     def __init__(self, pedir, dormir, max_peticiones):
@@ -341,7 +421,7 @@ class _Cliente:
     def obtener(self, url, datos=None, permitir_404=False):
         validar_url(url)
         if self.peticiones >= self.max_peticiones:
-            raise _TopeDePeticiones()
+            raise TopeDePeticiones()
         if self.peticiones > 0:
             self.dormir(ESPERA_S)
         self.peticiones += 1
@@ -388,12 +468,7 @@ class _Corrida:
                     "reconoce: el diseño del sitio cambió o pide iniciar sesión; se detiene la corrida") from error
             return
         self.fallos_seguidos = 0
-        entrada = self.almacen.lanzamientos.setdefault(str(id_lanzamiento), {"historial": []})
-        historial = entrada.setdefault("historial", [])
-        # Un dato que esta vez no vino no borra el que ya se tenía.
-        entrada.update({k: v for k, v in datos.items() if v is not None or k not in entrada})
-        if datos["descargas"] is not None:
-            historial.append([_resolver_ahora(self.ahora).isoformat(timespec="seconds"), datos["descargas"]])
+        guardar_lanzamiento(self.almacen, datos, self.ahora)
         self.cambios = True
         self.resumen["nuevos" if nuevo else "actualizados"] += 1
         registro.info("%s %s: %s - %s (%s descargas)", "Nuevo" if nuevo else "Actualizado", id_lanzamiento,
@@ -401,12 +476,12 @@ class _Corrida:
 
     def por_refrescar(self):
         """Ids guardados con menos de 14 días y sin foto de las últimas 12 horas; la foto más vieja primero."""
-        ahora = _resolver_ahora(self.ahora)
+        ahora = resolver_ahora(self.ahora)
         no_antes_de = ahora - timedelta(days=VENTANA_SEGUIMIENTO_DIAS)
         foto_reciente = ahora - timedelta(hours=REFRESCO_MIN_HORAS)
         candidatos = []
         for clave, entrada in self.almacen.lanzamientos.items():
-            agregado = _fecha(entrada.get("agregado"))
+            agregado = fecha_iso(entrada.get("agregado"))
             if agregado is None or agregado < no_antes_de:
                 continue
             fotos = _fotos(entrada)
@@ -457,12 +532,12 @@ def recolectar(almacen, paginas=3, pedir=None, dormir=None, ahora=None, fuente="
         raise ValueError(f"paginas debe estar entre 1 y {MAX_PAGINAS}, no {paginas}")
     if max_peticiones < 1:
         raise ValueError("max_peticiones debe ser al menos 1")
-    cliente = _Cliente(pedir or pedir_http, dormir or time.sleep, max_peticiones)
+    cliente = Cliente(pedir or pedir_http, dormir or time.sleep, max_peticiones)
     corrida = _Corrida(almacen, cliente, ahora)
     try:
         try:
             corrida.recorrer(fuente, paginas)
-        except _TopeDePeticiones:
+        except TopeDePeticiones:
             corrida.resumen["limite_alcanzado"] = True
             registro.warning("Se llegó al tope de %d peticiones de esta corrida", max_peticiones)
     finally:
@@ -504,7 +579,7 @@ def _tasa(entrada, ventana_desde):
         return None
     ultima_fecha, ultima = fotos[-1]
     if len(fotos) == 1:
-        agregado = _fecha(entrada.get("agregado"))
+        agregado = fecha_iso(entrada.get("agregado"))
         if agregado is None:
             return None
         dias = max((ultima_fecha - agregado).total_seconds() / 86400, MIN_DIAS_TASA)
@@ -521,7 +596,7 @@ def tendencias(almacen, dias=7, pais=None, estilo=None, limite=20, ahora=None):
     el estilo principal o en alguno adicional, sin distinguir mayúsculas. Cada fila: id, banda, album, pais,
     estilo, descargas, por_dia, metodo ("crecimiento" o "desde_agregado") y agregado.
     """
-    desde = _resolver_ahora(ahora) - timedelta(days=dias)
+    desde = resolver_ahora(ahora) - timedelta(days=dias)
     filas = []
     for entrada in almacen.lanzamientos.values():
         if pais and not _mismo_pais(entrada.get("pais"), pais):
@@ -543,10 +618,10 @@ def tendencias(almacen, dias=7, pais=None, estilo=None, limite=20, ahora=None):
 
 def por_pais(almacen, dias=30, ahora=None):
     """Por país: cuántos lanzamientos se agregaron en los últimos `dias` y cuántas descargas suman. Más descargas primero."""
-    desde = _resolver_ahora(ahora) - timedelta(days=dias)
+    desde = resolver_ahora(ahora) - timedelta(days=dias)
     paises = {}
     for entrada in almacen.lanzamientos.values():
-        agregado = _fecha(entrada.get("agregado"))
+        agregado = fecha_iso(entrada.get("agregado"))
         if agregado is None or agregado < desde:
             continue
         fila = paises.setdefault(entrada.get("pais") or "Desconocido", {"lanzamientos": 0, "descargas": 0})
