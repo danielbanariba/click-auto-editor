@@ -1,0 +1,24 @@
+# Servicio de usuario: busca en metal-tracker las bandas de la cola de DeathGrind (solo
+# metadatos, nunca un torrent) y guarda sus descargas en data/senales/popularidad_bandas.json,
+# que `buscar` usa para alternar el álbum popular y el nuevo. Lo lanza senales-metal-tracker.timer.
+#
+# Instalar:
+#   cp systemd/senales-metal-tracker.service systemd/senales-metal-tracker.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now senales-metal-tracker.timer
+# Ver qué hace:
+#   journalctl --user -u senales-metal-tracker
+
+[Unit]
+Description=Descargas en metal-tracker de las bandas de la cola (solo metadatos)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# oneshot y sin Restart: una corrida que falla espera a la hora siguiente. Un `simple` con
+# Restart=on-failure no dejaba al timer de mapear_playlists encontrarlo inactivo (2026-11-17).
+Type=oneshot
+WorkingDirectory=%h/Desktop/click-auto-editor
+ExecStart=%h/Desktop/click-auto-editor/env/bin/python -m senales metal-tracker bandas --max-peticiones 150
+Environment=PYTHONUNBUFFERED=1
+Nice=10
