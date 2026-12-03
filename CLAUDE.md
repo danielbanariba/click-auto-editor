@@ -59,7 +59,7 @@ User decisions that hold everywhere:
 - The monetization questionnaire is always answered "Nada de lo anterior".
 - Cover censorship fills solid black boxes, never blur or pixelation.
 - Porngrind is never uploaded (strike of 2026-12-02): `subir` refuses an album whose genre contains "porn", moves its folder to `Lista negra/` next to its root and the service only sends a notice.
-- An ollama analysis (~17 GB of VRAM) and a render never run together.
+- An ollama analysis (~17 GB of VRAM), a render and the country-video narration (VoxCPM2, ~8 GB) never run together.
 - Outside `/aleatorio`, `buscar` alternates (user's choice of 2026-12-03): one album from the queue band most
   downloaded on metal-tracker, one in the usual order (newest first). Each offer is logged as `popular` or `nuevo`
   so the views of each side can be compared. metal-tracker is read for metadata only, never a torrent.

@@ -146,6 +146,9 @@ PROCESO_RENDER = "ffmpeg_render.py"
 # render y el análisis no pueden correr a la vez.
 SCRIPT_PIPELINE = "pipeline_agente.py"
 SUBCOMANDO_CENSURA = "censurar"
+# La narración de los videos por país es este script, en el venv del modelo de voz (VoxCPM2,
+# ~8 GB de VRAM): con él cargado no entra ni un render ni un análisis de portada.
+SCRIPT_NARRACION_PAIS = "video_pais_tts.py"
 ESPERA_RENDER_MAX_S = 6 * 3600
 ESCANEO_PROGRAMADOS = int(os.environ.get("AGENTE_ESCANEO_PROGRAMADOS", "500"))
 CAMPOS_STATUS_CONSERVADOS = ("embeddable", "license", "publicStatsViewable")
@@ -689,6 +692,11 @@ def analisis_en_curso():
     )
 
 
+def narracion_en_curso():
+    """True si narra el modelo de voz de los videos por país, lo haya lanzado quien sea."""
+    return _python_corre(lambda argumentos: any(a.endswith(SCRIPT_NARRACION_PAIS) for a in argumentos))
+
+
 def limpiar_temporales_render():
     """Borra lo que los renders dejaron en su carpeta temporal del SSD, menos los videos rescatados.
 
@@ -718,6 +726,9 @@ def renderizar(carpeta=None):
     # El modelo que analiza las portadas ocupa la GPU: el render espera a que termine.
     if analisis_en_curso():
         return {"ok": False, "motivo": "analisis_en_curso"}
+    # La narración de los videos por país también: el render espera a que termine.
+    if narracion_en_curso():
+        return {"ok": False, "motivo": "narracion_en_curso"}
     # El álbum renderizado queda en el SSD: sin él montado no se renderiza.
     if not os.path.ismount(RENDER_SSD_DIR):
         return {
@@ -1271,7 +1282,8 @@ def censurar(carpeta, intento, cliente=None):
     Suma las cajas de los intentos anteriores: la censura solo crece. Solo lee la portada y escribe
     en `DIR_CENSURA_DATOS`: nada cambia dentro de la carpeta del álbum hasta `aceptar_censura`, y
     repetir un intento (el servicio se reinició a mitad) reemplaza sus cajas. Nunca corre con un
-    render en marcha, y al terminar descarga el modelo de la GPU, haya salido bien o mal.
+    render ni con la narración de los videos por país en marcha, y al terminar descarga el modelo
+    de la GPU, haya salido bien o mal.
     """
     carpeta, error = carpeta_de_censura(carpeta)
     if error:
@@ -1279,6 +1291,8 @@ def censurar(carpeta, intento, cliente=None):
     album = carpeta.name
     if render_en_curso():
         return {"ok": False, "motivo": "render_en_curso"}
+    if narracion_en_curso():
+        return {"ok": False, "motivo": "narracion_en_curso"}
     portada = elegir_portada(carpeta)
     if portada is None:
         return {"ok": False, "motivo": "sin_portada", "album": album, "intento": intento}

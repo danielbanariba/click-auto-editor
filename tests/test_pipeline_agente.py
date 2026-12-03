@@ -43,6 +43,7 @@ from tests.test_censura_portadas import OllamaFalso, respuesta_con
 TZ = timezone(timedelta(hours=-6))
 # Antes de que los tests la reemplacen por un falso: la prueba de verdad la busca en /proc.
 ANALISIS_EN_CURSO_REAL = pa.analisis_en_curso
+NARRACION_EN_CURSO_REAL = pa.narracion_en_curso
 HAY_FFMPEG = shutil.which("ffmpeg") and shutil.which("ffprobe")
 
 
@@ -349,6 +350,7 @@ class TestOrigenes(unittest.TestCase):
             mock.patch.object(pa, "MIN_FREE_SPACE_GB", 0),
             mock.patch.object(pa, "render_en_curso", return_value=False),
             mock.patch.object(pa, "analisis_en_curso", return_value=False),
+            mock.patch.object(pa, "narracion_en_curso", return_value=False),
             mock.patch.object(pa, "REGISTRO_PUBLICADOS", self.tmp / "ya_publicados.tsv"),
             mock.patch.object(pa, "DIR_YA_PUBLICADOS", self.tmp / "Ya publicados"),
             # Nunca la lista ni la carpeta reales: la lista del repo podría apartar un álbum de prueba.
@@ -1647,6 +1649,17 @@ class TestCensura(unittest.TestCase):
         self.assertEqual(resultado, {"ok": False, "motivo": "render_en_curso"})
         self.assertEqual(ollama.pedidos, [])
 
+    def test_con_una_narracion_corriendo_no_analiza_ni_toca_la_gpu(self):
+        # Defecto: Qwen (~17 GB) y el modelo de voz (~8 GB) no entran juntos en la GPU.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        ollama = OllamaFalso().parchar(self)
+
+        with mock.patch.object(pa, "narracion_en_curso", return_value=True):
+            resultado = pa.censurar(carpeta, 1)
+
+        self.assertEqual(resultado, {"ok": False, "motivo": "narracion_en_curso"})
+        self.assertEqual(ollama.pedidos, [])
+
     def test_censurar_solo_analiza_albumes_de_censura(self):
         # Defecto: un `--carpeta` mal pasado analizaría (y escribiría datos de) cualquier carpeta.
         carpeta = self.album_con_portada("Banda - Disco (2020)")
@@ -1826,6 +1839,36 @@ class TestCensura(unittest.TestCase):
             self.assertFalse(ANALISIS_EN_CURSO_REAL())
             lanzar("censurar", "--carpeta", "x", "--intento", "1")
             self.assertTrue(ANALISIS_EN_CURSO_REAL())
+
+    # -- GPU: ni render ni análisis mientras narra el modelo de voz ----------------
+
+    def test_renderizar_no_arranca_si_narra_el_modelo_de_voz(self):
+        # Defecto: el render 4K y VoxCPM2 (narración de los videos por país, ~8 GB) pidiendo la
+        # GPU a la vez; uno de los dos se queda sin memoria.
+        self.album_con_portada("Banda - Disco (2020)")
+        with mock.patch.object(pa, "narracion_en_curso", return_value=True), mock.patch.object(
+            pa.subprocess, "run", side_effect=AssertionError("lanzó un render")
+        ):
+            resultado = pa.renderizar()
+        self.assertEqual(resultado, {"ok": False, "motivo": "narracion_en_curso"})
+
+    def test_narracion_en_curso_ve_el_script_de_voz_y_ningun_otro(self):
+        # Defecto: sin verlo, el servicio lanza un render o un análisis encima del modelo de voz.
+        script = f"voz_falsa_{self.tmp.name}.py"
+        procesos = []
+        self.addCleanup(lambda: [(p.kill(), p.wait()) for p in procesos])
+
+        def lanzar(nombre):
+            procesos.append(subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)", str(self.tmp / nombre), "pedidos.json"]
+            ))
+
+        with mock.patch.object(pa, "SCRIPT_NARRACION_PAIS", script):
+            self.assertFalse(NARRACION_EN_CURSO_REAL())
+            lanzar(f"otro_{script}x")
+            self.assertFalse(NARRACION_EN_CURSO_REAL())
+            lanzar(script)
+            self.assertTrue(NARRACION_EN_CURSO_REAL())
 
     # -- la línea de comandos ----------------------------------------------------
 
