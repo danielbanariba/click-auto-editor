@@ -75,7 +75,8 @@ five hours, and the upload went through only 24 h after the first of those uploa
   gets one notice. It is offered again once the waiting album goes up.
 
 Albums come from `01_limpieza_de_impurezas`, then `Album/`, then `EP/`
-(`DIRS_ORIGEN_RENDER` in `config.py`), newest year first. The render moves
+(`DIRS_ORIGEN_RENDER` in `config.py`), newest year first (`buscar` alternates this order with the
+most downloaded band: see "Queue order" below). The render moves
 each one to the SSD and the folder is deleted after publishing. When
 DeathGrind does not know the release type, an `[EP]` suffix in the folder
 name makes the title "Full EP".
@@ -143,6 +144,52 @@ Genre block (added on 2026-12-02): `subir` never uploads an album whose genre co
   `rechazados` so it is not checked or offered again while it sits in `Renderizando/`.
 - The genre is only known at upload, so such an album is still rendered once. To skip the render of a
   band, add it to `lista_negra_bandas.txt`. `3. subir_video_API.py`, run by hand, does not read this rule.
+
+Queue order: one album from the most downloaded band, one in today's order (added on 2026-12-03).
+`buscar`, outside random mode, alternates the album it offers. The user chose it on 2026-12-03,
+"Alternar (Recomendado)", whose option text read: "De cada dos discos que ofrece, uno es el de la
+banda más bajada en metal-tracker y el otro sigue el orden de hoy (el más nuevo). Así el canal
+compara cuál rinde más, y no se llena de bandas grandes, que son las que traen más reclamos." The
+albums still come from DeathGrind as always; metal-tracker only ranks the queue bands.
+- The popularity file is `RUTA_POPULARIDAD_BANDAS` (`config.py`), `data/senales/popularidad_bandas.json`,
+  written by `python -m senales metal-tracker bandas`: `{"actualizado": ISO, "bandas": {<clave_banda>:
+  {"banda", "descargas", "lanzamientos", "estilo", "consultada"}}}`, where the key is
+  `registro_publicados.clave_banda` (the same one the band blacklist uses). `buscar` reads it on every
+  call (`leer_popularidad_bandas`), like the blacklist, so a new file needs no restart. Only bands with
+  `descargas` greater than 0 count.
+- The popular order (`siguiente_sin_publicar(popular=True)`) puts first the albums of bands with
+  `descargas` > 0, the most downloaded band first. The sort is stable: within the same downloads, and
+  for every band without data, the order is today's (`01_limpieza_de_impurezas`, `Album/`, `EP/`, newest
+  year first). The skipped and set-aside albums work as always, in this order: one in the `--excluir`
+  list is skipped, one of a blacklisted band goes to `Lista negra/`, and one already in the registry goes
+  to `Ya publicados/`. A popular band's album that is set aside does not use up the turn: the next one in
+  the popular order is offered.
+- The turn lives in `data/agente/turno_cola.json` (`{"turno": "popular"}` or `"nuevo"`). A missing or
+  unreadable file means "popular". `buscar` runs in a new process each time, so the turn is always read
+  from the file: nothing stays in memory. Every time `buscar` returns an album it flips the turn and
+  saves it (temporary file and rename), all under the same `origenes` lock as the choice, so two
+  `buscar` at the same time never read the same turn. With no album to offer (`sin_albumes`) the turn is
+  not used up.
+- Each offered album adds a line to `data/agente/turnos_cola.tsv` (no header, tab separated): the date
+  in ISO with the time zone, the slot (`popular` or `nuevo`), the downloads of its band (0 if unknown)
+  and the album folder name. It exists to compare the views of each slot later. The slot is `popular`
+  only when it was the popular turn and the band of the chosen album has downloads; a popular turn that
+  found no known band (or the turn of today's order, even if its band is known) is `nuevo`. A turn or a
+  record that cannot be written does not stop the offer: `buscar` prints why and goes on.
+- The result of `buscar` gains `turno` (the slot above; it is absent in random mode) and
+  `descargas_metal_tracker` (the downloads of the band of the album, or `null`; always `null` in random
+  mode).
+- The question of an album with `turno` = `popular` shows one more line under its name, "🔥 Popular en
+  metal-tracker: 1.234 descargas" (a dot as the thousands separator; "1 descarga" for one). The
+  downloads are saved in the question (`descargas`, in `servicio.json`) and in `despues_de_lista`, so
+  the line survives a restart, the question that `/crear_lista` sends again and the one asked again
+  when the list ends. Every other question (today's order, random mode, no data) is the one of
+  always, byte for byte.
+- Unchanged: `/aleatorio` (`buscar --aleatorio` ignores the popularity, does not read or flip the turn
+  and records nothing) and `renderizar` without `--carpeta` (it picks the next album in today's order,
+  with no alternation and no record), and so does `renderizar --carpeta`. With no popularity file (or an
+  unreadable or malformed one) the order is today's and nothing fails; the turn still flips and the
+  records say `nuevo` with 0 downloads.
 
 `eliminar` never deletes: added on 2026-11-11, after two albums that were not on YouTube were
 deleted by a mistaken press (the drive is NTFS and had no trash). It renames the album into
@@ -225,7 +272,7 @@ logs, screenshots and state go to `data/agente/` (gitignored). A video id that s
 option and the step ends with "expected one argument". The service does it by itself.
 
 ```bash
-env/bin/python pipeline_agente.py buscar [--aleatorio] [--excluir NAME]...  # next album (or a random one) (cola, Album/, EP/), skipping the excluded ones, without rendering: its folder, cover and YouTube search screenshot; already published ones → Ya publicados/, blacklisted bands → Lista negra/
+env/bin/python pipeline_agente.py buscar [--aleatorio] [--excluir NAME]...  # next album (or a random one) (cola, Album/, EP/), skipping the excluded ones, without rendering: its folder, cover and YouTube search screenshot; already published ones → Ya publicados/, blacklisted bands → Lista negra/; outside `--aleatorio` it alternates the most downloaded band and today's order (see "Queue order"): the JSON adds `turno` (`popular` or `nuevo`; absent with `--aleatorio`) and `descargas_metal_tracker` (int, or null)
 env/bin/python pipeline_agente.py renderizar             # next album (cola, Album/, EP/) → Renderizando/; already published ones → Ya publicados/, blacklisted bands → Lista negra/
 env/bin/python pipeline_agente.py verificar --carpeta "<dir>"  # audio/duration/4K checks, screenshot + YouTube search screenshot
 env/bin/python pipeline_agente.py subir --carpeta "<dir>"      # private upload, mid-video frame as thumbnail, then deletes the album folder; a porngrind genre uploads nothing and moves the folder to Lista negra/ (genero_bloqueado)

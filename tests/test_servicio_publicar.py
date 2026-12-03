@@ -171,8 +171,11 @@ class BaseServicio(unittest.TestCase):
         self.servicio.paso()
         return carpeta, self.telegram.mensajes[-1]
 
-    def preguntar_antes_de_renderizar(self, nombre="Banda - Disco", apartados=(), lista_negra=()):
-        """Lleva un álbum de la cola hasta la pregunta de antes del render."""
+    def preguntar_antes_de_renderizar(self, nombre="Banda - Disco", apartados=(), lista_negra=(), **extra):
+        """Lleva un álbum de la cola hasta la pregunta de antes del render.
+
+        `extra` suma campos al resultado de `buscar` (por ejemplo, el turno y las descargas).
+        """
         if not (self.cola / nombre).is_dir():
             self.album_en_cola(nombre)
         self.servicio.paso()
@@ -187,6 +190,7 @@ class BaseServicio(unittest.TestCase):
                 "busqueda": f"{nombre} (Full Album)",
                 "ya_publicados": list(apartados),
                 "lista_negra_bandas": list(lista_negra),
+                **extra,
             },
         )
         self.servicio.paso()
@@ -1454,6 +1458,137 @@ class TestCrearLista(BaseServicio):
 
         self.assertIn(["buscar", "--excluir=Banda A - Uno"], self.lanzador.lanzados("buscar"))
         self.assertEqual(self.etiquetas(pregunta)[0], "➕ A la lista")
+
+
+class TestPreguntaPopular(BaseServicio):
+    """Un álbum de la banda más bajada en metal-tracker lo dice en la pregunta (alternancia de `buscar`)."""
+
+    POPULAR = {"turno": "popular", "descargas_metal_tracker": 1234}
+    LINEA = "🔥 Popular en metal-tracker: 1.234 descargas"
+    # La pregunta de siempre, con la captura de la búsqueda aparte (sin enlace en el texto).
+    DE_SIEMPRE = "Banda - Disco\n\n¿Ya está publicado? Si no, lo renderizo y lo subo."
+    CLAVES_DE_SIEMPRE = {"tipo", "texto", "foto", "message_id", "carpeta", "previas", "album", "enlace"}
+
+    def etiquetas(self, mensaje):
+        return [etiqueta for etiqueta, _ in mensaje["botones"]]
+
+    def pregunta_de_un_servicio_nuevo(self, numero, **extra):
+        """La pregunta guardada de un servicio aparte cuyo `buscar` devolvió el álbum con `extra`."""
+        telegram, lanzador = TelegramFalso(), LanzadorFalso()
+        servicio = sp.Servicio(
+            telegram, lanzador, estado_json=self.tmp / f"servicio{numero}.json", ahora=lambda: self.ahora
+        )
+        servicio.pausa_error_s = 0
+        servicio.iniciar()
+        if not (self.cola / "Banda - Disco").is_dir():
+            self.album_en_cola("Banda - Disco")
+        servicio.paso()
+        lanzador.terminar(
+            "buscar",
+            {
+                "ok": True,
+                "album": "Banda - Disco",
+                "carpeta": str(self.cola / "Banda - Disco"),
+                "portada": str(self.tmp / "cover.jpg"),
+                "captura_busqueda": str(self.tmp / "busqueda.png"),
+                "busqueda": "Banda - Disco (Full Album)",
+                "ya_publicados": [],
+                "lista_negra_bandas": [],
+                **extra,
+            },
+        )
+        servicio.paso()
+        (pregunta,) = servicio.estado["preguntas"].values()
+        return pregunta
+
+    def test_un_album_popular_muestra_una_linea_con_las_descargas(self):
+        # Defecto: sin la línea, el usuario no sabe cuál de los dos turnos le tocó ni cuánto pesa la banda.
+        _, pregunta = self.preguntar_antes_de_renderizar(**self.POPULAR)
+
+        self.assertIn(self.LINEA, pregunta["texto"].split("\n"))
+        self.assertEqual(pregunta["texto"].replace(f"\n{self.LINEA}", ""), self.DE_SIEMPRE)
+        self.assertEqual(
+            self.etiquetas(pregunta), ["✅ Renderizar y subir", "🔞 Censurar", "🗑 Eliminar (ya está publicado)"]
+        )
+
+    def test_las_descargas_llevan_punto_de_miles_y_singular_con_una(self):
+        for descargas, texto in ((987, "987 descargas"), (1234567, "1.234.567 descargas"), (1, "1 descarga")):
+            with self.subTest(descargas=descargas):
+                pregunta = self.pregunta_de_un_servicio_nuevo(
+                    descargas, turno="popular", descargas_metal_tracker=descargas
+                )
+                self.assertIn(f"🔥 Popular en metal-tracker: {texto}", pregunta["texto"].split("\n"))
+
+    def test_las_demas_preguntas_quedan_como_siempre(self):
+        # Defecto: la línea también sale en el turno del orden de hoy, en el modo aleatorio o sin
+        # descargas, y el usuario ya no distingue qué turno le tocó.
+        casos = {
+            "modo aleatorio: sin turno": {"descargas_metal_tracker": None},
+            "resultado de antes: sin los campos": {},
+            "turno del orden de hoy": {"turno": "nuevo", "descargas_metal_tracker": None},
+            "turno del orden de hoy con banda conocida": {"turno": "nuevo", "descargas_metal_tracker": 1234},
+            "popular sin descargas": {"turno": "popular", "descargas_metal_tracker": None},
+            "popular con cero descargas": {"turno": "popular", "descargas_metal_tracker": 0},
+            "popular con descargas en texto": {"turno": "popular", "descargas_metal_tracker": "1234"},
+        }
+        for numero, (descripcion, extra) in enumerate(casos.items()):
+            with self.subTest(descripcion):
+                pregunta = self.pregunta_de_un_servicio_nuevo(numero, **extra)
+                self.assertEqual(pregunta["texto"], self.DE_SIEMPRE)
+                self.assertEqual(set(pregunta), self.CLAVES_DE_SIEMPRE)
+
+    def test_la_linea_sigue_al_reenviar_la_pregunta_con_crear_lista_aun_tras_un_reinicio(self):
+        # Defecto: `/crear_lista` rearma la pregunta con los campos guardados; si las descargas no se
+        # guardaron, la pregunta vuelve sin la línea.
+        self.preguntar_antes_de_renderizar(**self.POPULAR)
+        self.servicio = self.nuevo_servicio()
+        escribir_en(self.telegram, "/crear_lista")
+        self.servicio.paso()
+
+        nueva = self.ultima_pregunta()
+        self.assertEqual(self.etiquetas(nueva)[0], "➕ A la lista")
+        self.assertIn(self.LINEA, nueva["texto"].split("\n"))
+        self.assertEqual(nueva["foto"], str(self.tmp / "cover.jpg"))
+
+    def test_el_reenvio_de_una_pregunta_comun_no_agrega_la_linea(self):
+        self.preguntar_antes_de_renderizar(turno="nuevo", descargas_metal_tracker=1234)
+        escribir_en(self.telegram, "/crear_lista")
+        self.servicio.paso()
+
+        self.assertNotIn("Popular en metal-tracker", self.ultima_pregunta()["texto"])
+
+    def test_la_linea_vuelve_con_el_album_que_estaba_en_pantalla_al_terminar_la_lista(self):
+        # Defecto: al tocar ▶️ la pregunta del álbum en pantalla se guarda aparte y se rearma al
+        # terminar la lista; sin las descargas en ese estado, vuelve sin la línea.
+        escribir_en(self.telegram, "/crear_lista")
+        for nombre in ("Banda A - Uno", "Banda B - Dos"):
+            _, pregunta = self.preguntar_antes_de_renderizar(nombre)
+            self.telegram.apretar(pregunta, "➕ A la lista")
+            self.servicio.paso()
+        _, pregunta = self.preguntar_antes_de_renderizar("Banda C - Tres", **self.POPULAR)
+        self.assertIn(self.LINEA, pregunta["texto"].split("\n"))
+
+        self.telegram.apretar(pregunta, "▶️ Renderizar la lista (2)")
+        self.servicio.paso()
+        self.servicio.paso()
+        for nombre, video in (("Banda A - Uno", "VID1"), ("Banda B - Dos", "VID2")):
+            carpeta = self.album_renderizado(nombre)
+            shutil.rmtree(self.cola / nombre)
+            self.lanzador.terminar("renderizar", {"ok": True, "album": nombre, "carpeta": carpeta})
+            self.servicio.paso()
+            self.lanzador.terminar("verificar", self.verificado(nombre))
+            self.servicio.paso()
+            shutil.rmtree(carpeta)
+            self.lanzador.terminar(
+                "subir", {"ok": True, "video_id": video, "titulo": nombre, "carpeta_borrada": True}
+            )
+            self.servicio.paso()
+        self.servicio.paso()
+
+        vuelta = self.ultima_pregunta()
+        self.assertIn("Banda C - Tres", vuelta["texto"])
+        self.assertEqual(self.etiquetas(vuelta)[0], "✅ Renderizar y subir")
+        self.assertIn(self.LINEA, vuelta["texto"].split("\n"))
 
 
 class TestLimiteDelCanal(BaseServicio):

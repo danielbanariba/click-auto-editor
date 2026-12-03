@@ -63,6 +63,7 @@ from config import (
     NO_PUBLICAR_ANTES,
     PROJECT_ROOT,
     RENDER_SSD_DIR,
+    RUTA_POPULARIDAD_BANDAS,
     SSD_TEMP_DIR,
     VIDEO_HEIGHT,
     VIDEO_WIDTH,
@@ -287,22 +288,45 @@ def apartar_album(origen, nombre, directorio, apartado):
     return apartado
 
 
-def siguiente_sin_publicar(aleatorio=False, excluir=()):
+def siguiente_sin_publicar(aleatorio=False, excluir=(), popular=False):
     """Como siguiente_album, pero aparta los álbumes que no hay que renderizar.
 
     Devuelve el álbum (o None), los apartados a DIR_YA_PUBLICADOS por estar en el registro y los
     apartados a DIR_LISTA_NEGRA_BANDAS por ser de una banda de `lista_negra_bandas.txt`. Un
     apartado que no se pudo mover lleva `error` y queda en su carpeta sin renderizar. Con
     `aleatorio`, el orden es al azar entre todas las carpetas de origen. Los nombres de
-    `excluir` (la lista del /crear_lista) se saltan.
+    `excluir` (la lista del /crear_lista) se saltan. Con `popular`, van primero los álbumes de
+    las bandas más bajadas en metal-tracker (`leer_popularidad_bandas`) y el resto sigue en el
+    orden de siempre; sin datos de popularidad el orden es el de siempre.
     """
     # `restaurar` devuelve álbumes a los orígenes con este candado: sin él, un álbum devuelto
     # mientras se recorre podría verse con el registro leído antes y apartarse.
     with bloqueo("origenes"):
-        return _siguiente_sin_publicar(aleatorio, excluir)
+        return _siguiente_sin_publicar(aleatorio, excluir, popular)
 
 
-def _siguiente_sin_publicar(aleatorio, excluir):
+def leer_popularidad_bandas():
+    """{clave_banda: descargas en metal-tracker} de RUTA_POPULARIDAD_BANDAS, solo con descargas > 0.
+
+    Un archivo que falta, que no se puede leer o que no tiene la forma esperada da {}: el orden
+    es el de siempre y nada falla (lo reescribe `python -m senales metal-tracker bandas`, a veces
+    mientras `buscar` corre). Se lee en cada llamada, como la lista negra.
+    """
+    try:
+        bandas = json.loads(RUTA_POPULARIDAD_BANDAS.read_text(encoding="utf-8"))["bandas"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    if not isinstance(bandas, dict):
+        return {}
+    popularidad = {}
+    for clave, datos in bandas.items():
+        descargas = datos.get("descargas") if isinstance(datos, dict) else None
+        if isinstance(descargas, int) and not isinstance(descargas, bool) and descargas > 0:
+            popularidad[clave] = descargas
+    return popularidad
+
+
+def _siguiente_sin_publicar(aleatorio, excluir, popular=False, popularidad=None):
     registro = registro_publicados.leer(REGISTRO_PUBLICADOS)
     # La lista se lee en cada llamada: agregar una banda no necesita reiniciar el servicio.
     bandas_negras = registro_publicados.leer_bandas(LISTA_NEGRA_BANDAS)
@@ -316,6 +340,16 @@ def _siguiente_sin_publicar(aleatorio, excluir):
     if aleatorio:
         candidatos = list(candidatos)
         random.shuffle(candidatos)
+    elif popular:
+        if popularidad is None:
+            popularidad = leer_popularidad_bandas()
+        # Sin datos se deja el recorrido de siempre: no hace falta listar los tres orígenes enteros.
+        if popularidad:
+            # sorted es estable: dentro de las mismas descargas (y entre las bandas sin datos,
+            # que valen 0) sigue el orden de siempre, el más nuevo primero.
+            candidatos = sorted(
+                candidatos, key=lambda c: -popularidad.get(registro_publicados.clave_banda(c[1]), 0)
+            )
     for origen, nombre in candidatos:
         if nombre in excluir:
             continue
@@ -330,6 +364,78 @@ def _siguiente_sin_publicar(aleatorio, excluir):
         apartado = {"album": nombre, "origen": fila["origen"], "como": fila["nombre"]}
         apartados.append(apartar_album(origen, nombre, DIR_YA_PUBLICADOS, apartado))
     return None, apartados, lista_negra
+
+
+# La alternancia de `buscar` (decisión del usuario del 2026-12-03, "Alternar (Recomendado)": "De cada
+# dos discos que ofrece, uno es el de la banda más bajada en metal-tracker y el otro sigue el orden
+# de hoy (el más nuevo). Así el canal compara cuál rinde más, y no se llena de bandas grandes, que
+# son las que traen más reclamos"). Dos archivos en DIR_AGENTE: el turno que toca y, por cada álbum
+# ofrecido, una fila con el lado que le tocó, para comparar después las vistas de cada lado.
+TURNO_POPULAR = "popular"
+TURNO_NUEVO = "nuevo"
+ARCHIVO_TURNO_COLA = "turno_cola.json"
+ARCHIVO_TURNOS_COLA = "turnos_cola.tsv"
+
+
+def leer_turno_cola():
+    """El turno que toca, de `turno_cola.json`; popular si el archivo falta o no se entiende."""
+    try:
+        datos = json.loads((DIR_AGENTE / ARCHIVO_TURNO_COLA).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return TURNO_POPULAR
+    turno = datos.get("turno") if isinstance(datos, dict) else datos
+    return turno if turno in (TURNO_POPULAR, TURNO_NUEVO) else TURNO_POPULAR
+
+
+def guardar_turno_cola(turno):
+    """Guarda el turno que toca, atómico: un corte a mitad no deja el archivo cortado."""
+    ruta = DIR_AGENTE / ARCHIVO_TURNO_COLA
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    temporal = ruta.with_name(f"{ruta.name}.{os.getpid()}.tmp")
+    with open(temporal, "w", encoding="utf-8") as f:
+        json.dump({"turno": turno}, f)
+    temporal.replace(ruta)
+
+
+def anotar_turno_cola(turno, descargas, album):
+    """Agrega a `turnos_cola.tsv` la fila: fecha ISO, lado (popular o nuevo), descargas, álbum."""
+    ruta = DIR_AGENTE / ARCHIVO_TURNOS_COLA
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    fecha = datetime.now().astimezone().replace(microsecond=0).isoformat()
+    album = re.sub(r"[\t\r\n]+", " ", album)
+    with open(ruta, "a", encoding="utf-8") as f:
+        f.write(f"{fecha}\t{turno}\t{descargas}\t{album}\n")
+
+
+def siguiente_por_turno(excluir=()):
+    """El álbum de `buscar` fuera del modo aleatorio: el orden popular o el de hoy, según el turno.
+
+    Devuelve (álbum o None, apartados, lista_negra, lado, descargas). El lado es "popular" solo si
+    tocaba el turno popular y la banda del álbum tiene descargas conocidas; si no, es "nuevo" (el
+    orden de hoy). `descargas` es lo que se sabe de la banda del álbum, o None. Cuando devuelve un
+    álbum voltea el turno y anota la fila, todo con el candado de `origenes`: dos `buscar` a la vez
+    no leen el mismo turno. Sin álbum no se gasta el turno.
+    """
+    with bloqueo("origenes"):
+        toca = leer_turno_cola()
+        popularidad = leer_popularidad_bandas()
+        origen, apartados, lista_negra = _siguiente_sin_publicar(
+            False, excluir, popular=toca == TURNO_POPULAR, popularidad=popularidad
+        )
+        if origen is None:
+            return None, apartados, lista_negra, None, None
+        descargas = popularidad.get(registro_publicados.clave_banda(origen.name), 0)
+        lado = TURNO_POPULAR if toca == TURNO_POPULAR and descargas > 0 else TURNO_NUEVO
+        # Si el turno o la fila no se pueden escribir, el álbum se ofrece igual: es solo la alternancia.
+        try:
+            guardar_turno_cola(TURNO_NUEVO if toca == TURNO_POPULAR else TURNO_POPULAR)
+        except OSError as exc:
+            print(f"No se pudo guardar el turno de la cola: {exc}")
+        try:
+            anotar_turno_cola(lado, descargas, origen.name)
+        except OSError as exc:
+            print(f"No se pudo anotar el turno en {ARCHIVO_TURNOS_COLA}: {exc}")
+        return origen, apartados, lista_negra, lado, descargas or None
 
 
 def slug(texto):
@@ -1025,8 +1131,15 @@ def buscar(uploader=None, aleatorio=False, excluir=()):
     carpeta (puede venir dentro del audio), va solo la búsqueda.
     Con `aleatorio` (el /aleatorio del servicio), elige al azar entre las carpetas de origen.
     Salta los de `excluir`: los que ya están en la lista del /crear_lista.
+    Fuera del modo aleatorio alterna (`siguiente_por_turno`): un álbum de la banda más bajada en
+    metal-tracker y otro en el orden de hoy. El resultado lleva `turno` ("popular" o "nuevo"; no
+    está en el modo aleatorio) y `descargas_metal_tracker` (las de la banda, o None).
     """
-    origen, apartados, lista_negra = siguiente_sin_publicar(aleatorio, excluir)
+    if aleatorio:
+        origen, apartados, lista_negra = siguiente_sin_publicar(True, excluir)
+        turno, descargas = None, None
+    else:
+        origen, apartados, lista_negra, turno, descargas = siguiente_por_turno(excluir)
     if origen is None:
         return {
             "ok": False,
@@ -1036,7 +1149,7 @@ def buscar(uploader=None, aleatorio=False, excluir=()):
         }
     captura, busqueda = capturar_busqueda(origen, uploader)
     portada = elegir_portada(origen)
-    return {
+    resultado = {
         "ok": True,
         "album": origen.name,
         "carpeta": str(origen),
@@ -1046,6 +1159,10 @@ def buscar(uploader=None, aleatorio=False, excluir=()):
         "ya_publicados": apartados,
         "lista_negra_bandas": lista_negra,
     }
+    if turno:
+        resultado["turno"] = turno
+    resultado["descargas_metal_tracker"] = descargas
+    return resultado
 
 
 # ---------------------------------------------------------------------------

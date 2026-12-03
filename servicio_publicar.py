@@ -512,6 +512,17 @@ def cantidad_de_albumes(n):
     return f"{n} álbum" if n == 1 else f"{n} álbumes"
 
 
+def descargas_validas(descargas):
+    """True para unas descargas de metal-tracker que se pueden mostrar: un entero mayor que cero."""
+    return isinstance(descargas, int) and not isinstance(descargas, bool) and descargas > 0
+
+
+def linea_popular(descargas):
+    """La línea que lleva la pregunta de un álbum del turno popular: "🔥 Popular en metal-tracker: 1.234 descargas"."""
+    cantidad = f"{descargas:,}".replace(",", ".")
+    return f"🔥 Popular en metal-tracker: {cantidad} " + ("descarga" if descargas == 1 else "descargas")
+
+
 def lista_con_tope(lineas):
     """Las primeras MAX_APARTADOS_EN_AVISO líneas, y cuántas quedaron fuera."""
     lineas = list(lineas)
@@ -572,6 +583,7 @@ class Servicio:
         # aleatorio: el /aleatorio de Telegram; el próximo álbum se elige al azar.
         # modo_lista y lista: el /crear_lista; lo aprobado con ➕ espera ahí hasta que se toca ▶️.
         # despues_de_lista: el álbum que estaba en pantalla al tocar ▶️; se pregunta al terminar.
+        # Si era un álbum del turno popular de `buscar`, lleva también sus `descargas`.
         # lote_impugnar: el «Impugnar todos» en curso: los videos que faltan (el primero se está
         # impugnando) y lo que salió con los anteriores.
         # avisos_pendientes: avisos de resultados ya anotados en apelaciones.json o
@@ -1115,8 +1127,11 @@ class Servicio:
         if resultado.get("ok"):
             self.avisos.clear()
             previas, enlace = busqueda_en_youtube(resultado)
+            # Solo el álbum del turno popular lleva sus descargas; el del orden de hoy, aunque su
+            # banda sea conocida, y el del modo aleatorio se preguntan como siempre.
+            descargas = resultado.get("descargas_metal_tracker") if resultado.get("turno") == "popular" else None
             self.preguntar_por_album(
-                resultado["album"], resultado["carpeta"], resultado.get("portada"), previas, enlace
+                resultado["album"], resultado["carpeta"], resultado.get("portada"), previas, enlace, descargas
             )
         elif motivo == "sin_albumes":
             if sin_mover:
@@ -2214,22 +2229,32 @@ class Servicio:
                 pregunta["foto"],
                 pregunta.get("previas", []),
                 pregunta.get("enlace", ""),
+                pregunta.get("descargas"),
             )
 
-    def preguntar_por_album(self, album, carpeta, foto, previas, enlace):
-        """La pregunta de antes del render; en modo lista, con los botones de la lista."""
+    def preguntar_por_album(self, album, carpeta, foto, previas, enlace, descargas=None):
+        """La pregunta de antes del render; en modo lista, con los botones de la lista.
+
+        Un álbum del turno popular de `buscar` lleva `descargas` (las de su banda en metal-tracker):
+        la pregunta las muestra en una línea y las guarda, para volver a armarla igual con
+        /crear_lista o al terminar la lista. Sin ellas, la pregunta es la de siempre.
+        """
         if self.estado["modo_lista"]:
             tipo, cierre = "lista", "Si no, lo sumo a la lista."
         else:
             tipo, cierre = "renderizar", "Si no, lo renderizo y lo subo."
+        popular, datos = "", {}
+        if descargas_validas(descargas):
+            popular, datos = f"\n{linea_popular(descargas)}", {"descargas": descargas}
         self.preguntar(
             tipo,
-            f"{album}{enlace}\n\n¿Ya está publicado? {cierre}",
+            f"{album}{popular}{enlace}\n\n¿Ya está publicado? {cierre}",
             foto=foto,
             carpeta=carpeta,
             previas=previas,
             album=album,
             enlace=enlace,
+            **datos,
         )
 
     def preguntar_despues_de_lista(self):
@@ -2247,6 +2272,7 @@ class Servicio:
             pendiente["foto"],
             pendiente["previas"],
             pendiente["enlace"],
+            pendiente.get("descargas"),
         )
         return True
 
@@ -2331,6 +2357,8 @@ class Servicio:
                 "previas": previas,
                 "enlace": en_pantalla.get("enlace", ""),
             }
+            if descargas_validas(en_pantalla.get("descargas")):
+                self.estado["despues_de_lista"]["descargas"] = en_pantalla["descargas"]
         self.guardar()
         if lista:
             self.avisar(
