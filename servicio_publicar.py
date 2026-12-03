@@ -748,6 +748,11 @@ class Servicio:
         """El modelo que analiza portadas ocupa la GPU (unos 17 GB): ningún render arranca encima."""
         return any(argumentos[0] == "censurar" for argumentos, _ in self.tareas) or pa.analisis_en_curso()
 
+    def gpu_ocupada(self):
+        """Un análisis de portada o la narración de los videos por país (VoxCPM2, unos 8 GB) tienen
+        la GPU: ningún render arranca encima."""
+        return self.analisis_activo() or pa.narracion_en_curso()
+
     def revisar_censura(self):
         """Retoma los pasos de los álbumes de «🔞 Censurar» (también después de un reinicio) y
         lanza el análisis siguiente cuando la GPU está libre: de a uno y nunca durante un render.
@@ -773,8 +778,9 @@ class Servicio:
         if pendiente is None or any(a[0] in ("censurar", "renderizar") for a, _ in self.tareas):
             return
         # Otro análisis (de otra sesión, o uno que sobrevivió a un reinicio) usa el mismo modelo:
-        # el primero en terminar lo descargaría de la GPU con el otro a mitad.
-        if pa.render_en_curso() or pa.analisis_en_curso():
+        # el primero en terminar lo descargaría de la GPU con el otro a mitad. Con la narración de
+        # los videos por país cargada, el modelo no entra.
+        if pa.render_en_curso() or pa.analisis_en_curso() or pa.narracion_en_curso():
             return
         self.lanzar_paso("censurar", "--carpeta", pendiente["carpeta"], "--intento", str(pendiente["intento"]))
 
@@ -832,8 +838,8 @@ class Servicio:
         # (por ejemplo, después de un reinicio a mitad del render).
         for nombre in list(self.estado["aceptados"]):
             if any((origen / nombre).is_dir() for origen in pa.DIRS_ORIGEN_RENDER):
-                # El modelo que analiza portadas ocupa la GPU: el render espera a que termine.
-                if not self.analisis_activo():
+                # Con la GPU ocupada (análisis o narración), el render espera a que termine.
+                if not self.gpu_ocupada():
                     self.lanzar_paso("renderizar", "--carpeta", nombre)
                 return
             # Ya no está: el render lo movió a Error404 o alguien lo sacó de la carpeta.
@@ -875,7 +881,7 @@ class Servicio:
         Uno solo por adelantado: si ya hay un aceptado renderizado esperando, no se lanza otro (los
         videos esperan en el SSD). Se verifica y se sube cuando termina la subida en curso.
         """
-        if self.analisis_activo():
+        if self.gpu_ocupada():
             return
         renderizados = {Path(carpeta).name for carpeta in pa.albumes_por_aprobar()}
         if any(nombre in renderizados for nombre in self.estado["aceptados"]):
@@ -1172,7 +1178,7 @@ class Servicio:
                 # Lo verifica avanzar_album cuando termine la subida y nada frene la cola.
                 return
             self.lanzar_paso("verificar", "--carpeta", resultado["carpeta"])
-        elif motivo in ("sin_albumes", "render_en_curso", "analisis_en_curso"):
+        elif motivo in ("sin_albumes", "render_en_curso", "analisis_en_curso", "narracion_en_curso"):
             return
         elif motivo == "album_no_encontrado":
             self.avisar(f"⚠️ No encontré {resultado.get('album')} en {carpetas_de_origen()}; sigo con el próximo.")
@@ -1405,8 +1411,8 @@ class Servicio:
             log.warning("Terminó el análisis de %s, que ya no está en el estado", album)
             return
         motivo = resultado.get("motivo")
-        if motivo == "render_en_curso":
-            # Se resuelve solo cuando termine el render: el análisis sigue en cola.
+        if motivo in ("render_en_curso", "narracion_en_curso"):
+            # Se resuelve solo cuando termine el render o la narración: el análisis sigue en cola.
             return
         if resultado.get("descargado") is False:
             self.avisar(
@@ -2292,8 +2298,8 @@ class Servicio:
         nombre = Path(pregunta["carpeta"]).name
         self.estado["aceptados"].append(nombre)
         self.guardar()
-        # Con un análisis de portada en marcha, avanzar_album lo renderiza cuando termine.
-        if not self.analisis_activo():
+        # Con un análisis de portada o una narración en marcha, avanzar_album lo renderiza cuando termine.
+        if not self.gpu_ocupada():
             self.lanzar_paso("renderizar", "--carpeta", nombre)
 
     def mandar_a_censura(self, pregunta):

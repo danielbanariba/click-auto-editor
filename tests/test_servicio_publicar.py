@@ -122,6 +122,7 @@ class BaseServicio(unittest.TestCase):
             mock.patch.object(pa, "DIR_LETRAS_VIEJAS", self.tmp / "Daniel Banariba"),
             mock.patch.object(pa, "render_en_curso", return_value=False),
             mock.patch.object(pa, "analisis_en_curso", return_value=False),
+            mock.patch.object(pa, "narracion_en_curso", return_value=False),
         ]
         for parche in parches:
             parche.start()
@@ -1002,6 +1003,64 @@ class TestCensurar(BaseServicio):
             self.lanzador.lanzados("censurar"), [["censurar", "--carpeta", self.en_censura(), "--intento", "1"]]
         )
 
+    def test_una_narracion_frena_el_render_hasta_que_termina(self):
+        # Defecto: el servicio no sabía del modelo de voz de los videos por país (~8 GB) y
+        # lanzaba el render encima.
+        _, pregunta = self.preguntar_antes_de_renderizar()
+        pa.narracion_en_curso.return_value = True
+
+        self.telegram.apretar(pregunta, "✅ Renderizar y subir")
+        self.servicio.paso()
+        self.servicio.paso()
+        self.assertEqual(self.lanzador.lanzados("renderizar"), [])
+
+        pa.narracion_en_curso.return_value = False
+        self.servicio.paso()
+        self.assertEqual(self.lanzador.lanzados("renderizar"), [["renderizar", "--carpeta", "Banda - Disco"]])
+
+    def test_una_narracion_frena_el_analisis_en_cola(self):
+        # Defecto: Qwen (~17 GB) cargado con el modelo de voz en la GPU.
+        pa.narracion_en_curso.return_value = True
+        self.mandar_a_censura()
+        self.servicio.paso()
+        self.assertEqual(self.lanzador.lanzados("censurar"), [])
+
+        pa.narracion_en_curso.return_value = False
+        self.servicio.paso()
+        self.assertEqual(
+            self.lanzador.lanzados("censurar"), [["censurar", "--carpeta", self.en_censura(), "--intento", "1"]]
+        )
+
+    def test_si_el_render_se_topa_con_una_narracion_no_avisa_y_lo_relanza_al_terminar(self):
+        # Defecto: avisar «No pude renderizar… reintento cada 30 min» por algo que se resuelve solo
+        # cuando termina la narración.
+        _, pregunta = self.preguntar_antes_de_renderizar()
+        self.telegram.apretar(pregunta, "✅ Renderizar y subir")
+        self.servicio.paso()
+        avisos = len(self.telegram.mensajes)
+
+        pa.narracion_en_curso.return_value = True
+        self.lanzador.terminar("renderizar", {"ok": False, "motivo": "narracion_en_curso"})
+        self.servicio.paso()
+        self.assertEqual(len(self.telegram.mensajes), avisos)
+        self.assertEqual(len(self.lanzador.lanzados("renderizar")), 1)
+
+        pa.narracion_en_curso.return_value = False
+        self.servicio.paso()
+        self.assertEqual(len(self.lanzador.lanzados("renderizar")), 2)
+
+    def test_si_el_analisis_se_topa_con_una_narracion_queda_en_cola_sin_avisar(self):
+        # Defecto: preguntar «¿reintento?» por algo que se resuelve solo cuando termina la narración.
+        self.mandar_a_censura()
+        avisos = len(self.telegram.mensajes)
+
+        self.lanzador.terminar("censurar", {"ok": False, "motivo": "narracion_en_curso"})
+        self.servicio.paso()
+        self.assertEqual(len(self.telegram.mensajes), avisos)
+        self.servicio.paso()
+
+        self.assertEqual(len(self.lanzador.lanzados("censurar")), 2)
+
     def test_si_el_paso_se_topa_con_un_render_el_analisis_queda_en_cola_sin_avisar(self):
         # Defecto: preguntar «¿reintento?» por algo que se resuelve solo cuando termine el render.
         self.mandar_a_censura()
@@ -1206,6 +1265,20 @@ class TestCrearLista(BaseServicio):
         self.assertEqual(len(self.lanzador.lanzados("subir")), 1)
         self.assertEqual(len(self.lanzador.lanzados("renderizar")), 1)
         pa.analisis_en_curso.return_value = False
+        self.servicio.paso()
+        self.assertEqual(self.lanzador.lanzados("renderizar")[-1], ["renderizar", "--carpeta", "Banda B - Dos"])
+
+    def test_una_narracion_frena_el_render_adelantado(self):
+        # Defecto: el render adelantado arrancaba encima del modelo de voz de los videos por país.
+        self.empezar_la_lista("Banda A - Uno", "Banda B - Dos")
+        pa.narracion_en_curso.return_value = True
+
+        self.subiendo("Banda A - Uno")
+        self.servicio.paso()
+
+        self.assertEqual(len(self.lanzador.lanzados("subir")), 1)
+        self.assertEqual(len(self.lanzador.lanzados("renderizar")), 1)
+        pa.narracion_en_curso.return_value = False
         self.servicio.paso()
         self.assertEqual(self.lanzador.lanzados("renderizar")[-1], ["renderizar", "--carpeta", "Banda B - Dos"])
 

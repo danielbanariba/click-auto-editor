@@ -261,6 +261,13 @@ returns `render_en_curso`. The service runs one analysis at a time, never while 
 list; the next render waits for the analysis. The model is
 unloaded after each analysis, and if it stays loaded the service says so.
 
+The country-video narration (`video_pais_tts.py`, VoxCPM2, about 8 GB of VRAM) holds the GPU too.
+While it runs, `renderizar` and `censurar` return `narracion_en_curso`, and the service starts
+neither: an accepted album renders, and a queued analysis runs, when the narration ends. Neither
+result sends a Telegram notice. `video_pais.narrar` already refused to start during a render or an
+analysis. Added on 2026-12-03, before re-narrating six country videos in seven languages (about
+14 hours of GPU): the service did not know the voice model existed.
+
 ```bash
 journalctl --user -u publicar-albumes -f         # what the service is doing
 systemctl --user restart publicar-albumes        # after changing the code
