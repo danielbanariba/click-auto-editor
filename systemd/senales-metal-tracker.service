@@ -18,6 +18,10 @@ Wants=network-online.target
 # oneshot y sin Restart: una corrida que falla espera a la hora siguiente. Un `simple` con
 # Restart=on-failure no dejaba al timer de mapear_playlists encontrarlo inactivo (2026-11-17).
 Type=oneshot
+# Un oneshot no tiene tope de arranque: una petición colgada lo dejaría "activating" para siempre y
+# el timer no lo volvería a lanzar. 150 peticiones a ~5 s son ~13 min; a los 55 se corta, antes de
+# la hora siguiente. Lo ya guardado queda: el almacén se escribe con renombre atómico.
+TimeoutStartSec=55min
 WorkingDirectory=%h/Desktop/click-auto-editor
 ExecStart=%h/Desktop/click-auto-editor/env/bin/python -m senales metal-tracker bandas --max-peticiones 150
 Environment=PYTHONUNBUFFERED=1
