@@ -433,7 +433,7 @@ def siguiente_por_turno(excluir=()):
             print(f"No se pudo guardar el turno de la cola: {exc}")
         try:
             anotar_turno_cola(lado, descargas, origen.name)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:  # ValueError: un nombre de carpeta que no es UTF-8
             print(f"No se pudo anotar el turno en {ARCHIVO_TURNOS_COLA}: {exc}")
         return origen, apartados, lista_negra, lado, descargas or None
 

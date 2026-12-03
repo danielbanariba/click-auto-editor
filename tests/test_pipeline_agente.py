@@ -1148,6 +1148,39 @@ class TestColaAlternada(unittest.TestCase):
         self.assertEqual(self.turno_guardado(), "popular")
         self.assertEqual(self.filas_de_turnos(), [])
 
+    def test_si_el_turno_no_se_puede_guardar_el_album_se_ofrece_igual(self):
+        # Defecto: un fallo al guardar la alternancia (disco lleno, permisos) frena la cola entera,
+        # cuando el turno es solo el orden de la oferta.
+        (self.ep / "Banda G - Grande (2010) [EP]").mkdir()
+        self.popularidad(Banda_G=900)
+        self.turno_json.mkdir(parents=True)  # un directorio donde iba el archivo: no se puede escribir
+
+        with contextlib.redirect_stdout(io.StringIO()) as salida:
+            resultado = self.buscar()
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(Path(resultado["carpeta"]).name, "Banda G - Grande (2010) [EP]")
+        self.assertIn("No se pudo guardar el turno de la cola", salida.getvalue())
+        self.assertEqual([fila[1:] for fila in self.filas_de_turnos()],
+                         [["popular", "900", "Banda G - Grande (2010) [EP]"]])
+
+    def test_un_nombre_de_carpeta_que_no_es_utf8_no_frena_la_cola(self):
+        # Defecto: el registro de turnos se escribe en UTF-8, y una carpeta cuyo nombre en disco no
+        # es UTF-8 (Python lo lee con surrogates) levantaba UnicodeEncodeError, que no es OSError:
+        # `buscar` se caía sin resultado con el turno ya volteado, y ese álbum trababa la cola.
+        nombre = "Banda G - Grande \udcff (2010)"
+        (self.album / nombre).mkdir()
+        self.popularidad(Banda_G=900)
+
+        with contextlib.redirect_stdout(io.StringIO()) as salida:
+            resultado = self.buscar()
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(Path(resultado["carpeta"]).name, nombre)
+        self.assertEqual(resultado["turno"], "popular")
+        self.assertEqual(self.turno_guardado(), "nuevo")
+        self.assertIn("No se pudo anotar el turno", salida.getvalue())
+
     def test_sin_archivo_o_con_uno_malformado_el_orden_es_el_de_hoy_y_no_falla(self):
         # Defecto: un archivo de popularidad a medio escribir (el temporizador lo reescribe) frena
         # la cola entera.
