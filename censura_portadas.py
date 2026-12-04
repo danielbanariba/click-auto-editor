@@ -5,8 +5,9 @@ desenfoque ni pixelado, porque un clasificador puede reconocer el cuerpo a trav�
 
     buscar_cajas   pregunta al modelo por la imagen entera o por pedazos, según el intento; a cada
                    uno, por lo sexual y por el gore, por separado
-    ampliar_cajas  agranda cada caja, la recorta al borde y une las que se tocan
-    pintar_cajas   las rellena de negro
+    buscar_texto   pregunta una vez por la imagen entera dónde están el logo, el título y otras letras
+    ampliar_cajas  agranda cada caja y la recorta al borde
+    pintar_cajas   las rellena de negro; lo que agregó el margen no tapa las letras
 
 Cada intento mira con más cuidado que el anterior: el primero la imagen entera, el segundo cuatro
 pedazos, del tercero en adelante nueve pedazos y la entera.
@@ -67,6 +68,14 @@ PROMPT_GORE_PEDAZO = (
     "photographed), locate any exposed organs or entrails, severed body parts or corpses. Ignore "
     'blood and wounds. Answer ONLY with JSON [{"label": "...", "bbox_2d": [x1, y1, x2, y2]}], '
     "coordinates normalized 0-1000; [] if none."
+)
+# Las letras se preguntan aparte, una vez por la imagen entera (2026-12-04): el margen de la caja del
+# cadáver de Chainsaw Dismemberment subía sobre el título, que empezaba justo encima de él.
+PROMPT_TEXTO = (
+    "This is album cover art. Find all lettering in the image: the band logo, the album title "
+    "and any other text. Answer ONLY with JSON: "
+    '[{"label": "...", "bbox_2d": [x1, y1, x2, y2]}] with coordinates normalized 0-1000. '
+    "Answer [] if there is none."
 )
 
 # Lo que el modelo llama a cada zona, dicho para el usuario. La primera clave que aparezca gana:
@@ -197,12 +206,20 @@ def pedazos(ancho, alto, intento):
     return trozos if intento == 2 else [*trozos, entera]
 
 
-def pintar_cajas(imagen, cajas):
-    """Una copia de la imagen con cada caja rellena de negro opaco."""
+def pintar_cajas(imagen, cajas, texto=(), marcadas=()):
+    """Una copia de la imagen con cada caja rellena de negro opaco.
+
+    Donde hay `texto` (el logo, el título) solo va negro en las `marcadas`, las cajas que dio el
+    modelo antes de ampliarlas: lo que agregó el margen no tapa letras, y lo que el modelo marcó
+    se tapa aunque tenga una letra encima.
+    """
+    mascara = Image.new("L", imagen.size, 0)
+    dibujo = ImageDraw.Draw(mascara)
+    for capa, valor in ((cajas, 255), (texto, 0), (marcadas, 255)):
+        for x1, y1, x2, y2 in capa:
+            dibujo.rectangle([math.floor(x1), math.floor(y1), math.ceil(x2) - 1, math.ceil(y2) - 1], fill=valor)
     salida = imagen.copy()
-    dibujo = ImageDraw.Draw(salida)
-    for x1, y1, x2, y2 in cajas:
-        dibujo.rectangle([math.floor(x1), math.floor(y1), math.ceil(x2) - 1, math.ceil(y2) - 1], fill=(0, 0, 0))
+    salida.paste((0, 0, 0), mask=mascara)
     return salida
 
 
@@ -436,3 +453,19 @@ def buscar_cajas(imagen, intento, cliente, reloj=time.monotonic, presupuesto_s=P
     if not alguna_leida:
         raise ErrorDeCensura("respuesta_invalida", "el modelo no contestó un JSON que pueda leer")
     return Busqueda(encontradas, len(trozos), sin_leer)
+
+
+def buscar_texto(imagen, cliente):
+    """Dónde hay letras (el logo, el título, otro texto): [(x1, y1, x2, y2)] en píxeles de `imagen`.
+
+    Se pregunta una vez, por la imagen entera. None si el modelo no contestó un JSON que se pueda
+    leer: eso no es «no hay texto».
+    """
+    ancho, alto = imagen.size
+    detecciones = leer_detecciones(cliente.chat(PROMPT_TEXTO, a_jpeg(imagen)))
+    if detecciones is None:
+        return None
+    return [
+        (a * ancho / 1000, b * alto / 1000, c * ancho / 1000, d * alto / 1000)
+        for _, (a, b, c, d) in detecciones
+    ]

@@ -30,13 +30,14 @@ class RespuestaFalsa:
 class OllamaFalso:
     """Contesta /api/chat con las respuestas dadas, en orden; un Exception se lanza, un int es un HTTP.
 
-    Las preguntas por lo sexual toman de `respuestas`; las del gore, de `gore`, y cuando se acaba
-    contesta "[]" (nada de gore).
+    Las preguntas por lo sexual toman de `respuestas`; las del gore, de `gore`, y las del texto
+    (el logo, el título), de `texto`. Cuando se acaban esas dos, contesta "[]" (no hay).
     """
 
-    def __init__(self, respuestas=(), ignora_la_descarga=False, gore=()):
+    def __init__(self, respuestas=(), ignora_la_descarga=False, gore=(), texto=()):
         self.respuestas = list(respuestas)
         self.gore = list(gore)
+        self.texto = list(texto)
         self.pedidos = []
         self.cargado = False
         self.ignora_la_descarga = ignora_la_descarga
@@ -52,6 +53,8 @@ class OllamaFalso:
             pregunta = json["messages"][0]["content"]
             if pregunta in (cp.PROMPT_GORE_IMAGEN_ENTERA, cp.PROMPT_GORE_PEDAZO):
                 respuesta = self.gore.pop(0) if self.gore else "[]"
+            elif pregunta == cp.PROMPT_TEXTO:
+                respuesta = self.texto.pop(0) if self.texto else "[]"
             else:
                 respuesta = self.respuestas.pop(0)
             if isinstance(respuesta, Exception):
@@ -454,6 +457,19 @@ class TestPintar(unittest.TestCase):
             self.assertEqual(pintada.getpixel(fuera), (200, 100, 50), fuera)
         # La imagen que se pasa no se modifica: es la original de la portada.
         self.assertEqual(imagen.getpixel((40, 40)), (200, 100, 50))
+
+    def test_el_margen_no_tapa_el_texto_pero_lo_que_marco_el_modelo_si(self):
+        # Defecto: el margen de la caja del cadáver subía sobre el título de Chainsaw Dismemberment
+        # (2026-12-04). Y respetar el texto no puede destapar lo que el modelo marcó bajo una letra.
+        imagen = Image.new("RGB", (100, 100), (200, 100, 50))
+        titulo, letra = (0, 30, 100, 45), (55, 60, 65, 65)
+
+        pintada = cp.pintar_cajas(imagen, [(30, 40, 70, 80)], texto=[titulo, letra], marcadas=[(40, 50, 60, 70)])
+
+        self.assertEqual(pintada.getpixel((50, 42)), (200, 100, 50))  # el margen, dentro del título
+        self.assertEqual(pintada.getpixel((50, 46)), (0, 0, 0))  # el margen, fuera del texto
+        self.assertEqual(pintada.getpixel((58, 62)), (0, 0, 0))  # lo marcado, bajo la letra
+        self.assertEqual(pintada.getpixel((62, 62)), (200, 100, 50))  # la letra, fuera de lo marcado
 
 
 if __name__ == "__main__":

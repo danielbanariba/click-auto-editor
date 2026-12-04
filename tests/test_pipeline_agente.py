@@ -1457,8 +1457,8 @@ class TestCensura(unittest.TestCase):
         self.assertTrue(pa.a_censura(carpeta)["ok"])
         return self.censura / nombre
 
-    def censurar(self, carpeta, intento, *respuestas, gore=()):
-        OllamaFalso(list(respuestas), gore=gore).parchar(self)
+    def censurar(self, carpeta, intento, *respuestas, gore=(), texto=()):
+        OllamaFalso(list(respuestas), gore=gore, texto=texto).parchar(self)
         return pa.censurar(carpeta, intento)
 
     def candidata(self, album):
@@ -1552,6 +1552,41 @@ class TestCensura(unittest.TestCase):
         self.assertEqual(Image.open(resultado["original"]).convert("RGB").getpixel((150, 100)), self.COLOR)
         self.assertEqual(Image.open(resultado["censurada"]).convert("RGB").getpixel((150, 100)), (0, 0, 0))
         self.assertEqual({p.name: p.read_bytes() for p in carpeta.iterdir()}, antes)
+
+    def test_el_margen_no_tapa_el_titulo_y_otro_intento_no_lo_vuelve_a_preguntar(self):
+        # Defecto: la caja del cadáver de Chainsaw Dismemberment empezaba bajo el título, pero su
+        # margen subía y lo tapaba (2026-12-04). Y otro intento no puede perder lo ya protegido.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        titulo = respuesta_con(("the album title", (0, 250, 1000, 380)))  # de y=50 a y=76
+
+        resultado = self.censurar(carpeta, 1, respuesta_con(("penis", (250, 400, 500, 800))), texto=[titulo])
+
+        self.assertTrue(resultado["ok"], resultado)
+        # La caja (100, 80)-(200, 160) ampliada empieza en y=64, dentro del título.
+        candidata = self.candidata(carpeta.name)
+        self.assertEqual(candidata.getpixel((150, 70)), self.COLOR)
+        self.assertEqual(candidata.getpixel((150, 78)), (0, 0, 0))
+        self.assertEqual(candidata.getpixel((150, 100)), (0, 0, 0))
+        # Si el segundo intento volviera a preguntar, el modelo falso contestaría que no hay texto.
+        resultado = self.censurar(carpeta, 2, *["[]"] * 4)
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(self.candidata(carpeta.name).getpixel((150, 70)), self.COLOR)
+
+    def test_si_la_pregunta_por_el_texto_falla_tapa_igual_y_el_proximo_intento_la_repite(self):
+        # Defecto: una respuesta rota sobre el texto tiraba la censura entera, o quedaba anotado
+        # que la portada no tiene texto y el título ya no se protegía en ningún intento.
+        titulo = respuesta_con(("the album title", (0, 250, 1000, 380)))
+        for numero, fallo in enumerate(("no sé", 500)):
+            with self.subTest(fallo=fallo):
+                carpeta = self.en_censura(f"Banda - Disco {numero} (2020)")
+
+                resultado = self.censurar(carpeta, 1, respuesta_con(("penis", (250, 400, 500, 800))), texto=[fallo])
+
+                self.assertTrue(resultado["ok"], resultado)
+                self.assertEqual(self.candidata(carpeta.name).getpixel((150, 70)), (0, 0, 0))
+                resultado = self.censurar(carpeta, 2, *["[]"] * 4, texto=[titulo])
+                self.assertTrue(resultado["ok"], resultado)
+                self.assertEqual(self.candidata(carpeta.name).getpixel((150, 70)), self.COLOR)
 
     def test_un_intento_nuevo_suma_sus_cajas_a_las_de_los_anteriores(self):
         # Defecto: cada intento empezaba de cero y la censura podía encogerse al volver a analizar.
