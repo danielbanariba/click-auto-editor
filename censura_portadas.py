@@ -24,7 +24,7 @@ from typing import NamedTuple
 import requests
 from PIL import Image, ImageDraw, ImageOps
 
-from config import MARGEN_CENSURA, MODELO_CENSURA
+from config import MARGEN_CENSURA, MARGEN_CENSURA_TOPE, MODELO_CENSURA
 
 LADO_AL_MODELO = 1024
 LADO_DE_LA_VISTA = 1280
@@ -54,16 +54,18 @@ PROMPT_PEDAZO = (
 )
 # El gore va en otra pregunta: el 2026-11-13, un solo texto que pedía las dos cosas encontró menos
 # zonas sexuales que el de arriba (perdió los pezones de 69 Squad y el pene de Regurgitation).
+# Sin sangre ni heridas (2026-12-04): en una portada gore hay sangre por todos lados, el modelo la
+# marcaba en cajas de media portada y todo salía negro, título y logo incluidos.
 PROMPT_GORE_IMAGEN_ENTERA = (
-    "This is album cover art. Find every gore element in the image: blood, open wounds, exposed "
-    "organs or entrails, severed body parts and corpses, painted, drawn or photographed. Answer "
-    'ONLY with JSON: [{"label": "...", "bbox_2d": [x1, y1, x2, y2]}] with coordinates normalized '
-    "0-1000. Answer [] if there is none."
+    "This is album cover art. Find every exposed organ or entrails, severed body part and corpse "
+    "in the image, painted, drawn or photographed. Ignore blood and wounds. Answer ONLY with "
+    'JSON: [{"label": "...", "bbox_2d": [x1, y1, x2, y2]}] with coordinates normalized 0-1000. '
+    "Answer [] if there is none."
 )
 PROMPT_GORE_PEDAZO = (
     "Content moderation for a YouTube upload. In this crop of an album cover (painted, drawn or "
-    "photographed), locate any gore: blood, open wounds, exposed organs or entrails, severed body "
-    'parts or corpses. Answer ONLY with JSON [{"label": "...", "bbox_2d": [x1, y1, x2, y2]}], '
+    "photographed), locate any exposed organs or entrails, severed body parts or corpses. Ignore "
+    'blood and wounds. Answer ONLY with JSON [{"label": "...", "bbox_2d": [x1, y1, x2, y2]}], '
     "coordinates normalized 0-1000; [] if none."
 )
 
@@ -98,12 +100,23 @@ class ErrorDeCensura(Exception):
         self.detalle = detalle
 
 
+# Lo que el modelo puede marcar igual y no se tapa (2026-12-04, Implied - Life To Die: «yo solo quiero
+# que censure esto», el torso desnudo y abierto, y no la sangre que llenaba la portada).
+NO_SE_TAPA = ("sangre", "heridas", "gore")
+
+
 def etiqueta_legible(etiqueta):
     bajo = str(etiqueta).lower()
     for clave, texto in ETIQUETAS:
         if clave in bajo:
             return texto
     return str(etiqueta).strip() or "zona"
+
+
+def se_tapa(etiqueta):
+    """False para la sangre, las heridas y el gore sin nombre: lo demás (lo desnudo, las vísceras,
+    los restos desmembrados, los cadáveres y lo que no se reconoce) se tapa."""
+    return etiqueta_legible(etiqueta) not in NO_SE_TAPA
 
 
 # ---------------------------------------------------------------------------
@@ -139,22 +152,30 @@ def unir_cajas(cajas):
     return pendientes
 
 
-def ampliar_cajas(cajas, ancho, alto, margen=MARGEN_CENSURA):
-    """Cada caja crece `margen` de su ancho a cada lado y `margen` de su alto arriba y abajo.
+def ampliar_cajas(cajas, ancho, alto, margen=MARGEN_CENSURA, tope=MARGEN_CENSURA_TOPE):
+    """Cada caja crece `margen` de su ancho a cada lado y `margen` de su alto arriba y abajo, pero
+    nunca más que `tope` del lado corto de la imagen. Después se recorta al borde de la imagen.
 
-    Con margen 0.5 mide el doble en cada dimensión. Después se recorta al borde de la imagen y
-    las que se tocan se unen en una.
+    Con margen 0.5 una caja chica mide el doble en cada dimensión. Las cajas no se funden: el
+    rectángulo que encierra dos cajas en diagonal tapaba lo de en medio (el logo, el título), y
+    pintadas una por una, las que se tocan tampoco dejan rendija.
     """
+    limite = tope * min(ancho, alto)
     grandes = []
     for x1, y1, x2, y2 in cajas:
-        crece_x, crece_y = (x2 - x1) * margen, (y2 - y1) * margen
+        crece_x, crece_y = min((x2 - x1) * margen, limite), min((y2 - y1) * margen, limite)
         grandes.append((
             max(0, x1 - crece_x),
             max(0, y1 - crece_y),
             min(ancho, x2 + crece_x),
             min(alto, y2 + crece_y),
         ))
-    return unir_cajas(grandes)
+    return grandes
+
+
+def contar_zonas(cajas):
+    """Cuántas manchas negras quedan: las cajas que se tocan, aunque sea a través de otra, son una."""
+    return len(unir_cajas(cajas))
 
 
 def pedazos(ancho, alto, intento):

@@ -1279,7 +1279,8 @@ def censurar(carpeta, intento, cliente=None):
     """Busca con el modelo local qué tapar de la portada y deja la candidata censurada.
 
     Intento 1 mira la imagen entera, el 2 cuatro pedazos y del 3 en adelante nueve más la entera.
-    Suma las cajas de los intentos anteriores: la censura solo crece. Solo lee la portada y escribe
+    Suma las cajas de los intentos anteriores: la censura solo crece. La sangre, las heridas y el
+    gore sin nombre no se tapan ni se anuncian, tampoco los que anotó un intento anterior. Solo lee la portada y escribe
     en `DIR_CENSURA_DATOS`: nada cambia dentro de la carpeta del álbum hasta `aceptar_censura`, y
     repetir un intento (el servicio se reinició a mitad) reemplaza sus cajas. Nunca corre con un
     render ni con la narración de los videos por país en marcha, y al terminar descarga el modelo
@@ -1313,11 +1314,11 @@ def censurar(carpeta, intento, cliente=None):
             "ok": False, "motivo": fallo.motivo, "detalle": fallo.detalle, "album": album,
             "intento": intento, "descargado": descargado,
         }
-    nuevas = busqueda.cajas
+    nuevas = [caja for caja in busqueda.cajas if censura_portadas.se_tapa(caja[0])]
 
     datos = datos_de_censura(album)
     datos.mkdir(parents=True, exist_ok=True)
-    anteriores = cajas_de_censura(album, intento - 1)
+    anteriores = [caja for caja in cajas_de_censura(album, intento - 1) if censura_portadas.se_tapa(caja[0])]
     zonas = censura_portadas.ampliar_cajas(
         [caja[1:] for caja in [*anteriores, *nuevas]], *imagen.size
     )
@@ -1343,7 +1344,7 @@ def censurar(carpeta, intento, cliente=None):
         "intento": intento,
         "encontradas": etiquetas,
         "nuevas": len(nuevas),
-        "zonas": len(zonas),
+        "zonas": censura_portadas.contar_zonas(zonas),
         "pedazos": busqueda.pedazos,
         "sin_leer": busqueda.sin_leer,
         "original": str(original),

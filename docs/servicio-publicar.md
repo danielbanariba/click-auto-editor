@@ -211,19 +211,26 @@ cover) moves the album to `BASE_DIR/Censura/` (`a_censura`, `DIR_CENSURA`) and t
 comes right away: the analysis runs apart and holds back nothing. `censurar --intento N` asks the
 local Qwen 3.6 (`MODELO_CENSURA`, ollama at `OLLAMA_HOST` or `localhost:11434`) two questions about
 each piece of the cover: where a penis, testicles, a vulva, an anus or a female nipple are, painted
-or drawn ones too; and where there is gore: blood, open wounds, exposed organs or entrails, severed
-body parts and corpses, painted, drawn or photographed (gore added on 2026-11-13: "tambien aplica
-para imagenes gore o cadaveres reales, no solo sexuales"; the user accepts that many covers end up
-almost all black). The two go apart because one question for both found fewer sexual zones on
-2026-11-13. The question lists what was found in Spanish (`etiqueta_legible`: "pezón", "sangre",
-"vísceras", "cadáver"...). `OLLAMA_HOST` is read as the ollama CLI reads it: with no scheme and no
+or drawn ones too; and where there is gore: exposed organs or entrails, severed body parts and
+corpses, painted, drawn or photographed (gore added on 2026-11-13: "tambien aplica para imagenes
+gore o cadaveres reales, no solo sexuales"). The two go apart because one question for both found
+fewer sexual zones on 2026-11-13. The question lists what was found in Spanish (`etiqueta_legible`:
+"pezón", "vísceras", "cadáver"...).
+- Blood, wounds and boxes labeled only "gore" are not covered or listed (`se_tapa`), even when an
+  earlier attempt saved them. Changed on 2026-12-04: on Implied - Life To Die the model boxed
+  "blood" over half the cover and every attempt came out all black, title and logo included. The
+  user: "yo solo quiero que censure esto", the naked, opened torso. `OLLAMA_HOST` is read as the ollama CLI reads it: with no scheme and no
 port it goes to port 11434.
 - Attempt 1 sends the whole cover, attempt 2 four overlapping 2×2 pieces (60 % of the side each),
   attempt 3 and later nine 3×3 pieces plus the whole cover. NudeNet found nothing on the two
   painted covers tried on 2026-11-13; Qwen found one of them only in the 2×2 pieces.
-- Each box grows by half its width and height on every side (`MARGEN_CENSURA`), boxes that touch
-  are merged, and they are filled solid black: never blur or pixelation, which a classifier sees
-  through. A new attempt adds its boxes to the earlier ones, so the censorship only grows.
+- Each box grows by half its width and height on every side (`MARGEN_CENSURA`), but never more
+  than 8 % of the cover's short side (`MARGEN_CENSURA_TOPE`), so a tall box over a torso does not
+  reach the logo or the title. Each box is filled solid black on its own: never blur or pixelation,
+  which a classifier sees through. Boxes are no longer merged into the rectangle around them (two
+  boxes in a diagonal covered everything in between); boxes that touch still leave no gap, and they
+  count as one zone in the message. A new attempt adds its boxes to the earlier ones, so the
+  censorship only grows.
 - The candidate and its boxes live in `data/agente/censura/`: nothing changes inside the album
   folder until Aceptar. An analysis stops after 25 min (`PRESUPUESTO_ANALISIS_S`).
 - A piece where either reply cannot be read does not drop the other boxes, but it is counted:

@@ -103,6 +103,9 @@ MODELO_CENSURA = "qwen3.6:27b"
 # Cada caja crece esta fracción de su ancho a cada lado y de su alto arriba y abajo: con 0.5 mide
 # el doble en cada dimensión.
 MARGEN_CENSURA = 0.5
+# Pero nunca crece más que esta fracción del lado corto de la portada a cada lado: una caja grande
+# (las vísceras de un torso) que crecía al doble tapaba el logo y el título (2026-12-04).
+MARGEN_CENSURA_TOPE = 0.08
 # Ningún video sin reclamo sale público antes de este día (medianoche, hora local): `programar`
 # lo programa desde ahí. None quita la veda; pasado ese día no cambia nada. Se puso el 2026-11-16
 # (strike por desnudos y otro por derechos de autor) y se quitó el 2026-11-30: YouTube suspendió

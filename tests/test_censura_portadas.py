@@ -114,19 +114,43 @@ class TestAmpliarCajas(unittest.TestCase):
         cajas = cp.ampliar_cajas([(0, 0, 100, 100), (900, 950, 1000, 1000)], 1000, 1000, margen=0.5)
         self.assertEqual(sorted(cajas), [(0, 0, 150, 150), (850, 925, 1000, 1000)])
 
-    def test_las_cajas_que_se_superponen_o_se_tocan_se_unen_en_una(self):
-        # Defecto: dos rellenos pegados dejan una rendija sin tapar entre ellos.
-        superpuestas = cp.ampliar_cajas([(100, 100, 200, 200), (230, 100, 330, 200)], 1000, 1000)
-        self.assertEqual(superpuestas, [(50, 50, 380, 250)])
-        # Las ampliadas apenas se tocan por el borde: (50..250) y (250..450).
-        tocandose = cp.ampliar_cajas([(100, 100, 200, 200), (300, 100, 400, 200)], 1000, 1000)
-        self.assertEqual(tocandose, [(50, 50, 450, 250)])
+    def test_una_caja_grande_crece_como_mucho_el_tope_y_no_se_come_el_titulo(self):
+        # Defecto (2026-12-04, Implied - Life To Die): la caja de las vísceras del torso, alta como
+        # media portada, crecía al doble y tapaba el logo de arriba y el título de abajo.
+        (caja,) = cp.ampliar_cajas([(100, 100, 300, 800)], 1000, 1000, margen=0.5, tope=0.04)
+        self.assertEqual(caja, (60, 60, 340, 840))
+        # El tope sale del lado corto de la imagen, no del de la caja.
+        (ancha,) = cp.ampliar_cajas([(100, 100, 300, 800)], 2000, 1000, margen=0.5, tope=0.04)
+        self.assertEqual(ancha, (60, 60, 340, 840))
 
-    def test_la_union_encadena_cajas_que_solo_se_tocan_a_traves_de_otra(self):
-        # Defecto: unir de a pares una sola vez deja dos cajas que ya se tocan tras la primera unión.
-        # La del medio llega al final: recién al unirla con la primera toca a la tercera.
-        cajas = [(100, 100, 200, 200), (500, 100, 600, 200), (300, 100, 400, 200)]
-        self.assertEqual(cp.ampliar_cajas(cajas, 1000, 1000), [(50, 50, 650, 250)])
+    def test_las_cajas_que_se_superponen_o_se_tocan_no_dejan_rendija_al_pintarlas(self):
+        # Defecto: dos rellenos pegados dejan una rendija sin tapar entre ellos.
+        imagen = Image.new("RGB", (1000, 1000), "white")
+        for cajas in ([(100, 100, 200, 200), (230, 100, 330, 200)], [(100, 100, 200, 200), (300, 100, 400, 200)]):
+            with self.subTest(cajas=cajas):
+                pintada = cp.pintar_cajas(imagen, cp.ampliar_cajas(cajas, 1000, 1000))
+                fila = [pintada.getpixel((x, 150)) for x in range(50, 450 if cajas[1][0] == 300 else 380)]
+                self.assertEqual(set(fila), {(0, 0, 0)})
+
+    def test_dos_cajas_en_diagonal_no_tapan_la_esquina_vacia_entre_ellas(self):
+        # Defecto (2026-12-04): las cajas que se tocaban se fundían en el rectángulo que las encierra,
+        # y dos zonas chicas en diagonal tapaban todo lo de en medio, logo y título incluidos.
+        imagen = Image.new("RGB", (1000, 1000), "white")
+        cajas = cp.ampliar_cajas([(100, 100, 200, 200), (300, 300, 400, 400)], 1000, 1000)
+        pintada = cp.pintar_cajas(imagen, cajas)
+        self.assertEqual(pintada.getpixel((150, 150)), (0, 0, 0))
+        self.assertEqual(pintada.getpixel((350, 350)), (0, 0, 0))
+        self.assertEqual(pintada.getpixel((400, 100)), (255, 255, 255))
+        self.assertEqual(pintada.getpixel((100, 400)), (255, 255, 255))
+
+    def test_las_zonas_cuentan_juntas_las_cajas_que_se_tocan_aunque_sea_a_traves_de_otra(self):
+        # Defecto: el aviso decía «tapé 3 zonas» por una sola mancha negra; o contar de a pares
+        # una sola vez dejaba separadas dos cajas que se tocan a través de la del medio.
+        cajas = cp.ampliar_cajas([(100, 100, 200, 200), (500, 100, 600, 200), (300, 100, 400, 200)], 1000, 1000)
+        self.assertEqual(cp.contar_zonas(cajas), 1)
+        lejanas = cp.ampliar_cajas([(50, 50, 100, 100), (800, 800, 850, 850)], 1000, 1000)
+        self.assertEqual(cp.contar_zonas(lejanas), 2)
+        self.assertEqual(cp.contar_zonas([]), 0)
 
     def test_las_cajas_lejanas_siguen_separadas_y_sin_cajas_no_hay_nada_que_tapar(self):
         # Defecto: unir todo en un solo bloque taparía media portada por una sola zona.
