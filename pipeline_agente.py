@@ -5,6 +5,8 @@ Cada subcomando termina imprimiendo UNA línea JSON para que el servicio
 decida el paso siguiente; el resto de la salida va a data/agente/logs/.
 
     renderizar   renderiza el próximo álbum y devuelve su carpeta
+    descargar_metal_tracker  baja el estreno de metal-tracker aprobado y lo deja en el origen de render
+    saltar_metal_tracker     anota que el estreno de metal-tracker no se quiere
     verificar    corre los tests del video y genera la captura
     subir        sube el video como privado y borra la carpeta del álbum
     eliminar     borra la carpeta del álbum sin subirlo (ya estaba publicado)
@@ -70,7 +72,10 @@ from config import (
 )
 import censura_portadas
 import registro_publicados
+from fuentes import metal_tracker as fuente_metal_tracker
+from fuentes import torrent as fuente_torrent
 from portadas import elegir_portada, reemplazar_portada
+from senales import metal_tracker as senal_metal_tracker
 
 DIR_AGENTE = PROJECT_ROOT / "data" / "agente"
 PENDIENTES_JSON = DIR_AGENTE / "pendientes.json"
@@ -369,13 +374,22 @@ def _siguiente_sin_publicar(aleatorio, excluir, popular=False, popularidad=None)
     return None, apartados, lista_negra
 
 
-# La alternancia de `buscar` (decisión del usuario del 2026-12-03, "Alternar (Recomendado)": "De cada
-# dos discos que ofrece, uno es el de la banda más bajada en metal-tracker y el otro sigue el orden
-# de hoy (el más nuevo). Así el canal compara cuál rinde más, y no se llena de bandas grandes, que
-# son las que traen más reclamos"). Dos archivos en DIR_AGENTE: el turno que toca y, por cada álbum
-# ofrecido, una fila con el lado que le tocó, para comparar después las vistas de cada lado.
+# La rotación de `buscar`. El 2026-12-03 el usuario eligió «Alternar (Recomendado)»: "De cada dos discos
+# que ofrece, uno es el de la banda más bajada en metal-tracker y el otro sigue el orden de hoy (el más
+# nuevo). Así el canal compara cuál rinde más, y no se llena de bandas grandes, que son las que traen más
+# reclamos". El 2026-12-04 pidió bajar estrenos de metal-tracker y eligió «Un turno más (Recomendado)»: la
+# rotación es popular, nuevo, metal-tracker, y otra vez popular. Dos archivos en DIR_AGENTE: el turno que
+# toca y, por cada álbum ofrecido, una fila con el lado que le tocó, para comparar después las vistas de
+# cada lado.
 TURNO_POPULAR = "popular"
 TURNO_NUEVO = "nuevo"
+TURNO_METAL_TRACKER = "metal_tracker"
+# Qué turno sigue a cada uno. Un archivo escrito antes del tercer turno (solo popular o nuevo) sigue valiendo.
+TURNO_SIGUIENTE = {
+    TURNO_POPULAR: TURNO_NUEVO,
+    TURNO_NUEVO: TURNO_METAL_TRACKER,
+    TURNO_METAL_TRACKER: TURNO_POPULAR,
+}
 ARCHIVO_TURNO_COLA = "turno_cola.json"
 ARCHIVO_TURNOS_COLA = "turnos_cola.tsv"
 
@@ -387,7 +401,8 @@ def leer_turno_cola():
     except (OSError, ValueError):
         return TURNO_POPULAR
     turno = datos.get("turno") if isinstance(datos, dict) else datos
-    return turno if turno in (TURNO_POPULAR, TURNO_NUEVO) else TURNO_POPULAR
+    # Un archivo con una lista u otra cosa que no es texto no se puede buscar en el dict (no es hashable).
+    return turno if isinstance(turno, str) and turno in TURNO_SIGUIENTE else TURNO_POPULAR
 
 
 def guardar_turno_cola(turno):
@@ -401,7 +416,7 @@ def guardar_turno_cola(turno):
 
 
 def anotar_turno_cola(turno, descargas, album):
-    """Agrega a `turnos_cola.tsv` la fila: fecha ISO, lado (popular o nuevo), descargas, álbum."""
+    """Agrega a `turnos_cola.tsv` la fila: fecha ISO, lado (popular, nuevo o metal_tracker), descargas, álbum."""
     ruta = DIR_AGENTE / ARCHIVO_TURNOS_COLA
     ruta.parent.mkdir(parents=True, exist_ok=True)
     fecha = datetime.now().astimezone().replace(microsecond=0).isoformat()
@@ -410,14 +425,32 @@ def anotar_turno_cola(turno, descargas, album):
         f.write(f"{fecha}\t{turno}\t{descargas}\t{album}\n")
 
 
+def gastar_turno_cola(toca, lado, descargas, album):
+    """Pasa al turno que sigue a `toca` y anota la fila del lado ofrecido.
+
+    Si el turno o la fila no se pueden escribir, el álbum se ofrece igual: es solo la rotación.
+    """
+    try:
+        guardar_turno_cola(TURNO_SIGUIENTE[toca])
+    except OSError as exc:
+        print(f"No se pudo guardar el turno de la cola: {exc}")
+    try:
+        anotar_turno_cola(lado, descargas, album)
+    except (OSError, ValueError) as exc:  # ValueError: un nombre de carpeta que no es UTF-8
+        print(f"No se pudo anotar el turno en {ARCHIVO_TURNOS_COLA}: {exc}")
+
+
 def siguiente_por_turno(excluir=()):
-    """El álbum de `buscar` fuera del modo aleatorio: el orden popular o el de hoy, según el turno.
+    """El álbum de la cola para `buscar` fuera del modo aleatorio: el orden popular o el de hoy.
 
     Devuelve (álbum o None, apartados, lista_negra, lado, descargas). El lado es "popular" solo si
     tocaba el turno popular y la banda del álbum tiene descargas conocidas; si no, es "nuevo" (el
     orden de hoy). `descargas` es lo que se sabe de la banda del álbum, o None. Cuando devuelve un
-    álbum voltea el turno y anota la fila, todo con el candado de `origenes`: dos `buscar` a la vez
-    no leen el mismo turno. Sin álbum no se gasta el turno.
+    álbum pasa al turno que sigue y anota la fila, todo con el candado de `origenes`: dos `buscar` a
+    la vez no leen el mismo turno. Sin álbum no se gasta el turno.
+
+    Si toca el turno de metal-tracker es porque `ofrecer_metal_tracker` no tenía nada que ofrecer:
+    se ofrece un álbum de la cola en el orden de hoy, anotado como "nuevo", y el turno pasa a popular.
     """
     with bloqueo("origenes"):
         toca = leer_turno_cola()
@@ -429,15 +462,7 @@ def siguiente_por_turno(excluir=()):
             return None, apartados, lista_negra, None, None
         descargas = popularidad.get(registro_publicados.clave_banda(origen.name), 0)
         lado = TURNO_POPULAR if toca == TURNO_POPULAR and descargas > 0 else TURNO_NUEVO
-        # Si el turno o la fila no se pueden escribir, el álbum se ofrece igual: es solo la alternancia.
-        try:
-            guardar_turno_cola(TURNO_NUEVO if toca == TURNO_POPULAR else TURNO_POPULAR)
-        except OSError as exc:
-            print(f"No se pudo guardar el turno de la cola: {exc}")
-        try:
-            anotar_turno_cola(lado, descargas, origen.name)
-        except (OSError, ValueError) as exc:  # ValueError: un nombre de carpeta que no es UTF-8
-            print(f"No se pudo anotar el turno en {ARCHIVO_TURNOS_COLA}: {exc}")
+        gastar_turno_cola(toca, lado, descargas, origen.name)
         return origen, apartados, lista_negra, lado, descargas or None
 
 
@@ -1169,15 +1194,23 @@ def buscar(uploader=None, aleatorio=False, excluir=()):
     carpeta (puede venir dentro del audio), va solo la búsqueda.
     Con `aleatorio` (el /aleatorio del servicio), elige al azar entre las carpetas de origen.
     Salta los de `excluir`: los que ya están en la lista del /crear_lista.
-    Fuera del modo aleatorio alterna (`siguiente_por_turno`): un álbum de la banda más bajada en
-    metal-tracker y otro en el orden de hoy. El resultado lleva `turno` ("popular" o "nuevo"; no
-    está en el modo aleatorio) y `descargas_metal_tracker` (las de la banda, o None).
+    Fuera del modo aleatorio rota (`siguiente_por_turno`): un álbum de la banda más bajada en
+    metal-tracker, otro en el orden de hoy y un estreno de metal-tracker que todavía no se bajó
+    (`ofrecer_metal_tracker`: sin carpeta, con `fuente` = "metal_tracker"). El resultado lleva
+    `turno` ("popular", "nuevo" o "metal_tracker"; no está en el modo aleatorio) y
+    `descargas_metal_tracker` (las de la banda, o las del estreno, o None).
     """
     if aleatorio:
         origen, apartados, lista_negra = siguiente_sin_publicar(True, excluir)
         turno, descargas = None, None
     else:
-        origen, apartados, lista_negra, turno, descargas = siguiente_por_turno(excluir)
+        # Un solo `buscar` a la vez decide el turno: mientras uno pregunta a metal-tracker (minutos, por
+        # la espera entre peticiones), el otro no puede leer el mismo turno y ofrecer otro álbum a la vez.
+        with bloqueo("metal_tracker"):
+            oferta = ofrecer_metal_tracker(uploader)
+            if oferta is not None:
+                return oferta
+            origen, apartados, lista_negra, turno, descargas = siguiente_por_turno(excluir)
     if origen is None:
         return {
             "ok": False,
@@ -1201,6 +1234,207 @@ def buscar(uploader=None, aleatorio=False, excluir=()):
         resultado["turno"] = turno
     resultado["descargas_metal_tracker"] = descargas
     return resultado
+
+
+# ---------------------------------------------------------------------------
+# metal-tracker: ofrecer un estreno, bajarlo o saltarlo
+# ---------------------------------------------------------------------------
+
+CAMPOS_DEL_LANZAMIENTO = ("banda", "album", "anio", "estilo", "pais", "formato", "tamano", "descargas", "url")
+
+
+def nombre_de_carpeta_metal_tracker(lanzamiento):
+    """El nombre con que un estreno se ofrece, se busca en YouTube y se baja: "Banda - Álbum (año)".
+
+    Es `nombre_album` (sin la etiqueta de país de la banda ni el "(Lossless)") sin los caracteres que una
+    carpeta no admite: así la carpeta que baja `fuentes.torrent.descargar` se llama igual que lo que se
+    aprobó, y `capturar_busqueda` (que solo mira `Path(...).name`) no corta un "AC/DC" en dos.
+    """
+    return fuente_torrent.nombre_carpeta({"album": fuente_metal_tracker.nombre_album(lanzamiento)})
+
+
+def portada_de_metal_tracker(id_lanzamiento):
+    return DIR_CAPTURAS / f"metal_tracker_{int(id_lanzamiento)}.jpg"
+
+
+def borrar_portada_metal_tracker(id_lanzamiento):
+    try:
+        portada_de_metal_tracker(id_lanzamiento).unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"No se pudo borrar la portada del lanzamiento {id_lanzamiento} de metal-tracker: {exc}")
+
+
+def anotar_metal_tracker(id_lanzamiento, estado):
+    """Anota el estado de un id en el registro de ofrecidos, con un candado entre procesos.
+
+    `buscar`, `descargar_metal_tracker` y `saltar_metal_tracker` corren a la vez (un Saltar lanza el
+    próximo `buscar` mientras el anterior aún anota): leer y reescribir el registro sin candado
+    pierde uno de los dos ids, y un id perdido se vuelve a ofrecer.
+    """
+    with bloqueo("metal_tracker_ofrecidos"):
+        fuente_metal_tracker.anotar(id_lanzamiento, estado)
+
+
+def ofrecer_metal_tracker(uploader=None):
+    """El estreno de metal-tracker para `buscar` cuando toca su turno, o None si no toca o no hay nada.
+
+    Con candidato (`fuentes.metal_tracker.siguiente_candidato`) baja su portada a `DIR_CAPTURAS`, captura
+    la búsqueda en YouTube con el nombre "Banda - Álbum (año)" (no hay carpeta todavía: `capturar_busqueda`
+    solo usa su nombre), anota el id como "ofrecido", pasa al turno popular y devuelve lo mismo que
+    `buscar` más `fuente`, `id_metal_tracker` y `lanzamiento` (sin `carpeta`: todavía no se bajó).
+
+    Sin candidato, o si el sitio o la red fallan, dice el motivo en español y devuelve None sin tocar el
+    turno: `siguiente_por_turno` ofrece entonces un álbum de la cola como "nuevo" y pasa a popular, y el
+    usuario siempre recibe una pregunta. Un error que no es de red (un permiso, un disco) se deja subir.
+    """
+    if leer_turno_cola() != TURNO_METAL_TRACKER:
+        return None
+    try:
+        candidato = fuente_metal_tracker.siguiente_candidato()
+    except (senal_metal_tracker.ErrorSitio, *POSIBLES_ERRORES_DE_CONEXION) as exc:
+        if not isinstance(exc, senal_metal_tracker.ErrorSitio) and not es_error_de_conexion(exc):
+            raise
+        print(f"metal-tracker no respondió ({exc}): este turno se ofrece un álbum de la cola.")
+        return None
+    if candidato is None:
+        print("metal-tracker no tiene ningún estreno nuevo que ofrecer: este turno se ofrece un álbum de la cola.")
+        return None
+    nombre = nombre_de_carpeta_metal_tracker(candidato)
+    portada = None
+    if candidato.get("portada_url"):
+        portada = fuente_metal_tracker.bajar_portada(
+            candidato["portada_url"], portada_de_metal_tracker(candidato["id"])
+        )
+    captura, busqueda = capturar_busqueda(Path(nombre), uploader)
+    # Hasta aquí no se anotó nada: si la búsqueda revienta, el estreno no se pierde sin que nadie lo vea.
+    # Si el registro no se puede escribir, el estreno se ofrece igual (como el turno): lo único que se
+    # arriesga es volver a verlo.
+    try:
+        anotar_metal_tracker(candidato["id"], "ofrecido")
+    except OSError as exc:
+        print(f"No se pudo anotar el lanzamiento {candidato['id']} de metal-tracker como ofrecido: {exc}")
+    descargas = candidato.get("descargas")
+    with bloqueo("origenes"):
+        gastar_turno_cola(TURNO_METAL_TRACKER, TURNO_METAL_TRACKER, descargas or 0, nombre)
+    return {
+        "ok": True,
+        "fuente": "metal_tracker",
+        "id_metal_tracker": candidato["id"],
+        "album": nombre,
+        "carpeta": None,
+        "portada": str(portada) if portada else None,
+        "captura_busqueda": str(captura) if captura else None,
+        "busqueda": busqueda,
+        "ya_publicados": [],
+        "lista_negra_bandas": [],
+        "turno": TURNO_METAL_TRACKER,
+        "descargas_metal_tracker": descargas,
+        "lanzamiento": {campo: candidato.get(campo) for campo in CAMPOS_DEL_LANZAMIENTO},
+    }
+
+
+def ficha_de_metal_tracker(id_lanzamiento, cliente=None):
+    """La ficha pública del lanzamiento como dict: (ficha, None) o (None, fallo con `motivo` y `detalle`)."""
+    cliente = cliente or senal_metal_tracker.Cliente(senal_metal_tracker.pedir_http, time.sleep, 1)
+    try:
+        estado, html = cliente.obtener(senal_metal_tracker.url_lanzamiento(id_lanzamiento), permitir_404=True)
+        if estado == 404:
+            return None, {"motivo": "lanzamiento_no_existe", "detalle": "metal-tracker ya no tiene esa página"}
+        ficha = senal_metal_tracker.parsear_lanzamiento(html, id_lanzamiento)
+    except senal_metal_tracker.ErrorPagina as exc:
+        return None, {"motivo": "pagina_ilegible", "detalle": str(exc)[:200]}
+    except (senal_metal_tracker.ErrorSitio, *POSIBLES_ERRORES_DE_CONEXION) as exc:
+        if not isinstance(exc, senal_metal_tracker.ErrorSitio) and not es_error_de_conexion(exc):
+            raise
+        return None, {"motivo": "sin_conexion", "detalle": f"{type(exc).__name__}: {exc}"[:200]}
+    if not ficha.get("banda"):
+        return None, {"motivo": "pagina_ilegible", "detalle": "la ficha no trae la banda"}
+    return ficha, None
+
+
+def mover_a_origen_de_render(carpeta):
+    """Mueve el álbum recién bajado al primer origen de render: (carpeta final, None) o (None, fallo).
+
+    `renderizar --carpeta` solo acepta álbumes de `DIRS_ORIGEN_RENDER`, y la carpeta de metal-tracker no
+    es uno. Con el candado de `origenes`, como `restaurar` y `buscar`. Si ya hay una carpeta con ese nombre
+    en cualquier origen no se mueve nada: `rename` sobre una carpeta vacía la reemplazaría en silencio, y
+    con dos del mismo nombre `renderizar` tomaría la primera que lista. Es un `rename` y no un `shutil.move`
+    (como `apartar_album`): si no puede, no copia el álbum entero a otro disco.
+    """
+    carpeta = Path(carpeta)
+    destino = Path(DIRS_ORIGEN_RENDER[0]) / carpeta.name
+    with bloqueo("origenes"):
+        for origen in DIRS_ORIGEN_RENDER:
+            existente = Path(origen) / carpeta.name
+            if existente.exists():
+                return None, {
+                    "motivo": "ya_existe",
+                    "detalle": f"{existente} ya existe: el álbum bajado no se mezcla con él",
+                    "preservado_en": str(carpeta),
+                }
+        try:
+            destino.parent.mkdir(parents=True, exist_ok=True)
+            carpeta.rename(destino)
+        except OSError as exc:
+            return None, {
+                "motivo": "no_se_pudo_mover",
+                "detalle": f"{type(exc).__name__}: {exc.strerror or exc}",
+                "preservado_en": str(carpeta),
+            }
+    return destino, None
+
+
+def bajar_de_metal_tracker(id_lanzamiento, cliente=None):
+    ficha, fallo = ficha_de_metal_tracker(id_lanzamiento, cliente)
+    if fallo:
+        return {"ok": False, **fallo}
+    nombre = nombre_de_carpeta_metal_tracker(ficha)
+    # La carpeta se llama como se ofreció: `descargar` arma su nombre con banda, álbum y año.
+    resultado = fuente_torrent.descargar({"id": id_lanzamiento, "banda": None, "album": nombre, "anio": None})
+    if not resultado.get("ok"):
+        return {**resultado, "ok": False, "album": nombre}
+    carpeta, fallo = mover_a_origen_de_render(resultado["carpeta"])
+    if fallo:
+        return {"ok": False, "album": nombre, **fallo}
+    # El álbum ya está donde se renderiza: si el registro no se puede escribir, el id sigue "ofrecido"
+    # y no se vuelve a ofrecer.
+    try:
+        anotar_metal_tracker(id_lanzamiento, "descargado")
+    except OSError as exc:
+        print(f"No se pudo anotar el lanzamiento {id_lanzamiento} de metal-tracker como descargado: {exc}")
+    borrar_portada_metal_tracker(id_lanzamiento)
+    return {"ok": True, "album": nombre, "carpeta": str(carpeta)}
+
+
+def descargar_metal_tracker(id_lanzamiento, uploader=None, cliente=None):
+    """Baja el estreno aprobado y lo deja en el primer origen de render, listo para `renderizar`.
+
+    Lee la ficha por id, baja el torrent con `fuentes.torrent.descargar` (qBittorrent del usuario) y mueve
+    la carpeta terminada a `DIRS_ORIGEN_RENDER[0]`. Éxito: `ok`, `id`, `album`, `carpeta` (la final) y
+    `log`. Fallo: lo que devuelve `descargar` (su `motivo`, `detalle` y `preservado_en`) o uno de los
+    nuevos (`sin_conexion`, `lanzamiento_no_existe`, `pagina_ilegible` al leer la ficha; `ya_existe` y
+    `no_se_pudo_mover` al mover), con `id`, `album` y `log`. El id sigue como "ofrecido": no se repite.
+    Como `subir`, lo que imprime la descarga va al log y no a la línea JSON del paso.
+    """
+    id_lanzamiento = int(id_lanzamiento)
+    uploader = uploader or uploader_real()
+    log = ruta_log("descargar_metal_tracker")
+    with open(log, "w", encoding="utf-8") as salida, contextlib.redirect_stdout(salida):
+        # Las credenciales de metal-tracker están en el .env del proyecto, igual que las de subida.
+        uploader.cargar_env()
+        resultado = bajar_de_metal_tracker(id_lanzamiento, cliente)
+    return {**resultado, "id": id_lanzamiento, "log": str(log)}
+
+
+def saltar_metal_tracker(id_lanzamiento):
+    """Anota el estreno como "saltado" (no se vuelve a ofrecer) y borra su portada."""
+    id_lanzamiento = int(id_lanzamiento)
+    try:
+        anotar_metal_tracker(id_lanzamiento, "saltado")
+    except OSError as exc:
+        return {"ok": False, "motivo": "no_se_pudo_anotar", "id": id_lanzamiento, "detalle": str(exc)}
+    borrar_portada_metal_tracker(id_lanzamiento)
+    return {"ok": True, "id": id_lanzamiento}
 
 
 # ---------------------------------------------------------------------------
@@ -3928,6 +4162,17 @@ def parse_args(argv=None):
         "--excluir", action="append", default=[], help="Álbum que se salta (repetible): la lista del servicio."
     )
 
+    p = sub.add_parser(
+        "descargar_metal_tracker",
+        help="Baja el estreno de metal-tracker aprobado y lo deja en el origen de render.",
+    )
+    p.add_argument("--id", type=int, required=True, help="Id del lanzamiento en metal-tracker.")
+
+    p = sub.add_parser(
+        "saltar_metal_tracker", help="Anota que el estreno de metal-tracker no se quiere (no se vuelve a ofrecer)."
+    )
+    p.add_argument("--id", type=int, required=True, help="Id del lanzamiento en metal-tracker.")
+
     p = sub.add_parser("verificar", help="Tests del video renderizado y captura.")
     p.add_argument("--carpeta", required=True, help="Carpeta devuelta por renderizar.")
 
@@ -4071,6 +4316,10 @@ def main(argv=None):
         return responder(renderizar(args.carpeta))
     if args.comando == "buscar":
         return responder(buscar(aleatorio=args.aleatorio, excluir=args.excluir))
+    if args.comando == "descargar_metal_tracker":
+        return responder(descargar_metal_tracker(args.id))
+    if args.comando == "saltar_metal_tracker":
+        return responder(saltar_metal_tracker(args.id))
     if args.comando == "verificar":
         return responder(verificar(args.carpeta))
     if args.comando == "subir":
