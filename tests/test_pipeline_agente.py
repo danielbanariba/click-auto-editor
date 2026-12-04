@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import multiprocessing
+import os
 import select
 import shutil
 import socket
@@ -36,11 +37,13 @@ from PIL import Image
 import censura_portadas as cp
 import pipeline_agente as pa
 import registro_publicados as rp
+import subir_video.authenticate as auth
 from tests.test_censura_portadas import OllamaFalso, respuesta_con
 
 TZ = timezone(timedelta(hours=-6))
 # Antes de que los tests la reemplacen por un falso: la prueba de verdad la busca en /proc.
 ANALISIS_EN_CURSO_REAL = pa.analisis_en_curso
+NARRACION_EN_CURSO_REAL = pa.narracion_en_curso
 HAY_FFMPEG = shutil.which("ffmpeg") and shutil.which("ffprobe")
 
 
@@ -97,6 +100,24 @@ class TestHorarios(unittest.TestCase):
         ahora = momento("2026-11-01 13:20")
         casi_listo = ahora - timedelta(minutes=59, seconds=30)
         self.assertEqual(pa.elegir_fecha(ahora, False, [casi_listo]), momento("2026-11-01 13:22"))
+
+    def test_sin_reclamo_no_sale_antes_del_dia_desde_el_que_se_publica(self):
+        ahora = momento("2026-11-16 18:00")
+        desde = momento("2027-01-06 00:00")
+        self.assertEqual(pa.elegir_fecha(ahora, False, [], publicar_desde=desde), desde)
+
+    def test_desde_ese_dia_los_videos_siguen_a_una_hora_uno_de_otro(self):
+        ahora = momento("2026-11-16 18:00")
+        desde = momento("2027-01-06 00:00")
+        tomados = [desde, desde + timedelta(minutes=40)]
+        self.assertEqual(
+            pa.elegir_fecha(ahora, False, tomados, publicar_desde=desde), momento("2027-01-06 01:40")
+        )
+
+    def test_pasado_ese_dia_se_vuelve_a_publicar_en_el_acto(self):
+        ahora = momento("2027-01-10 18:00")
+        desde = momento("2027-01-06 00:00")
+        self.assertEqual(pa.elegir_fecha(ahora, False, [], publicar_desde=desde), ahora)
 
     def test_dos_anios_desde_29_de_febrero(self):
         self.assertEqual(
@@ -329,12 +350,24 @@ class TestOrigenes(unittest.TestCase):
             mock.patch.object(pa, "MIN_FREE_SPACE_GB", 0),
             mock.patch.object(pa, "render_en_curso", return_value=False),
             mock.patch.object(pa, "analisis_en_curso", return_value=False),
+            mock.patch.object(pa, "narracion_en_curso", return_value=False),
             mock.patch.object(pa, "REGISTRO_PUBLICADOS", self.tmp / "ya_publicados.tsv"),
             mock.patch.object(pa, "DIR_YA_PUBLICADOS", self.tmp / "Ya publicados"),
+            # Nunca la lista ni la carpeta reales: la lista del repo podría apartar un álbum de prueba.
+            mock.patch.object(pa, "LISTA_NEGRA_BANDAS", self.tmp / "lista_negra_bandas.txt"),
+            mock.patch.object(pa, "DIR_LISTA_NEGRA_BANDAS", self.tmp / "Lista negra"),
+            # Nunca el turno, el registro de turnos ni las descargas reales: `buscar` los lee y
+            # escribe en cada llamada.
+            mock.patch.object(pa, "DIR_AGENTE", self.tmp / "agente"),
+            mock.patch.object(pa, "RUTA_POPULARIDAD_BANDAS", self.tmp / "senales" / "popularidad_bandas.json"),
         ]
         for parche in parches:
             parche.start()
             self.addCleanup(parche.stop)
+
+    def lista_negra(self, *bandas):
+        """Escribe la lista negra de bandas de la prueba, con su encabezado."""
+        pa.LISTA_NEGRA_BANDAS.write_text("# bandas\n" + "\n".join(bandas) + "\n", encoding="utf-8")
 
     def renderizar(self, carpeta=None):
         """Corre renderizar con un render falso; devuelve el resultado y los álbumes renderizados."""
@@ -525,9 +558,125 @@ class TestOrigenes(unittest.TestCase):
              "error": "sin permiso"},
         ])
 
+    def test_renderizar_aparta_las_bandas_de_la_lista_negra_y_renderiza_el_siguiente(self):
+        # Defecto: un álbum de una banda que pidió bajar sus videos se renderiza y se sube, o se
+        # aparta bajo la clave de los ya publicados y el servicio no distingue por qué.
+        self.lista_negra("Prophecy", "Absurdeity")
+        for nombre in ("PROPHECY - Devastated by Mankind (2026) [EP]", "Banda B - Viejo (2019)"):
+            (self.album / nombre).mkdir()
+        (self.album / "PROPHECY - Devastated by Mankind (2026) [EP]" / "01. pista.flac").write_bytes(b"audio")
+
+        resultado, renderizados = self.renderizar()
+
+        self.assertEqual(renderizados, [self.album / "Banda B - Viejo (2019)"])
+        self.assertTrue(resultado["ok"], resultado)
+        destino = pa.DIR_LISTA_NEGRA_BANDAS / "PROPHECY - Devastated by Mankind (2026) [EP]"
+        self.assertEqual((destino / "01. pista.flac").read_bytes(), b"audio")
+        self.assertFalse((self.album / "PROPHECY - Devastated by Mankind (2026) [EP]").exists())
+        self.assertEqual(resultado["lista_negra_bandas"], [
+            {"album": "PROPHECY - Devastated by Mankind (2026) [EP]", "destino": str(destino)},
+        ])
+        self.assertEqual(resultado["ya_publicados"], [])
+
+    def test_la_lista_negra_ignora_mayusculas_acentos_anio_y_etiqueta(self):
+        # Defecto: comparar el nombre de la carpeta tal cual deja pasar la misma banda escrita
+        # con otras mayúsculas, con acento, con año o con la etiqueta [EP].
+        self.lista_negra("prophecy", "ABSURDEITY", "Eternal Tragedy")
+        nombres = (
+            "Prophecy - Disco (2020)", "PROPHÉCY - Otro (2021) [EP]", "absurdeity - Uno (2019) (Full Album)",
+            "Eternal Tragedy - Tres (2018)__2",
+        )
+        for nombre in nombres:
+            (self.ep / nombre).mkdir()
+
+        with mock.patch.object(pa.subprocess, "run", side_effect=AssertionError("lanzó un render")):
+            resultado = pa.renderizar()
+
+        self.assertEqual(resultado["motivo"], "sin_albumes")
+        self.assertEqual(sorted(a["album"] for a in resultado["lista_negra_bandas"]), sorted(nombres))
+        self.assertEqual(pa.listar_carpetas(pa.DIR_LISTA_NEGRA_BANDAS), sorted(nombres))
+        self.assertEqual(pa.listar_carpetas(self.ep), [])
+
+    def test_una_banda_que_no_esta_en_la_lista_negra_no_se_toca(self):
+        # Defecto: comparar por "empieza con" o "contiene" aparta a "Prophecy of Doom" por la lista
+        # de "Prophecy", y apartar de más pierde álbumes sin que nadie lo vea.
+        self.lista_negra("Prophecy")
+        nombre = "Prophecy of Doom - Disco (2020)"
+        (self.album / nombre).mkdir()
+
+        resultado, renderizados = self.renderizar()
+
+        self.assertEqual(renderizados, [self.album / nombre])
+        self.assertEqual(resultado["lista_negra_bandas"], [])
+        self.assertFalse(pa.DIR_LISTA_NEGRA_BANDAS.exists())
+
+    def test_renderizar_con_carpeta_renderiza_aunque_su_banda_este_en_la_lista_negra(self):
+        # Defecto: un álbum pedido a mano con --carpeta se aparta en lugar de renderizarse (la
+        # lista, como el registro, se revisa solo al elegir el próximo).
+        self.lista_negra("Prophecy")
+        nombre = "Prophecy - Disco (2020)"
+        (self.album / nombre).mkdir()
+
+        resultado, renderizados = self.renderizar(nombre)
+
+        self.assertEqual(renderizados, [self.album / nombre])
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertFalse(pa.DIR_LISTA_NEGRA_BANDAS.exists())
+
+    def test_un_album_de_la_lista_negra_que_no_se_puede_apartar_no_se_renderiza_ni_se_copia(self):
+        # Defecto: si moverlo falla, se renderiza igual el álbum de la banda; o el movimiento cae
+        # en copiarlo y, cuando el original no se puede borrar, cada vuelta deja otra copia entera.
+        self.lista_negra("Prophecy")
+        for nombre in ("Prophecy - Disco (2020)", "Banda B - Viejo (2019)"):
+            (self.album / nombre).mkdir()
+        (self.album / "Prophecy - Disco (2020)" / "01. pista.flac").write_bytes(b"audio")
+
+        with mock.patch.object(pa.os, "rename", side_effect=PermissionError("sin permiso")):
+            resultado, renderizados = self.renderizar()
+
+        self.assertEqual(renderizados, [self.album / "Banda B - Viejo (2019)"])
+        self.assertTrue((self.album / "Prophecy - Disco (2020)" / "01. pista.flac").is_file())
+        self.assertEqual(pa.listar_carpetas(pa.DIR_LISTA_NEGRA_BANDAS), [])
+        self.assertEqual(resultado["lista_negra_bandas"], [{"album": "Prophecy - Disco (2020)", "error": "sin permiso"}])
+
+    def test_al_apartar_por_la_lista_negra_no_se_mete_adentro_de_una_carpeta_con_el_mismo_nombre(self):
+        # Defecto: rename sobre una carpeta vacía con el mismo nombre la pisa, y con una llena
+        # falla; el álbum tiene que quedar aparte, con el sufijo __N.
+        self.lista_negra("Prophecy")
+        nombre = "Prophecy - Disco (2020)"
+        (self.album / nombre).mkdir()
+        (pa.DIR_LISTA_NEGRA_BANDAS / nombre).mkdir(parents=True)
+
+        resultado, _ = self.renderizar()
+
+        self.assertEqual(resultado["motivo"], "sin_albumes")
+        self.assertTrue((pa.DIR_LISTA_NEGRA_BANDAS / f"{nombre}__2").is_dir())
+        self.assertEqual(list((pa.DIR_LISTA_NEGRA_BANDAS / nombre).iterdir()), [])
+
+    def test_un_album_publicado_sigue_yendo_a_ya_publicados_y_uno_de_la_lista_negra_a_su_carpeta(self):
+        # Defecto: al agregar la lista negra, el registro de publicados deja de apartar, o ambos
+        # avisos se mezclan en la misma clave del resultado.
+        self.lista_negra("Prophecy")
+        rp.anotar(pa.REGISTRO_PUBLICADOS, [("Banda A - Nuevo (2021)", "subir", "vid00000001")])
+        for nombre in ("Banda A - Nuevo (2021)", "Prophecy - Disco (2020)"):
+            (self.album / nombre).mkdir()
+
+        resultado, renderizados = self.renderizar()
+
+        self.assertEqual(renderizados, [])
+        self.assertEqual(resultado["motivo"], "sin_albumes")
+        self.assertEqual([a["album"] for a in resultado["ya_publicados"]], ["Banda A - Nuevo (2021)"])
+        self.assertEqual([a["album"] for a in resultado["lista_negra_bandas"]], ["Prophecy - Disco (2020)"])
+        self.assertTrue((pa.DIR_YA_PUBLICADOS / "Banda A - Nuevo (2021)").is_dir())
+        self.assertTrue((pa.DIR_LISTA_NEGRA_BANDAS / "Prophecy - Disco (2020)").is_dir())
+        self.assertEqual(pa.listar_carpetas(pa.DIR_YA_PUBLICADOS), ["Banda A - Nuevo (2021)"])
+        self.assertEqual(pa.listar_carpetas(pa.DIR_LISTA_NEGRA_BANDAS), ["Prophecy - Disco (2020)"])
+
 
 class TestPreguntarAntesDeRenderizar(unittest.TestCase):
     """`buscar` elige el álbum sin renderizarlo; `eliminar` borra uno que sigue en su origen."""
+
+    lista_negra = TestOrigenes.lista_negra
 
     def setUp(self):
         TestOrigenes.setUp(self)
@@ -598,6 +747,56 @@ class TestPreguntarAntesDeRenderizar(unittest.TestCase):
         self.assertEqual(siguiente["album"], "Banda B - Segundo (2023)")
         self.assertEqual(todos["motivo"], "sin_albumes")
         self.assertTrue((self.album / "Banda A - Primero (2024)").is_dir())
+
+    def test_buscar_aparta_las_bandas_de_la_lista_negra_y_devuelve_el_siguiente(self):
+        # Defecto: `buscar` ofrece por Telegram un álbum de una banda que pidió bajar sus videos,
+        # o lo aparta y el servicio no se entera porque la clave del resultado no existe.
+        self.lista_negra("Prophecy")
+        (self.album / "Prophecy - Disco (2020)").mkdir()
+        siguiente = self.album / "Banda B - Viejo (2019)"
+        siguiente.mkdir()
+        buscadas = []
+
+        def capturar(carpeta, uploader=None):
+            buscadas.append(Path(carpeta))
+            return None, "busqueda"
+
+        with mock.patch.object(pa.subprocess, "run", side_effect=AssertionError("lanzó un render")), \
+                mock.patch.object(pa, "capturar_busqueda", side_effect=capturar):
+            resultado = pa.buscar()
+
+        self.assertEqual(buscadas, [siguiente])
+        self.assertEqual(resultado["album"], "Banda B - Viejo (2019)")
+        self.assertEqual([a["album"] for a in resultado["lista_negra_bandas"]], ["Prophecy - Disco (2020)"])
+        self.assertEqual(resultado["ya_publicados"], [])
+        self.assertTrue((pa.DIR_LISTA_NEGRA_BANDAS / "Prophecy - Disco (2020)").is_dir())
+        self.assertTrue(siguiente.is_dir())
+
+    def test_buscar_sin_mas_albumes_que_los_de_la_lista_negra_los_aparta_y_los_informa(self):
+        # Defecto: el resultado `sin_albumes` pierde lo que se apartó y nadie lo avisa.
+        self.lista_negra("Prophecy")
+        (self.ep / "Prophecy - Disco (2020) [EP]").mkdir()
+
+        with mock.patch.object(pa, "capturar_busqueda", side_effect=AssertionError("capturó")):
+            resultado = pa.buscar()
+
+        self.assertEqual(resultado["motivo"], "sin_albumes")
+        self.assertEqual([a["album"] for a in resultado["lista_negra_bandas"]], ["Prophecy - Disco (2020) [EP]"])
+
+    def test_buscar_lee_la_lista_negra_en_cada_llamada(self):
+        # Defecto: leer la lista una sola vez (al importar) obliga a reiniciar el servicio en
+        # producción cada vez que se agrega una banda.
+        nombre = "Prophecy - Disco (2020)"
+        (self.album / nombre).mkdir()
+        with mock.patch.object(pa, "capturar_busqueda", return_value=(None, "busqueda")):
+            antes = pa.buscar()
+            self.lista_negra("Prophecy")
+            despues = pa.buscar()
+
+        self.assertEqual(antes["album"], nombre)
+        self.assertEqual(antes["lista_negra_bandas"], [])
+        self.assertEqual(despues["motivo"], "sin_albumes")
+        self.assertEqual([a["album"] for a in despues["lista_negra_bandas"]], [nombre])
 
     def test_el_subcomando_buscar_pasa_cada_excluir(self):
         # Defecto: el servicio manda la lista por la línea de comandos; si no llega, se pierde.
@@ -738,6 +937,424 @@ class TestPreguntarAntesDeRenderizar(unittest.TestCase):
         vaciar.assert_called_once_with()
 
 
+class TestColaAlternada(unittest.TestCase):
+    """`buscar` alterna: un álbum de la banda más bajada en metal-tracker y otro en el orden de hoy.
+
+    La decisión del usuario (2026-12-03): de cada dos discos, uno es el de la banda más bajada y el
+    otro sigue el orden de hoy (el más nuevo). El modo aleatorio y `renderizar` sin `--carpeta` no
+    cambian.
+    """
+
+    lista_negra = TestOrigenes.lista_negra
+    renderizar = TestOrigenes.renderizar
+    CAPTURA = (None, "busqueda")
+
+    def setUp(self):
+        TestPreguntarAntesDeRenderizar.setUp(self)
+        self.turno_json = pa.DIR_AGENTE / "turno_cola.json"
+        self.turnos_tsv = pa.DIR_AGENTE / "turnos_cola.tsv"
+
+    def popularidad(self, **descargas_por_banda):
+        """Escribe el archivo de popularidad: `Banda_G=900` es la banda "Banda G" con 900 descargas."""
+        bandas = {
+            rp.clave_banda(banda.replace("_", " ")): {
+                "banda": banda.replace("_", " "), "descargas": descargas, "lanzamientos": 1,
+                "estilo": "death metal", "consultada": "2026-12-03T10:00:00-06:00",
+            }
+            for banda, descargas in descargas_por_banda.items()
+        }
+        pa.RUTA_POPULARIDAD_BANDAS.parent.mkdir(parents=True, exist_ok=True)
+        pa.RUTA_POPULARIDAD_BANDAS.write_text(
+            json.dumps({"actualizado": "2026-12-03T10:00:00-06:00", "bandas": bandas}), encoding="utf-8"
+        )
+
+    def poner_turno(self, turno):
+        self.turno_json.parent.mkdir(parents=True, exist_ok=True)
+        self.turno_json.write_text(json.dumps({"turno": turno}), encoding="utf-8")
+
+    def turno_guardado(self):
+        return json.loads(self.turno_json.read_text(encoding="utf-8"))["turno"]
+
+    def filas_de_turnos(self):
+        if not self.turnos_tsv.exists():
+            return []
+        lineas = self.turnos_tsv.read_text(encoding="utf-8").split("\n")
+        return [linea.split("\t") for linea in lineas if linea]
+
+    def buscar(self, **kwargs):
+        with mock.patch.object(pa, "capturar_busqueda", return_value=self.CAPTURA):
+            return pa.buscar(**kwargs)
+
+    def cola_con_una_banda_popular(self):
+        """Una cola donde el más nuevo no es de la banda más bajada, y esta tiene un disco en EP/."""
+        for carpeta, nombre in (
+            (self.album, "Banda N - Nueva (2025)"),
+            (self.album, "Banda P - Chica (2018)"),
+            (self.album, "Banda M - Media (2012)"),
+            (self.ep, "Banda G - Grande (2010) [EP]"),
+        ):
+            (carpeta / nombre).mkdir()
+        self.popularidad(Banda_G=1234, Banda_P=100)
+
+    def test_con_el_archivo_de_popularidad_buscar_alterna_popular_nuevo_popular(self):
+        # Defecto: sin la alternancia, el canal ve siempre el orden de hoy (o siempre las bandas
+        # grandes, que son las que traen más reclamos).
+        self.cola_con_una_banda_popular()
+        excluidos = []
+
+        ofrecidos = []
+        for _ in range(4):
+            resultado = self.buscar(excluir=excluidos)
+            ofrecidos.append((resultado["turno"], resultado["album"], resultado["descargas_metal_tracker"]))
+            excluidos.append(resultado["album"])
+
+        self.assertEqual(
+            ofrecidos,
+            [
+                # La banda más bajada primero, aunque su disco esté en EP/ y sea el más viejo.
+                ("popular", "Banda G - Grande (2010) [EP]", 1234),
+                # El orden de hoy: el más nuevo de la primera carpeta con algo.
+                ("nuevo", "Banda N - Nueva (2025)", None),
+                ("popular", "Banda P - Chica (2018)", 100),
+                ("nuevo", "Banda M - Media (2012)", None),
+            ],
+        )
+
+    def test_el_orden_popular_desempata_por_el_orden_de_hoy_y_deja_el_resto_como_estaba(self):
+        # Defecto: un orden inestable (o por nombre) cambia el año más nuevo primero dentro de la
+        # misma cantidad de descargas, y mezcla las bandas sin datos.
+        for carpeta, nombre in (
+            (self.album, "Banda A - Vieja (2015)"),
+            (self.album, "Banda B - Nueva (2022)"),
+            (self.album, "Banda C - Sin datos (2020)"),
+            (self.album, "Banda D - Sin datos antiguos (2001)"),
+            (self.ep, "Banda E - Tambien (2024) [EP]"),
+        ):
+            (carpeta / nombre).mkdir()
+        self.popularidad(Banda_A=500, Banda_B=500, Banda_E=700)
+        elegidos, excluir = [], []
+
+        for _ in range(5):
+            album, _, _ = pa.siguiente_sin_publicar(popular=True, excluir=excluir)
+            elegidos.append(album.name)
+            excluir.append(album.name)
+
+        self.assertEqual(
+            elegidos,
+            [
+                "Banda E - Tambien (2024) [EP]",  # 700
+                "Banda B - Nueva (2022)",  # 500, el más nuevo de los empatados
+                "Banda A - Vieja (2015)",  # 500
+                "Banda C - Sin datos (2020)",  # sin descargas: el orden de hoy
+                "Banda D - Sin datos antiguos (2001)",
+            ],
+        )
+
+    def test_el_turno_se_lee_del_archivo_y_no_de_la_memoria_del_proceso(self):
+        # Defecto: guardar el turno solo en una variable del proceso; `buscar` corre en un proceso
+        # nuevo cada vez y volvería siempre al turno de arranque.
+        self.cola_con_una_banda_popular()
+
+        self.poner_turno("nuevo")
+        primero = self.buscar()
+        self.assertEqual((primero["turno"], primero["album"]), ("nuevo", "Banda N - Nueva (2025)"))
+        # La primera llamada dejó el siguiente turno en el archivo...
+        self.assertEqual(self.turno_guardado(), "popular")
+        # ...y otro proceso que lo cambia a mano manda sobre lo que quedó en memoria.
+        self.poner_turno("popular")
+        segundo = self.buscar()
+        self.assertEqual((segundo["turno"], segundo["album"]), ("popular", "Banda G - Grande (2010) [EP]"))
+        self.assertEqual(self.turno_guardado(), "nuevo")
+
+    def test_sin_archivo_de_turno_arranca_en_popular(self):
+        self.cola_con_una_banda_popular()
+
+        self.assertFalse(self.turno_json.exists())
+        self.assertEqual(self.buscar()["turno"], "popular")
+
+    def test_un_turno_ilegible_arranca_en_popular_sin_fallar(self):
+        # Defecto: un archivo cortado a mitad de escritura frena `buscar` y con él, la cola.
+        self.cola_con_una_banda_popular()
+        self.turno_json.parent.mkdir(parents=True, exist_ok=True)
+        for contenido in (b"{no es json", b"[]", b'{"turno": "otro"}', b'{"turno": 3}', b"\xff\xfe", b""):
+            with self.subTest(contenido=contenido):
+                self.turno_json.write_bytes(contenido)
+                resultado = self.buscar()
+                self.assertEqual(resultado["turno"], "popular")
+                self.assertEqual(self.turno_guardado(), "nuevo")
+
+    def test_el_orden_popular_sigue_saltando_excluidos_y_apartando_publicados_y_lista_negra(self):
+        # Defecto: reordenar antes de apartar dejaba salir un álbum ya publicado o de una banda
+        # de la lista negra, solo porque la banda es de las más bajadas.
+        for nombre in (
+            "Banda X - Excluida (2024)",  # la más bajada, pero está en la lista del /crear_lista
+            "Banda L - Negra (2023)",  # de una banda de la lista negra
+            "Banda R - Publicada (2022)",
+            "Banda P - Chica (2018)",
+            "Banda N - Nueva (2025)",
+        ):
+            (self.album / nombre).mkdir()
+        self.popularidad(Banda_X=9000, Banda_L=800, Banda_R=700, Banda_P=100)
+        self.lista_negra("Banda L")
+        rp.anotar(pa.REGISTRO_PUBLICADOS, [("Banda R - Publicada (2022)", "canal", "")])
+        self.poner_turno("popular")
+
+        resultado = self.buscar(excluir=["Banda X - Excluida (2024)"])
+
+        self.assertEqual(resultado["album"], "Banda P - Chica (2018)")
+        self.assertEqual([a["album"] for a in resultado["lista_negra_bandas"]], ["Banda L - Negra (2023)"])
+        self.assertEqual([a["album"] for a in resultado["ya_publicados"]], ["Banda R - Publicada (2022)"])
+        self.assertTrue((pa.DIR_LISTA_NEGRA_BANDAS / "Banda L - Negra (2023)").is_dir())
+        self.assertTrue((pa.DIR_YA_PUBLICADOS / "Banda R - Publicada (2022)").is_dir())
+        # El excluido no se mueve y los que quedaron detrás del elegido tampoco se tocan.
+        self.assertEqual(
+            pa.listar_carpetas(self.album),
+            ["Banda N - Nueva (2025)", "Banda P - Chica (2018)", "Banda X - Excluida (2024)"],
+        )
+
+    def test_en_modo_aleatorio_no_mira_la_popularidad_ni_voltea_el_turno_ni_anota(self):
+        # Defecto: el /aleatorio del servicio gastaría turnos de la alternancia y ensuciaría la
+        # comparación de qué rinde más cada uno.
+        (self.cola / "Banda A - Cola (2024)").mkdir()
+        (self.album / "Banda G - Grande (2010)").mkdir()
+        (self.ep / "Banda C - Corto (2010) [EP]").mkdir()
+        self.popularidad(Banda_G=900)
+        self.poner_turno("popular")
+
+        # El azar falso da vuelta la lista: lo último de EP/ queda primero.
+        with mock.patch.object(pa.random, "shuffle", side_effect=lambda lista: lista.reverse()):
+            resultado = self.buscar(aleatorio=True)
+
+        self.assertEqual(resultado["album"], "Banda C - Corto (2010) [EP]")
+        self.assertNotIn("turno", resultado)
+        self.assertIsNone(resultado["descargas_metal_tracker"])
+        self.assertEqual(self.turno_guardado(), "popular")
+        self.assertEqual(self.filas_de_turnos(), [])
+
+    def test_el_modo_aleatorio_sin_archivo_de_turno_no_lo_crea(self):
+        (self.album / "Banda G - Grande (2010)").mkdir()
+
+        self.buscar(aleatorio=True)
+
+        self.assertFalse(self.turno_json.exists())
+        self.assertFalse(self.turnos_tsv.exists())
+
+    def test_sin_albumes_no_voltea_el_turno_ni_anota(self):
+        # Defecto: gastar el turno cuando no se ofreció nada desfasa la alternancia.
+        self.popularidad(Banda_G=900)
+        self.poner_turno("popular")
+
+        resultado = self.buscar()
+
+        self.assertEqual(resultado["motivo"], "sin_albumes")
+        self.assertEqual(self.turno_guardado(), "popular")
+        self.assertEqual(self.filas_de_turnos(), [])
+
+    def test_si_el_turno_no_se_puede_guardar_el_album_se_ofrece_igual(self):
+        # Defecto: un fallo al guardar la alternancia (disco lleno, permisos) frena la cola entera,
+        # cuando el turno es solo el orden de la oferta.
+        (self.ep / "Banda G - Grande (2010) [EP]").mkdir()
+        self.popularidad(Banda_G=900)
+        self.turno_json.mkdir(parents=True)  # un directorio donde iba el archivo: no se puede escribir
+
+        with contextlib.redirect_stdout(io.StringIO()) as salida:
+            resultado = self.buscar()
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(Path(resultado["carpeta"]).name, "Banda G - Grande (2010) [EP]")
+        self.assertIn("No se pudo guardar el turno de la cola", salida.getvalue())
+        self.assertEqual([fila[1:] for fila in self.filas_de_turnos()],
+                         [["popular", "900", "Banda G - Grande (2010) [EP]"]])
+
+    def test_un_nombre_de_carpeta_que_no_es_utf8_no_frena_la_cola(self):
+        # Defecto: el registro de turnos se escribe en UTF-8, y una carpeta cuyo nombre en disco no
+        # es UTF-8 (Python lo lee con surrogates) levantaba UnicodeEncodeError, que no es OSError:
+        # `buscar` se caía sin resultado con el turno ya volteado, y ese álbum trababa la cola.
+        nombre = "Banda G - Grande \udcff (2010)"
+        (self.album / nombre).mkdir()
+        self.popularidad(Banda_G=900)
+
+        with contextlib.redirect_stdout(io.StringIO()) as salida:
+            resultado = self.buscar()
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(Path(resultado["carpeta"]).name, nombre)
+        self.assertEqual(resultado["turno"], "popular")
+        self.assertEqual(self.turno_guardado(), "nuevo")
+        self.assertIn("No se pudo anotar el turno", salida.getvalue())
+
+    def test_sin_archivo_o_con_uno_malformado_el_orden_es_el_de_hoy_y_no_falla(self):
+        # Defecto: un archivo de popularidad a medio escribir (el temporizador lo reescribe) frena
+        # la cola entera.
+        for nombre in ("Banda N - Nueva (2025)", "Banda G - Grande (2010)"):
+            (self.album / nombre).mkdir()
+        clave = rp.clave_banda("Banda G")
+        casos = {
+            "no existe": None,
+            "vacío": b"",
+            "no es JSON": b"{ruido",
+            "bytes inválidos": b"\xff\xfe\x00",
+            "lista en vez de objeto": b"[]",
+            "texto en vez de objeto": b'"popular"',
+            "sin bandas": b'{"actualizado": "2026-12-03"}',
+            "bandas es una lista": b'{"bandas": []}',
+            "banda sin datos": json.dumps({"bandas": {clave: 900}}).encode(),
+            "descargas en texto": json.dumps({"bandas": {clave: {"descargas": "900"}}}).encode(),
+            "descargas negativas": json.dumps({"bandas": {clave: {"descargas": -5}}}).encode(),
+            "descargas en cero": json.dumps({"bandas": {clave: {"descargas": 0}}}).encode(),
+            "descargas booleanas": json.dumps({"bandas": {clave: {"descargas": True}}}).encode(),
+            "descargas nulas": json.dumps({"bandas": {clave: {"descargas": None}}}).encode(),
+        }
+        for descripcion, contenido in casos.items():
+            with self.subTest(descripcion):
+                pa.RUTA_POPULARIDAD_BANDAS.parent.mkdir(parents=True, exist_ok=True)
+                pa.RUTA_POPULARIDAD_BANDAS.unlink(missing_ok=True)
+                if contenido is not None:
+                    pa.RUTA_POPULARIDAD_BANDAS.write_bytes(contenido)
+                self.poner_turno("popular")
+
+                resultado = self.buscar()
+
+                self.assertEqual(resultado["album"], "Banda N - Nueva (2025)")
+                self.assertEqual(resultado["turno"], "nuevo")
+                self.assertIsNone(resultado["descargas_metal_tracker"])
+
+    def test_la_popularidad_se_lee_en_cada_llamada(self):
+        # Defecto: leer el archivo una sola vez obliga a reiniciar el servicio cada vez que el
+        # temporizador lo actualiza.
+        self.cola_con_una_banda_popular()
+        pa.RUTA_POPULARIDAD_BANDAS.unlink()
+        self.poner_turno("popular")
+        antes = self.buscar()
+
+        self.popularidad(Banda_G=1234)
+        self.poner_turno("popular")
+        despues = self.buscar()
+
+        self.assertEqual(antes["album"], "Banda N - Nueva (2025)")
+        self.assertEqual(despues["album"], "Banda G - Grande (2010) [EP]")
+
+    def test_la_linea_del_registro_anota_el_turno_real(self):
+        # Defecto: anotar siempre "popular" en el turno popular, aunque no hubiera banda conocida,
+        # mezcla discos del orden de hoy con los de la banda más bajada y la comparación no sirve.
+        (self.album / "Banda N - Nueva (2025)").mkdir()
+        (self.album / "Banda G - Grande (2010)").mkdir()
+        (self.album / "Banda Q - Conocida (2005)").mkdir()
+        self.popularidad(Banda_G=1234, Banda_Q=40)
+        excluidos = []
+
+        for _ in range(3):
+            excluidos.append(self.buscar(excluir=excluidos)["album"])
+
+        filas = self.filas_de_turnos()
+        self.assertEqual(
+            [fila[1:] for fila in filas[:3]],
+            [
+                ["popular", "1234", "Banda G - Grande (2010)"],
+                # El turno del orden de hoy: se anota "nuevo" aunque el más nuevo fuera conocido.
+                ["nuevo", "0", "Banda N - Nueva (2025)"],
+                ["popular", "40", "Banda Q - Conocida (2005)"],
+            ],
+        )
+        self.assertEqual(len(filas), 3, filas)
+
+    def test_el_turno_popular_sin_banda_conocida_se_anota_como_nuevo(self):
+        (self.album / "Banda N - Nueva (2025)").mkdir()
+        self.popularidad(Banda_G=1234)
+        self.poner_turno("popular")
+
+        resultado = self.buscar()
+
+        self.assertEqual(resultado["turno"], "nuevo")
+        (fila,) = self.filas_de_turnos()
+        self.assertEqual(fila[1:], ["nuevo", "0", "Banda N - Nueva (2025)"])
+        # El turno se gastó igual: el siguiente es del orden de hoy.
+        self.assertEqual(self.turno_guardado(), "nuevo")
+
+    def test_el_turno_del_orden_de_hoy_anota_las_descargas_de_una_banda_conocida(self):
+        # La banda del más nuevo puede ser conocida: el turno sigue siendo el del orden de hoy.
+        (self.album / "Banda N - Nueva (2025)").mkdir()
+        self.popularidad(Banda_N=75)
+        self.poner_turno("nuevo")
+
+        resultado = self.buscar()
+
+        self.assertEqual((resultado["turno"], resultado["descargas_metal_tracker"]), ("nuevo", 75))
+        (fila,) = self.filas_de_turnos()
+        self.assertEqual(fila[1:], ["nuevo", "75", "Banda N - Nueva (2025)"])
+
+    def test_la_linea_del_registro_lleva_fecha_iso_y_cuatro_columnas(self):
+        (self.album / "Banda G - Grande (2010)").mkdir()
+        self.popularidad(Banda_G=1234)
+
+        antes = datetime.now().astimezone()
+        self.buscar()
+        despues = datetime.now().astimezone()
+
+        (fila,) = self.filas_de_turnos()
+        self.assertEqual(len(fila), 4, fila)
+        self.assertTrue(antes.replace(microsecond=0) <= datetime.fromisoformat(fila[0]) <= despues)
+
+    def test_el_turno_se_guarda_dentro_del_mismo_candado_que_la_eleccion(self):
+        # Defecto: voltear el turno después de soltar el candado deja que dos `buscar` a la vez
+        # lean el mismo turno y ofrezcan dos álbumes del mismo lado.
+        self.cola_con_una_banda_popular()
+        self.poner_turno("popular")
+        al_soltar = []
+        real = pa.bloqueo
+
+        @contextlib.contextmanager
+        def espia(nombre):
+            with real(nombre):
+                yield
+                if nombre == "origenes":
+                    al_soltar.append((self.turno_guardado(), len(self.filas_de_turnos())))
+
+        with mock.patch.object(pa, "bloqueo", espia):
+            self.buscar()
+
+        self.assertEqual(al_soltar, [("nuevo", 1)])
+
+    def test_renderizar_sin_carpeta_elige_el_mismo_album_de_antes_y_no_toca_el_turno(self):
+        # Defecto: el render a mano o por reintento seguiría el orden popular y gastaría turnos.
+        self.cola_con_una_banda_popular()
+        self.poner_turno("popular")
+
+        resultado, renderizados = self.renderizar()
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual([r.name for r in renderizados], ["Banda N - Nueva (2025)"])
+        self.assertEqual(self.turno_guardado(), "popular")
+        self.assertEqual(self.filas_de_turnos(), [])
+
+    def test_renderizar_sin_carpeta_no_crea_el_turno_ni_el_registro(self):
+        self.cola_con_una_banda_popular()
+
+        self.renderizar()
+
+        self.assertFalse(self.turno_json.exists())
+        self.assertFalse(self.turnos_tsv.exists())
+
+    def test_sin_archivo_de_popularidad_buscar_devuelve_el_mismo_album_que_antes(self):
+        # Protege el comportamiento de hoy: la misma cola de `test_buscar_aparta_lo_publicado...`
+        # ofrece lo mismo en los dos turnos y aparta lo mismo.
+        rp.anotar(pa.REGISTRO_PUBLICADOS, [("Banda A - Nuevo (2021)", "eliminar", "")])
+        (self.album / "Banda A - Nuevo (2021)").mkdir()
+        (self.album / "Banda B - Viejo (2019)").mkdir()
+        (self.ep / "Banda Z - Corto (2025) [EP]").mkdir()
+        self.assertFalse(pa.RUTA_POPULARIDAD_BANDAS.exists())
+
+        primero = self.buscar()
+        segundo = self.buscar()
+
+        for resultado in (primero, segundo):
+            self.assertEqual(resultado["album"], "Banda B - Viejo (2019)")
+            self.assertEqual(resultado["carpeta"], str(self.album / "Banda B - Viejo (2019)"))
+        self.assertEqual([a["album"] for a in primero["ya_publicados"]], ["Banda A - Nuevo (2021)"])
+        self.assertEqual([primero["turno"], segundo["turno"]], ["nuevo", "nuevo"])
+        self.assertEqual(pa.listar_carpetas(self.ep), ["Banda Z - Corto (2025) [EP]"])
+
+
 class TestRetomar(unittest.TestCase):
     """Una sesión nueva retoma lo que dejó otra: renders en curso y álbumes sin aprobar."""
 
@@ -840,8 +1457,8 @@ class TestCensura(unittest.TestCase):
         self.assertTrue(pa.a_censura(carpeta)["ok"])
         return self.censura / nombre
 
-    def censurar(self, carpeta, intento, *respuestas):
-        OllamaFalso(list(respuestas)).parchar(self)
+    def censurar(self, carpeta, intento, *respuestas, gore=()):
+        OllamaFalso(list(respuestas), gore=gore).parchar(self)
         return pa.censurar(carpeta, intento)
 
     def candidata(self, album):
@@ -922,12 +1539,14 @@ class TestCensura(unittest.TestCase):
         self.assertEqual(resultado["encontradas"], ["pene"])
         self.assertEqual(resultado["zonas"], 1)
         self.assertIs(resultado["descargado"], True)
-        # La caja del modelo es (100, 80)-(200, 160); ampliada llega a (50, 40)-(250, 200).
+        # La caja del modelo es (100, 80)-(200, 160). Crecería la mitad de cada lado, pero el tope
+        # es el 8 % del lado corto (16 px): ampliada llega a (84, 64)-(216, 176).
         candidata = self.candidata(carpeta.name)
         self.assertEqual(candidata.getpixel((150, 100)), (0, 0, 0))
-        self.assertEqual(candidata.getpixel((55, 45)), (0, 0, 0))
-        self.assertEqual(candidata.getpixel((245, 195)), (0, 0, 0))
-        self.assertEqual(candidata.getpixel((45, 100)), self.COLOR)
+        self.assertEqual(candidata.getpixel((85, 65)), (0, 0, 0))
+        self.assertEqual(candidata.getpixel((215, 175)), (0, 0, 0))
+        self.assertEqual(candidata.getpixel((80, 100)), self.COLOR)
+        self.assertEqual(candidata.getpixel((150, 180)), self.COLOR)
         self.assertEqual(candidata.getpixel((10, 10)), self.COLOR)
         # Las dos vistas para el celular existen, y la original sigue sin censura.
         self.assertEqual(Image.open(resultado["original"]).convert("RGB").getpixel((150, 100)), self.COLOR)
@@ -950,6 +1569,51 @@ class TestCensura(unittest.TestCase):
         self.assertEqual(candidata.getpixel((30, 20)), (0, 0, 0))
         # Y no se tapa de más: lo que ninguna caja alcanza sigue como estaba.
         self.assertEqual(candidata.getpixel((5, 150)), self.COLOR)
+
+    def test_la_sangre_las_heridas_y_el_gore_suelto_no_se_tapan_ni_se_anuncian(self):
+        # Defecto (2026-12-04, Implied - Life To Die): el modelo marcó «sangre» en cajas de media
+        # portada y salió todo negro, título y logo incluidos. El usuario: «yo solo quiero que
+        # censure esto» (el torso desnudo y abierto). Lo desnudo y las vísceras se siguen tapando.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+
+        resultado = self.censurar(
+            carpeta, 1, respuesta_con(("female nipple", (100, 100, 150, 200))),
+            gore=[respuesta_con(
+                ("blood", (0, 0, 1000, 1000)), ("open wounds", (600, 0, 1000, 500)), ("gore", (0, 500, 1000, 1000)),
+                ("exposed organs or entrails", (700, 600, 800, 900)),
+            )],
+        )
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(resultado["encontradas"], ["pezón", "vísceras"])
+        self.assertEqual(resultado["zonas"], 2)
+        candidata = self.candidata(carpeta.name)
+        # Pezón: caja (40, 20)-(60, 40). Vísceras: caja (280, 120)-(320, 180).
+        self.assertEqual(candidata.getpixel((50, 30)), (0, 0, 0))
+        self.assertEqual(candidata.getpixel((300, 150)), (0, 0, 0))
+        # Lo que solo cubría la sangre, las heridas o el gore suelto queda como estaba.
+        for punto in ((5, 195), (200, 100), (395, 5), (395, 195)):
+            self.assertEqual(candidata.getpixel(punto), self.COLOR, punto)
+        self.assertEqual(
+            [caja[0] for caja in json.loads((self.datos / pa.slug(carpeta.name) / "cajas_1.json").read_text())],
+            ["female nipple", "exposed organs or entrails"],
+        )
+
+    def test_la_sangre_que_anoto_un_intento_anterior_tampoco_se_tapa(self):
+        # Defecto: las cajas de sangre que dejó la versión anterior en cajas_1.json volvían a
+        # tapar toda la portada al pulsar «Volver a analizar».
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        datos = self.datos / pa.slug(carpeta.name)
+        datos.mkdir(parents=True, exist_ok=True)
+        (datos / "cajas_1.json").write_text(json.dumps([["blood", 0, 0, 400, 200]]), encoding="utf-8")
+
+        resultado = self.censurar(carpeta, 2, respuesta_con(("penis", (0, 0, 100, 100))), "[]", "[]", "[]")
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(resultado["zonas"], 1)
+        candidata = self.candidata(carpeta.name)
+        self.assertEqual(candidata.getpixel((10, 5)), (0, 0, 0))
+        self.assertEqual(candidata.getpixel((395, 195)), self.COLOR)
 
     def test_repetir_el_mismo_intento_reemplaza_sus_cajas_y_no_las_duplica(self):
         # Defecto: un análisis relanzado tras un reinicio sumaba dos veces el mismo intento.
@@ -1030,6 +1694,17 @@ class TestCensura(unittest.TestCase):
             resultado = pa.censurar(carpeta, 1)
 
         self.assertEqual(resultado, {"ok": False, "motivo": "render_en_curso"})
+        self.assertEqual(ollama.pedidos, [])
+
+    def test_con_una_narracion_corriendo_no_analiza_ni_toca_la_gpu(self):
+        # Defecto: Qwen (~17 GB) y el modelo de voz (~8 GB) no entran juntos en la GPU.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        ollama = OllamaFalso().parchar(self)
+
+        with mock.patch.object(pa, "narracion_en_curso", return_value=True):
+            resultado = pa.censurar(carpeta, 1)
+
+        self.assertEqual(resultado, {"ok": False, "motivo": "narracion_en_curso"})
         self.assertEqual(ollama.pedidos, [])
 
     def test_censurar_solo_analiza_albumes_de_censura(self):
@@ -1212,6 +1887,36 @@ class TestCensura(unittest.TestCase):
             lanzar("censurar", "--carpeta", "x", "--intento", "1")
             self.assertTrue(ANALISIS_EN_CURSO_REAL())
 
+    # -- GPU: ni render ni análisis mientras narra el modelo de voz ----------------
+
+    def test_renderizar_no_arranca_si_narra_el_modelo_de_voz(self):
+        # Defecto: el render 4K y VoxCPM2 (narración de los videos por país, ~8 GB) pidiendo la
+        # GPU a la vez; uno de los dos se queda sin memoria.
+        self.album_con_portada("Banda - Disco (2020)")
+        with mock.patch.object(pa, "narracion_en_curso", return_value=True), mock.patch.object(
+            pa.subprocess, "run", side_effect=AssertionError("lanzó un render")
+        ):
+            resultado = pa.renderizar()
+        self.assertEqual(resultado, {"ok": False, "motivo": "narracion_en_curso"})
+
+    def test_narracion_en_curso_ve_el_script_de_voz_y_ningun_otro(self):
+        # Defecto: sin verlo, el servicio lanza un render o un análisis encima del modelo de voz.
+        script = f"voz_falsa_{self.tmp.name}.py"
+        procesos = []
+        self.addCleanup(lambda: [(p.kill(), p.wait()) for p in procesos])
+
+        def lanzar(nombre):
+            procesos.append(subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)", str(self.tmp / nombre), "pedidos.json"]
+            ))
+
+        with mock.patch.object(pa, "SCRIPT_NARRACION_PAIS", script):
+            self.assertFalse(NARRACION_EN_CURSO_REAL())
+            lanzar(f"otro_{script}x")
+            self.assertFalse(NARRACION_EN_CURSO_REAL())
+            lanzar(script)
+            self.assertTrue(NARRACION_EN_CURSO_REAL())
+
     # -- la línea de comandos ----------------------------------------------------
 
     def test_los_subcomandos_de_censura_llaman_a_sus_pasos_con_el_intento_como_numero(self):
@@ -1298,7 +2003,7 @@ class TestSubir(unittest.TestCase):
             QuotaExceededError=QuotaExceededError,
             UploadLimitExceededError=UploadLimitExceededError,
             cargar_env=lambda: None,
-            probar_credenciales_disponibles=lambda prefix: (self.youtube, [], [], []),
+            probar_credenciales_disponibles=lambda prefix, es_error_de_red=None: (self.youtube, [], [], []),
             encontrar_video=lambda carpeta: next(carpeta.glob("*.mp4"), None),
             cargar_generos=lambda: ([], {}),
             cargar_repertorio=lambda: {},
@@ -1436,6 +2141,97 @@ class TestSubir(unittest.TestCase):
         self.assertTrue(afuera.exists())
         self.assertFalse(pa.REGISTRO_PUBLICADOS.exists())
 
+    def uploader_con_generos(self, generos, subir_video, banda="Banda", titulo="Banda - Album"):
+        """Un uploader cuya metadata trae esos géneros, como la que arma `procesar_carpeta`."""
+        uploader = self.uploader(subir_video)
+        uploader.procesar_carpeta = lambda *a: {
+            "title": titulo, "description": "D", "band": banda, "genres": generos,
+        }
+        return uploader
+
+    def subir_con_generos(self, generos, carpeta=None, banda="Banda", titulo="Banda - Album"):
+        def subir_video(youtube, video, titulo_video, descripcion, **kwargs):
+            self.subidas.append(titulo_video)
+            return {"id": "abc123"}
+
+        return pa.subir(
+            carpeta or self.carpeta,
+            uploader=self.uploader_con_generos(generos, subir_video, banda, titulo),
+            sin_deathgrind=True,
+            raices=(self.raiz,),
+        )
+
+    def test_un_album_de_porngrind_no_se_sube_y_su_carpeta_se_aparta_sin_borrarse(self):
+        # Defecto: el 2026-12-02 YouTube dio un strike por un álbum de porngrind ("se prohíben los
+        # audios con contenido sexual explícito") y la subida no miraba el género.
+        resultado = self.subir_con_generos(["Goregrind", "Porngrind"])
+
+        self.assertEqual(self.subidas, [])
+        self.assertEqual(self.youtube.puestas, [])
+        self.assertEqual(
+            {k: resultado[k] for k in ("ok", "motivo", "album", "genero")},
+            {"ok": False, "motivo": "genero_bloqueado", "album": "Banda - Album",
+             "genero": "Goregrind/Porngrind"},
+        )
+        # Al lado de Renderizando/, en el mismo disco: apartarlo es un rename y no copia el video 4K.
+        destino = self.tmp / "Lista negra" / "Banda - Album"
+        self.assertEqual(resultado["destino"], str(destino))
+        self.assertFalse(self.carpeta.exists())
+        self.assertEqual((destino / "Banda - Album.mp4").read_bytes(), b"video")
+        self.assertEqual((destino / "01. pista.flac").read_bytes(), b"audio")
+        # No es un álbum subido ni uno ya publicado: ni pendiente ni fila en el registro.
+        self.assertFalse(pa.PENDIENTES_JSON.exists())
+        self.assertFalse(pa.REGISTRO_PUBLICADOS.exists())
+
+    def test_cualquier_escritura_de_porngrind_en_el_genero_bloquea_la_subida(self):
+        for generos in (["Porngrind"], ["PORNGRIND"], ["Pornogrind"], ["Porn Grind"], ["Death Metal", "Pornogore"]):
+            with self.subTest(generos=generos):
+                self.carpeta.mkdir(parents=True, exist_ok=True)
+                (self.carpeta / "Banda - Album.mp4").write_bytes(b"video")
+                destino = self.tmp / "Lista negra" / "Banda - Album"
+                shutil.rmtree(destino, ignore_errors=True)
+
+                resultado = self.subir_con_generos(generos)
+
+                self.assertEqual(resultado["motivo"], "genero_bloqueado", resultado)
+                self.assertEqual(self.subidas, [])
+                self.assertTrue((destino / "Banda - Album.mp4").is_file())
+
+    def test_si_no_puede_apartar_la_carpeta_igual_no_sube_y_lo_dice(self):
+        # Defecto: un fallo al mover llevaba a subir el álbum, o dejaba el resultado sin motivo.
+        (self.tmp / "Lista negra").write_text("un archivo ocupa el lugar de la carpeta", encoding="utf-8")
+
+        resultado = self.subir_con_generos(["Porngrind"])
+
+        self.assertEqual(resultado["motivo"], "genero_bloqueado")
+        self.assertEqual(self.subidas, [])
+        self.assertIn("error", resultado)
+        self.assertNotIn("destino", resultado)
+        self.assertEqual((self.carpeta / "Banda - Album.mp4").read_bytes(), b"video")
+
+    def test_un_genero_que_no_es_porngrind_se_sube_como_siempre(self):
+        resultado = self.subir_con_generos(["Brutal Death Metal", "Goregrind"])
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(self.subidas, ["Banda - Album"])
+        self.assertFalse(self.carpeta.exists())
+        self.assertFalse((self.tmp / "Lista negra").exists())
+
+    def test_una_banda_con_porn_en_el_nombre_pero_otro_genero_se_sube(self):
+        # Defecto posible: mirar el nombre de la banda o del álbum en vez del género.
+        carpeta = self.raiz / "Pornography - Pornographic Death"
+        carpeta.mkdir()
+        (carpeta / "Pornography - Pornographic Death.mp4").write_bytes(b"video")
+        (carpeta / "01. pista.flac").write_bytes(b"audio")
+
+        resultado = self.subir_con_generos(
+            ["Death Metal"], carpeta, banda="Pornography", titulo="Pornography - Pornographic Death"
+        )
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(self.subidas, ["Pornography - Pornographic Death"])
+        self.assertFalse((self.tmp / "Lista negra").exists())
+
     def test_carpeta_fuera_de_las_raices_no_se_sube_ni_se_borra(self):
         afuera = self.tmp / "otra" / "Banda - Album"
         shutil.copytree(self.carpeta, afuera)
@@ -1448,6 +2244,556 @@ class TestSubir(unittest.TestCase):
         self.assertEqual(resultado["motivo"], "carpeta_fuera_de_raiz")
         self.assertEqual(self.subidas, [])
         self.assertTrue(afuera.exists())
+
+
+class TestVideosPropios(unittest.TestCase):
+    """Los videos propios que el servicio ofrece subir: los lyric videos terminados y las letras viejas."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.canciones = self.tmp / "lyric-videos" / "songs"
+        self.viejos = self.tmp / "disco" / "Daniel Banariba"
+        self.album = self.tmp / "Album"
+        for carpeta in (self.canciones, self.viejos, self.album):
+            carpeta.mkdir(parents=True)
+        parches = [
+            mock.patch.object(pa, "DIR_LYRIC_VIDEOS", self.canciones),
+            mock.patch.object(pa, "DIR_LETRAS_VIEJAS", self.viejos),
+            mock.patch.object(pa, "PENDIENTES_JSON", self.tmp / "agente" / "pendientes.json"),
+            mock.patch.object(pa, "ORIGINALES_JSON", self.tmp / "agente" / "originales_subidos.json"),
+            mock.patch.object(pa, "REGISTRO_PUBLICADOS", self.tmp / "agente" / "ya_publicados.tsv"),
+            mock.patch.object(pa, "DIR_LOGS", self.tmp / "agente" / "logs"),
+            # Nunca las raíces reales de los álbumes: vaciar_papelera borra lo que encuentra ahí.
+            mock.patch.object(pa, "raices_de_eliminar", return_value=(self.album,)),
+        ]
+        for parche in parches:
+            parche.start()
+            self.addCleanup(parche.stop)
+
+    def cancion(self, slug, descripcion="Titulo\n\nTexto", terminada=True):
+        """Una canción de lyric-videos con sus borradores y reels; devuelve su video final."""
+        carpeta = self.canciones / slug
+        (carpeta / "out" / "reels").mkdir(parents=True)
+        for nombre in (".draft", ".whatsapp", ".v1-first-render", ".pre-line40", ".whatsapp.v4"):
+            (carpeta / "out" / f"{slug}{nombre}.mp4").write_bytes(b"otra version")
+        (carpeta / "out" / "reels" / "corto.mp4").write_bytes(b"reel")
+        (carpeta / "work").mkdir()
+        if descripcion is not None:
+            (carpeta / "work" / "youtube-description.txt").write_text(descripcion, encoding="utf-8")
+        final = carpeta / "out" / f"{slug}.mp4"
+        if terminada:
+            final.write_bytes(b"video final")
+        return final
+
+    def letra_vieja(self, nombre="Delirium - Privados De Rostro (Letra).mp4"):
+        archivo = self.viejos / nombre
+        archivo.write_bytes(b"letra vieja")
+        return archivo
+
+    def subido(self, archivo, video_id="VID1"):
+        pa.anotar_original_subido(archivo, video_id, "Titulo")
+
+    # -- qué se ofrece -------------------------------------------------------------
+
+    def test_vaciar_papelera_no_borra_carpetas_ajenas_en_la_papelera_de_los_videos_propios(self):
+        # Esas papeleras quedan al lado de carpetas personales: una carpeta "Papelera" del usuario
+        # con cosas suyas no es una entrada de papelera_original y no se borra nunca.
+        hace_dos_dias = time.time() - 2 * 86400
+        papeleras = (self.canciones.parent / "Papelera", self.viejos.parent / "Papelera")
+        for papelera in papeleras:
+            ajena = papelera / "mis cosas"
+            ajena.mkdir(parents=True)
+            (ajena / "foto.jpg").write_bytes(b"irreemplazable")
+            os.utime(ajena, (hace_dos_dias, hace_dos_dias))
+
+        pa.vaciar_papelera()
+
+        for papelera in papeleras:
+            self.assertTrue((papelera / "mis cosas" / "foto.jpg").exists())
+
+    def test_ofrece_solo_el_video_final_de_cada_cancion_y_las_letras_viejas(self):
+        # Defecto: ofrecer un borrador, la copia de WhatsApp, un reel o un video en vivo, y
+        # subirlo al canal con un botón.
+        ninfa = self.cancion("a-una-ninfa")
+        anagnorisis = self.cancion("anagnorisis")
+        self.cancion("disparan", terminada=False)  # sin render final
+        (self.canciones / "di_face.pid").write_text("1", encoding="utf-8")  # no es una carpeta
+        letra = self.letra_vieja()
+        (self.viejos / "maxresdefault.webp").write_bytes(b"imagen")
+        (self.viejos / "Concierto en vivo.mp4").write_bytes(b"concierto")
+        (self.viejos / "Videos").mkdir()
+        (self.viejos / "Videos" / "Otro concierto (Letra).mp4").write_bytes(b"concierto")
+
+        archivos = [Path(c["archivo"]) for c in pa.candidatos_originales()]
+
+        self.assertEqual(archivos, [ninfa, anagnorisis, letra])
+
+    def test_titulo_y_descripcion_salen_del_archivo_de_descripcion_de_la_cancion(self):
+        # Defecto: subir con el nombre del archivo en vez del título que la canción ya trae.
+        self.cancion("anagnorisis", descripcion="\n\nHollow Kingdom - Anagnorisis\n\nLyric Video\n\nApoya\nhttps://x\n")
+
+        candidato = pa.candidatos_originales()[0]
+
+        self.assertEqual(candidato["titulo"], "Hollow Kingdom - Anagnorisis")
+        self.assertEqual(candidato["descripcion"], "Lyric Video\n\nApoya\nhttps://x")
+        self.assertEqual(candidato["tamano"], len(b"video final"))
+
+    def test_una_letra_vieja_lleva_el_nombre_del_archivo_de_titulo_y_no_inventa_descripcion(self):
+        letra = self.letra_vieja("Auténtico Yo - El Rock Suicida (Letra).mp4")
+
+        candidato = pa.candidatos_originales()[0]
+
+        self.assertEqual(candidato["archivo"], str(letra))
+        self.assertEqual(candidato["titulo"], "Auténtico Yo - El Rock Suicida (Letra)")
+        self.assertEqual(candidato["descripcion"], "")
+
+    def test_titulo_y_descripcion_van_sin_angulos_y_dentro_de_los_topes_de_youtube(self):
+        # Defecto: YouTube rechaza < y > (400 invalidDescription) y los títulos de más de 100
+        # caracteres o las descripciones de más de 5000 bytes; la subida fallaría cada vez.
+        self.cancion("x", descripcion=f"Banda >_< Tema {'z' * 120}\n<b>Letra</b> {'ñ' * 3000}")
+
+        candidato = pa.candidatos_originales()[0]
+
+        self.assertIn("›_‹", candidato["titulo"])
+        self.assertLessEqual(len(candidato["titulo"]), 100)
+        self.assertTrue(candidato["descripcion"].startswith("‹b›Letra‹/b›"))
+        self.assertLessEqual(len(candidato["descripcion"].encode("utf-8")), 5000)
+        for texto in (candidato["titulo"], candidato["descripcion"]):
+            self.assertNotIn("<", texto)
+            self.assertNotIn(">", texto)
+
+    def test_un_video_sin_titulo_en_su_descripcion_no_se_ofrece(self):
+        # Defecto: subir al canal un video sin título, o con uno inventado.
+        self.cancion("sin-archivo", descripcion=None)
+        self.cancion("vacio", descripcion="\n  \n")
+
+        self.assertEqual(pa.candidatos_originales(), [])
+
+    def test_siguiente_original_salta_lo_descartado_y_lo_que_ya_se_subio(self):
+        # Defecto: preguntar otra vez por lo que se contestó «No subir», o por un video que ya
+        # está en YouTube (por ejemplo, el que ↩️ Deshacer devolvió a su carpeta).
+        subido = self.cancion("a")
+        descartado = self.cancion("b")
+        libre = self.cancion("c")
+        self.subido(subido)
+
+        resultado = pa.siguiente_original(excluir=[str(descartado)])
+
+        self.assertEqual(
+            (resultado["ok"], resultado["archivo"], resultado["titulo"]), (True, str(libre), "Titulo")
+        )
+        sin_nada = pa.siguiente_original(excluir=[str(descartado), str(libre)])
+        self.assertEqual(sin_nada, {"ok": False, "motivo": "sin_originales"})
+
+    # -- subir ---------------------------------------------------------------------
+
+    def uploader(self, subir_video):
+        class QuotaExceededError(RuntimeError):
+            pass
+
+        class UploadLimitExceededError(RuntimeError):
+            pass
+
+        return SimpleNamespace(
+            QuotaExceededError=QuotaExceededError,
+            UploadLimitExceededError=UploadLimitExceededError,
+            cargar_env=lambda: None,
+            probar_credenciales_disponibles=lambda prefix, es_error_de_red=None: (object(), [], [], []),
+            subir_video=subir_video,
+            authenticate_next=lambda prefix: None,
+            is_invalid_grant_error=lambda exc: False,
+            is_quota_error=lambda exc: False,
+        )
+
+    def test_sube_privado_con_el_titulo_limpio_y_lo_deja_pendiente_de_programar(self):
+        # Defecto: sin la fila de pendientes `programar` nunca lo publica (queda privado y sin fecha).
+        final = self.cancion("anagnorisis", descripcion="Banda <3 - Tema\nTexto >")
+        subidas = []
+
+        def subir_video(youtube, video, titulo, descripcion, **kwargs):
+            subidas.append((Path(video), titulo, descripcion, kwargs))
+            return {"id": "VID1"}
+
+        resultado = pa.subir_original(final, uploader=self.uploader(subir_video))
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual((resultado["video_id"], resultado["titulo"]), ("VID1", "Banda ‹3 - Tema"))
+        video, titulo, descripcion, kwargs = subidas[0]
+        self.assertEqual((video, titulo, descripcion), (final, "Banda ‹3 - Tema", "Texto ›"))
+        self.assertEqual((kwargs["privacy"], kwargs["publish_at"]), ("private", None))
+        pendientes = json.loads(pa.PENDIENTES_JSON.read_text(encoding="utf-8"))
+        self.assertEqual(
+            [(p["video_id"], p["titulo"], p["album"]) for p in pendientes], [("VID1", "Banda ‹3 - Tema", None)]
+        )
+
+    def test_subir_un_video_propio_no_borra_el_archivo_ni_toca_el_registro_de_albumes(self):
+        # Defecto: borrar el archivo antes de que YouTube lo procese deja sin copia si falla; y
+        # una fila en el registro de álbumes haría que `buscar` aparte un álbum de igual nombre.
+        # El título tiene la forma "banda - álbum": con otra, el registro descartaría la fila igual.
+        final = self.cancion("anagnorisis", descripcion="Banda - Tema\n\nTexto")
+
+        resultado = pa.subir_original(final, uploader=self.uploader(lambda *a, **k: {"id": "VID1"}))
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(final.read_bytes(), b"video final")
+        self.assertFalse(pa.REGISTRO_PUBLICADOS.exists())
+        subido = pa.leer_originales_subidos()[str(final)]
+        self.assertEqual(subido["video_id"], "VID1")
+        # La hora cuenta para el límite diario de subidas del canal.
+        self.assertLess(abs(datetime.fromisoformat(subido["subido_en"]).timestamp() - time.time()), 60)
+
+    def test_el_limite_del_canal_deja_el_archivo_y_no_lo_da_por_subido(self):
+        # Defecto: anotarlo antes de que la subida entre lo sacaría de las preguntas sin estar en YouTube.
+        final = self.cancion("anagnorisis")
+        uploader = None
+
+        def subir_video(*args, **kwargs):
+            raise uploader.UploadLimitExceededError("limite")
+
+        uploader = self.uploader(subir_video)
+
+        resultado = pa.subir_original(final, uploader=uploader)
+
+        self.assertEqual((resultado["ok"], resultado["motivo"]), (False, "limite_canal"))
+        self.assertTrue(final.is_file())
+        self.assertEqual(pa.leer_originales_subidos(), {})
+        self.assertFalse(pa.PENDIENTES_JSON.exists())
+
+    def test_un_video_que_ya_se_subio_no_se_sube_otra_vez(self):
+        # Defecto: el servicio se reinicia a mitad del paso, vuelve a lanzarlo y YouTube recibe un duplicado.
+        final = self.cancion("anagnorisis")
+        self.subido(final, "VID9")
+
+        resultado = pa.subir_original(
+            final, uploader=self.uploader(lambda *a, **k: self.fail("subió un video ya subido"))
+        )
+
+        self.assertEqual((resultado["ok"], resultado["video_id"], resultado["ya_subido"]), (True, "VID9", True))
+
+    def test_no_sube_un_archivo_que_no_es_un_candidato(self):
+        # Defecto: un concierto (u otro archivo cualquiera) que llega a `--archivo` se subiría al canal.
+        concierto = self.tmp / "disco" / "Videos" / "Conciertos" / "ACDC en vivo.mp4"
+        concierto.parent.mkdir(parents=True)
+        concierto.write_bytes(b"concierto")
+        borrador = self.cancion("anagnorisis").with_name("anagnorisis.draft.mp4")
+
+        for archivo in (concierto, borrador):
+            resultado = pa.subir_original(
+                archivo, uploader=self.uploader(lambda *a, **k: self.fail("subió algo que no se ofrece"))
+            )
+            self.assertEqual(resultado["motivo"], "no_es_candidato", archivo)
+
+    # -- papelera ------------------------------------------------------------------
+
+    def test_la_papelera_aparta_solo_el_video_junto_a_su_raiz_y_no_toca_el_registro_de_albumes(self):
+        # Defecto: apartar la canción entera borra su trabajo, y escribir en el registro de álbumes
+        # haría que `buscar` aparte un álbum de igual nombre.
+        final = self.cancion("anagnorisis")
+        self.subido(final)
+
+        resultado = pa.papelera_original(final)
+
+        self.assertTrue(resultado["ok"], resultado)
+        entrada = Path(resultado["papelera"])
+        # Al lado de la raíz y en el mismo disco: mover es un rename y no una copia de 1,5 GB.
+        self.assertEqual(entrada.parent, self.canciones.parent / "Papelera")
+        self.assertEqual((entrada / "anagnorisis.mp4").read_bytes(), b"video final")
+        origen = json.loads((entrada / "origen.json").read_text(encoding="utf-8"))
+        self.assertEqual(origen["carpeta"], str(final))
+        self.assertAlmostEqual(origen["eliminado"], time.time(), delta=60)
+        self.assertFalse(final.exists())
+        self.assertTrue((final.parent / "anagnorisis.draft.mp4").is_file())
+        self.assertTrue((self.canciones / "anagnorisis" / "work" / "youtube-description.txt").is_file())
+        self.assertFalse(pa.REGISTRO_PUBLICADOS.exists())
+
+    def test_la_papelera_no_aparta_un_video_que_no_figura_como_subido(self):
+        # Defecto: mandar a la papelera, y a las 24 h borrar, el único ejemplar de un video que nunca llegó a YouTube.
+        final = self.cancion("anagnorisis")
+
+        resultado = pa.papelera_original(final)
+
+        self.assertEqual((resultado["ok"], resultado["motivo"]), (False, "no_esta_subido"))
+        self.assertTrue(final.is_file())
+        self.assertFalse((self.canciones.parent / "Papelera").exists())
+
+    def test_la_papelera_no_aparta_un_video_que_cambio_desde_que_se_subio(self):
+        # Defecto: un render nuevo hecho mientras `programar` esperaba iba a la papelera (y a las
+        # 24 h se borraba) aunque en YouTube quedó la versión anterior.
+        final = self.cancion("anagnorisis")
+        self.subido(final)
+        final.write_bytes(b"video final, render nuevo")
+
+        resultado = pa.papelera_original(final)
+
+        self.assertEqual((resultado["ok"], resultado["motivo"]), (False, "archivo_cambiado"))
+        self.assertEqual(final.read_bytes(), b"video final, render nuevo")
+        self.assertFalse((self.canciones.parent / "Papelera").exists())
+
+    def test_un_registro_de_originales_ilegible_no_ofrece_ni_sube_ni_aparta_nada(self):
+        # Defecto: con el registro roto, `siguiente_original` ofrecía de nuevo lo ya subido (o los
+        # pasos caían sin respuesta JSON).
+        final = self.cancion("anagnorisis")
+        for contenido in ("{", "[]"):
+            pa.ORIGINALES_JSON.parent.mkdir(parents=True, exist_ok=True)
+            pa.ORIGINALES_JSON.write_text(contenido, encoding="utf-8")
+
+            ofrecido = pa.siguiente_original()
+            subido = pa.subir_original(
+                final, uploader=self.uploader(lambda *a, **k: self.fail("subió con el registro roto"))
+            )
+            apartado = pa.papelera_original(final)
+
+            for resultado in (ofrecido, subido, apartado):
+                self.assertEqual((resultado["ok"], resultado["motivo"]), (False, "registro_ilegible"), contenido)
+            self.assertTrue(final.is_file())
+
+    def test_un_video_que_youtube_no_tiene_se_vuelve_a_ofrecer_y_no_va_a_la_papelera(self):
+        # Defecto: el archivo quedaba para siempre sin ofrecer y sin apartar, sin copia en YouTube.
+        final = self.cancion("anagnorisis")
+        self.subido(final)
+
+        pa.reofrecer_original(final)
+
+        self.assertEqual(pa.siguiente_original()["archivo"], str(final))
+        apartado = pa.papelera_original(final)
+        self.assertEqual((apartado["ok"], apartado["motivo"]), (False, "no_esta_subido"))
+        resubido = pa.subir_original(final, uploader=self.uploader(lambda *a, **k: {"id": "VID2"}))
+        self.assertEqual((resubido.get("ya_subido"), resubido["video_id"]), (None, "VID2"))
+        self.assertNotIn("reofrecer", pa.leer_originales_subidos()[str(final)])
+
+    def test_la_papelera_repetida_devuelve_la_misma_entrada(self):
+        # Defecto: el servicio se reinicia con el video ya apartado, relanza el paso y recibe un
+        # error en vez de la entrada: el aviso con ↩️ Deshacer nunca sale.
+        letra = self.letra_vieja()
+        self.subido(letra)
+        primera = pa.papelera_original(letra)
+
+        segunda = pa.papelera_original(letra)
+
+        self.assertEqual((segunda["ok"], segunda["papelera"]), (True, primera["papelera"]))
+        self.assertEqual(len(list((self.viejos.parent / "Papelera").iterdir())), 1)
+
+    def test_restaurar_devuelve_el_video_a_su_lugar_y_no_se_vuelve_a_ofrecer(self):
+        # Defecto: el video vuelve a su carpeta, se lo pregunta otra vez y se sube un duplicado.
+        final = self.cancion("anagnorisis")
+        self.subido(final)
+        entrada = pa.papelera_original(final)["papelera"]
+
+        resultado = pa.restaurar(entrada)
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual((resultado["album"], resultado["carpeta"]), ("anagnorisis.mp4", str(final)))
+        self.assertEqual(final.read_bytes(), b"video final")
+        self.assertFalse(Path(entrada).exists())
+        self.assertEqual(pa.siguiente_original()["motivo"], "sin_originales")
+
+    def test_restaurar_un_video_propio_no_toca_el_registro_de_albumes(self):
+        # Defecto: quitar del registro una fila de un álbum eliminado que se llama igual que el archivo.
+        letra = self.letra_vieja("Delirium - Privados De Rostro (Letra).mp4")
+        rp.anotar(pa.REGISTRO_PUBLICADOS, [(letra.name, "eliminar", "")])
+        antes = pa.REGISTRO_PUBLICADOS.read_text(encoding="utf-8")
+        self.subido(letra)
+        entrada = pa.papelera_original(letra)["papelera"]
+
+        self.assertTrue(pa.restaurar(entrada)["ok"])
+
+        self.assertEqual(pa.REGISTRO_PUBLICADOS.read_text(encoding="utf-8"), antes)
+
+    def test_restaurar_no_pisa_un_archivo_que_ya_esta_en_su_lugar(self):
+        # Defecto: devolverlo encima de otro video con el mismo nombre lo pisa.
+        letra = self.letra_vieja()
+        self.subido(letra)
+        entrada = Path(pa.papelera_original(letra)["papelera"])
+        letra.write_bytes(b"otro video")
+
+        resultado = pa.restaurar(entrada)
+
+        self.assertEqual(resultado["motivo"], "ya_existe")
+        self.assertEqual(letra.read_bytes(), b"otro video")
+        self.assertEqual((entrada / letra.name).read_bytes(), b"letra vieja")
+
+    def test_restaurar_un_video_propio_no_lo_mueve_fuera_de_sus_carpetas(self):
+        # Defecto: una ruta cualquiera en el estado del servicio movería el video a donde sea.
+        letra = self.letra_vieja()
+        self.subido(letra)
+        entrada = Path(pa.papelera_original(letra)["papelera"])
+        origen = json.loads((entrada / "origen.json").read_text(encoding="utf-8"))
+        afuera = self.tmp / "otro" / letra.name
+        afuera.parent.mkdir()
+        origen["carpeta"] = str(afuera)
+        (entrada / "origen.json").write_text(json.dumps(origen), encoding="utf-8")
+
+        resultado = pa.restaurar(entrada)
+
+        self.assertEqual(resultado["motivo"], "carpeta_fuera_de_raiz")
+        self.assertFalse(afuera.exists())
+        self.assertTrue((entrada / letra.name).is_file())
+
+    def vencer(self, entrada, segundos=1):
+        origen = json.loads((entrada / "origen.json").read_text(encoding="utf-8"))
+        origen["eliminado"] = time.time() - pa.PLAZO_PAPELERA_S - segundos
+        (entrada / "origen.json").write_text(json.dumps(origen), encoding="utf-8")
+
+    def test_vaciar_la_papelera_borra_los_videos_propios_a_las_24_horas_y_no_antes(self):
+        # Defecto: una papelera de videos de 1,5 GB que no se vacía nunca libera el disco que se
+        # buscaba; una que borra antes de las 24 h no deja deshacer.
+        vieja_cancion = self.cancion("anagnorisis")
+        reciente_cancion = self.cancion("a-una-ninfa")
+        letra = self.letra_vieja()
+        for archivo in (vieja_cancion, reciente_cancion, letra):
+            self.subido(archivo, video_id=archivo.stem)
+        vieja = Path(pa.papelera_original(vieja_cancion)["papelera"])
+        reciente = Path(pa.papelera_original(reciente_cancion)["papelera"])
+        de_letra = Path(pa.papelera_original(letra)["papelera"])
+        self.vencer(vieja)
+        self.vencer(de_letra)
+        origen = json.loads((reciente / "origen.json").read_text(encoding="utf-8"))
+        origen["eliminado"] = time.time() - pa.PLAZO_PAPELERA_S + 60
+        (reciente / "origen.json").write_text(json.dumps(origen), encoding="utf-8")
+
+        resultado = pa.vaciar_papelera()
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertCountEqual(resultado["vaciadas"], [str(vieja), str(de_letra)])
+        self.assertFalse(vieja.exists())
+        self.assertFalse(de_letra.exists())
+        self.assertTrue((reciente / "a-una-ninfa.mp4").is_file())
+
+    def test_vaciar_la_papelera_sigue_vaciando_la_de_los_albumes_y_restaurar_sus_filas(self):
+        # Defecto: sumar las papeleras de los videos propios dejó de vaciar la de los álbumes, o
+        # restaurar un álbum dejó de sacar del registro la fila que puso `eliminar`.
+        album = self.album / "Banda - Corto (2025) [EP]"
+        album.mkdir()
+        (album / "01. pista.flac").write_bytes(b"audio")
+        otro = self.album / "Banda - Otro (2024)"
+        otro.mkdir()
+        entrada = Path(pa.eliminar(album, raices=(self.album,))["papelera"])
+        viejo = Path(pa.eliminar(otro, raices=(self.album,))["papelera"])
+        self.vencer(viejo)
+        letra = self.letra_vieja()
+        self.subido(letra)
+        de_letra = Path(pa.papelera_original(letra)["papelera"])
+        self.vencer(de_letra)
+
+        resultado = pa.vaciar_papelera()
+
+        self.assertCountEqual(resultado["vaciadas"], [str(viejo), str(de_letra)])
+        self.assertTrue((entrada / album.name / "01. pista.flac").is_file())
+        self.assertTrue(pa.restaurar(str(entrada))["ok"])
+        filas = rp.leer(pa.REGISTRO_PUBLICADOS).filas
+        self.assertEqual([f["nombre"] for f in filas], ["Banda - Otro (2024)"])
+
+    # -- la línea de comandos --------------------------------------------------------
+
+    def test_los_subcomandos_de_videos_propios_llaman_a_sus_pasos(self):
+        # Defecto: el servicio los lanza por línea de comandos; sin el subcomando el paso termina
+        # con un error de argparse y el servicio no recibe ningún JSON.
+        salida = io.StringIO()
+        with mock.patch.object(pa, "siguiente_original", return_value={"ok": True}) as siguiente, \
+                mock.patch.object(pa, "subir_original", return_value={"ok": True}) as subir, \
+                mock.patch.object(pa, "papelera_original", return_value={"ok": True}) as papelera, \
+                contextlib.redirect_stdout(salida):
+            self.assertEqual(pa.main(["siguiente_original", "--excluir=/a/x.mp4", "--excluir=/b/y.mp4"]), 0)
+            self.assertEqual(pa.main(["subir_original", "--archivo=/a/x.mp4"]), 0)
+            self.assertEqual(pa.main(["papelera_original", "--archivo=/a/x.mp4"]), 0)
+        siguiente.assert_called_once_with(excluir=["/a/x.mp4", "/b/y.mp4"])
+        subir.assert_called_once_with("/a/x.mp4")
+        papelera.assert_called_once_with("/a/x.mp4")
+
+
+class TestCredencialesSinRed(unittest.TestCase):
+    """Sin red, los pasos que prueban las credenciales de subida responden `sin_conexion`.
+
+    El 2026-11-15 el servicio arrancó antes que el DNS: `programar` probó las cinco credenciales,
+    ninguna pudo refrescar su token y respondió `sin_credenciales` (13:34 y 19:29). Las
+    credenciales estaban bien: con la red arriba, el mismo paso respondió enseguida.
+    Los tokens son reales y vencidos, y google-auth los refresca de verdad: el DNS caído se
+    simula en `socket.getaddrinfo`, así que ningún pedido sale de la máquina.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.credenciales = self.tmp / "credentials"
+        self.credenciales.mkdir()
+        self.raiz = self.tmp / "Renderizando"
+        self.carpeta = self.raiz / "Banda - Album"
+        self.carpeta.mkdir(parents=True)
+        self.parches = [
+            mock.patch.object(auth, "CREDENTIALS_DIR", self.credenciales),
+            mock.patch.object(pa, "DIR_LOGS", self.tmp / "logs"),
+            mock.patch.object(pa, "PENDIENTES_JSON", self.tmp / "pendientes.json"),
+            mock.patch.object(pa, "PROGRAMADOS_JSONL", self.tmp / "programados.jsonl"),
+            mock.patch.object(pa, "REGISTRO_PUBLICADOS", self.tmp / "ya_publicados.tsv"),
+            mock.patch.object(pa, "MAPEO_JSON", self.tmp / "mapeo_canal.json"),
+        ]
+        for parche in self.parches:
+            parche.start()
+        auth.reset_exhausted_credentials()
+        self.uploader = SimpleNamespace(
+            cargar_env=lambda: None,
+            probar_credenciales_disponibles=auth.probar_credenciales_disponibles,
+        )
+
+    def tearDown(self):
+        for parche in self.parches:
+            parche.stop()
+        auth.reset_exhausted_credentials()
+        shutil.rmtree(self.tmp)
+
+    def credencial(self, numero, refresh_token="refresco"):
+        """Un par client_secrets/token de subida con el token vencido."""
+        (self.credenciales / f"client_secrets_upload_{numero}.json").write_text("{}", encoding="utf-8")
+        token = {
+            "token": "vencido",
+            "refresh_token": refresh_token,
+            "client_id": "cliente",
+            "client_secret": "secreto",
+            "scopes": auth.SCOPES,
+            "expiry": "2000-01-01T00:00:00Z",
+        }
+        (self.credenciales / f"token_upload_{numero}.json").write_text(json.dumps(token), encoding="utf-8")
+
+    def resultados(self):
+        pasos = {
+            "subir": lambda: pa.subir(self.carpeta, uploader=self.uploader, raices=(self.raiz,)),
+            "programar": lambda: pa.programar("VID1", uploader=self.uploader),
+            "mapear_canal": lambda: pa.mapear_canal(uploader=self.uploader),
+            "eliminar_video": lambda: pa.eliminar_video("VID1", uploader=self.uploader),
+            "sembrar_publicados": lambda: pa.sembrar_publicados(uploader=self.uploader),
+        }
+        for nombre, paso in pasos.items():
+            auth.reset_exhausted_credentials()
+            yield nombre, paso()
+
+    def test_sin_red_cada_paso_responde_sin_conexion(self):
+        # Defecto: el paso respondía `sin_credenciales` y el aviso culpaba a credenciales sanas.
+        self.credencial(1)
+        self.credencial(2)
+        dns_caido = socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+        with mock.patch("socket.getaddrinfo", side_effect=dns_caido):
+            resultados = list(self.resultados())
+
+        for nombre, resultado in resultados:
+            with self.subTest(paso=nombre):
+                self.assertFalse(resultado["ok"])
+                self.assertEqual(resultado["motivo"], "sin_conexion")
+                self.assertIn("TransportError", resultado["detalle"])
+
+    def test_sin_tokens_que_se_puedan_renovar_sigue_siendo_sin_credenciales(self):
+        # Lo de antes se mantiene: un token vencido sin refresh_token no sirve, haya red o no.
+        # Sin refresh_token no se intenta refrescar: el paso no toca la red.
+        self.credencial(1, refresh_token=None)
+
+        with mock.patch("socket.getaddrinfo") as dns:
+            resultados = list(self.resultados())
+
+        dns.assert_not_called()
+        for nombre, resultado in resultados:
+            with self.subTest(paso=nombre):
+                self.assertFalse(resultado["ok"])
+                self.assertEqual(resultado["motivo"], "sin_credenciales")
 
 
 class PlaywrightFalso:
@@ -1744,7 +3090,7 @@ def monetizacion_activada(video_id):
 def uploader_para_programar(youtube, programados=()):
     return SimpleNamespace(
         cargar_env=lambda: None,
-        probar_credenciales_disponibles=lambda prefix: (youtube, [], [], []),
+        probar_credenciales_disponibles=lambda prefix, es_error_de_red=None: (youtube, [], [], []),
         get_uploads_playlist_id=lambda cliente: "UU1",
         fetch_scheduled_publish_times=lambda cliente, max_items: (set(programados), {}),
         is_quota_error=lambda exc: False,
@@ -1884,6 +3230,8 @@ class TestProgramar(unittest.TestCase):
             mock.patch.object(pa, "PENDIENTES_JSON", self.tmp / "pendientes.json"),
             mock.patch.object(pa, "PROGRAMADOS_JSONL", self.tmp / "programados.jsonl"),
             mock.patch.object(pa, "DIR_LOGS", self.tmp / "logs"),
+            # Los tests no dependen del día de la veda de config.py.
+            mock.patch.object(pa, "PUBLICAR_DESDE", None),
         ]
         for parche in self.parches:
             parche.start()
@@ -2070,6 +3418,19 @@ class TestProgramar(unittest.TestCase):
         self.assertEqual(resultado["motivo"], "copia_retirada")
         self.assertEqual(len(pa.registro_publicados.leer(registro).filas), 1)
 
+    def test_un_video_que_ni_la_api_ni_studio_tienen_sale_de_pendientes_sin_anotar_el_album(self):
+        # Defecto: quedaba en pendientes y el servicio lo relanzaba en cada reinicio, con el mismo
+        # aviso cada vez. El álbum no se anota: el video no está en YouTube.
+        pa.registrar_pendiente("V2", "Otra - Banda (2024)", "Otra - Banda (2024)", datetime.now().astimezone())
+        resultado, registro, bloqueado = self.programar_un_video_que_la_api_no_ve({"estado": "inexistente"})
+        self.assertEqual(
+            {k: resultado.get(k) for k in ("ok", "motivo", "video_id", "titulo")},
+            {"ok": False, "motivo": "inexistente", "video_id": "V1", "titulo": "🇩🇪 Banda - Disco (2025)"},
+        )
+        self.assertEqual(bloqueado, [True])
+        self.assertEqual([p["video_id"] for p in pa.leer_pendientes()], ["V2"])
+        self.assertFalse(registro.exists())
+
     def test_un_video_que_no_existe_y_no_es_una_copia_sigue_como_antes(self):
         # Comportamiento previo: `no_existe`, el video sigue en pendientes y no se anota nada.
         resultado, registro, _ = self.programar_un_video_que_la_api_no_ve({"estado": "otro"})
@@ -2120,6 +3481,41 @@ class TestProgramar(unittest.TestCase):
         self.assertEqual(resultado["monetizacion"], fallo)
         self.assertEqual(len(youtube.videos_falsos.actualizaciones), 1)
 
+    def programar_sin_activar_propio(self, youtube, monetizar):
+        """`programar` como lo corre el servicio: sin `activar`, decide ACTIVAR_MONETIZACION.
+
+        Studio no se abre de verdad: cada apertura se anota y falla como sin navegador.
+        """
+        aperturas = []
+
+        def pagina_de_studio(*args, **kwargs):
+            aperturas.append(args)
+            raise pa.NavegadorNoDisponible("prueba")
+
+        with mock.patch.object(pa, "ACTIVAR_MONETIZACION", monetizar), mock.patch.object(
+            pa, "pagina_de_studio", pagina_de_studio
+        ):
+            resultado = pa.programar("V1", reclamo=False, uploader=uploader_para_programar(youtube))
+        return resultado, aperturas
+
+    def test_con_la_monetizacion_apagada_no_abre_studio_y_publica_sin_avisar_un_fallo(self):
+        youtube = YouTubeFalso(["succeeded"])
+        resultado, aperturas = self.programar_sin_activar_propio(youtube, False)
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(aperturas, [])
+        self.assertEqual(
+            resultado["monetizacion"], {"estado": "omitida", "motivo": "canal_sin_monetizacion"}
+        )
+        self.assertEqual(len(youtube.videos_falsos.actualizaciones), 1)
+        self.assertNotIn("Monetización", resultado["resumen"])
+
+    def test_con_la_monetizacion_encendida_sigue_intentando_activarla_en_studio(self):
+        youtube = YouTubeFalso(["succeeded"])
+        resultado, aperturas = self.programar_sin_activar_propio(youtube, True)
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(len(aperturas), 1)
+        self.assertEqual(resultado["monetizacion"], {"estado": "fallo", "motivo": "prueba"})
+        self.assertEqual(len(youtube.videos_falsos.actualizaciones), 1)
 
     def test_un_fallo_inesperado_del_paso_de_studio_no_frena_la_publicacion(self):
         errores = [
@@ -2271,6 +3667,26 @@ class TestProgramar(unittest.TestCase):
         ]
         resultado, status = self.programar_sin_reclamo(YouTubeFalso(["succeeded"], subidas=subidas))
         self.assertTrue(resultado["publicado_ahora"])
+
+    def test_durante_la_veda_un_video_sin_reclamo_queda_programado_para_el_primer_dia_permitido(self):
+        desde = (datetime.now().astimezone() + timedelta(days=51)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        with mock.patch.object(pa, "PUBLICAR_DESDE", desde):
+            resultado, status = self.programar_sin_reclamo(YouTubeFalso(["succeeded"]))
+        self.assertEqual((status["privacyStatus"], status["publishAt"]), ("private", desde.isoformat()))
+        self.assertFalse(resultado["publicado_ahora"])
+        self.assertIn(f"programado para {desde:%Y-%m-%d %H:%M}", resultado["resumen"])
+
+    def test_durante_la_veda_el_segundo_video_sale_una_hora_despues_del_primero(self):
+        # El primero queda solo en el registro local, semanas adelante: el segundo tiene que verlo.
+        desde = (datetime.now().astimezone() + timedelta(days=51)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        with mock.patch.object(pa, "PUBLICAR_DESDE", desde):
+            self.programar_sin_reclamo(YouTubeFalso(["succeeded"]))
+            _, status = self.programar_sin_reclamo(YouTubeFalso(["succeeded"]))
+        self.assertEqual(status["publishAt"], (desde + timedelta(hours=1)).isoformat())
 
     def test_el_segundo_video_espera_una_hora_al_primero_aunque_la_api_aun_no_lo_liste(self):
         primero, _ = self.programar_sin_reclamo(YouTubeFalso(["succeeded"]))

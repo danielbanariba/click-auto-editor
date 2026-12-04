@@ -75,6 +75,8 @@ DIR_YA = BASE_DIR / "Ya"
 DIR_YA_SUBIDOS = BASE_DIR / "Ya subidos"
 # Álbumes que el servicio apartó sin renderizar porque ya están en el registro de publicados.
 DIR_YA_PUBLICADOS = BASE_DIR / "Ya publicados"
+# Álbumes que el servicio apartó sin renderizar porque su banda está en lista_negra_bandas.txt.
+DIR_LISTA_NEGRA_BANDAS = BASE_DIR / "Lista negra"
 DIR_RARO = BASE_DIR / "raro"
 DIR_NEED_CENSURED = BASE_DIR / "need_censured"
 DIR_CORREGIR_EDICION = BASE_DIR / "corregir_edicion"
@@ -89,17 +91,40 @@ DIRS_ORIGEN_RENDER = (DIR_AUDIO_SCRIPTS, DIR_ALBUM, DIR_EP)
 # Álbumes que el usuario mandó a censurar con el botón «🔞 Censurar»: esperan ahí el análisis de
 # la portada y su aprobación. No es un origen de render: `buscar` no la mira.
 DIR_CENSURA = BASE_DIR / "Censura"
+# Los videos propios que el servicio ofrece subir por Telegram (no son álbumes ni pasan por el
+# render). Cada canción de DIR_LYRIC_VIDEOS tiene su video final en `<slug>/out/<slug>.mp4` y su
+# título y descripción en `<slug>/work/youtube-description.txt`; DIR_LETRAS_VIEJAS tiene los
+# `* (Letra).mp4` sueltos. Los conciertos (`Videos/Conciertos`, arsenal-media) no se ofrecen: no
+# tienen que ver con el canal. La papelera de cada raíz es `Papelera/` al lado de ella.
+DIR_LYRIC_VIDEOS = Path.home() / "lyric-videos" / "songs"
+DIR_LETRAS_VIEJAS = Path.home() / "Downloads" / "DIsco Duro de 500GB" / "Daniel Banariba"
 # El modelo de visión (Ollama, local) que dice dónde tapar la portada de un álbum.
 MODELO_CENSURA = "qwen3.6:27b"
 # Cada caja crece esta fracción de su ancho a cada lado y de su alto arriba y abajo: con 0.5 mide
 # el doble en cada dimensión.
 MARGEN_CENSURA = 0.5
+# Pero nunca crece más que esta fracción del lado corto de la portada a cada lado: una caja grande
+# (las vísceras de un torso) que crecía al doble tapaba el logo y el título (2026-12-04).
+MARGEN_CENSURA_TOPE = 0.08
+# Ningún video sin reclamo sale público antes de este día (medianoche, hora local): `programar`
+# lo programa desde ahí. None quita la veda; pasado ese día no cambia nada. Se puso el 2026-11-16
+# (strike por desnudos y otro por derechos de autor) y se quitó el 2026-11-30: YouTube suspendió
+# ese canal y el servicio pasó a uno nuevo, sin strikes.
+NO_PUBLICAR_ANTES = None
+# Si `programar` abre Studio para activar los anuncios de cada video sin reclamo. Apagado desde el
+# 2026-11-30: el canal nuevo no está en el Programa de Socios (la API da
+# isChannelMonetizationEnabled=False), así que el paso fallaba siempre, demoraba cada publicación
+# y mandaba un aviso por video. Encenderlo cuando YouTube acepte el canal.
+ACTIVAR_MONETIZACION = False
 
 # ============================================================================
 # ARCHIVOS DEL PROYECTO
 # ============================================================================
 
 PROJECT_ROOT = Path(__file__).parent
+# Descargas en metal-tracker de cada banda de la cola (`python -m senales metal-tracker bandas`).
+# `buscar` las usa para alternar: un álbum de la banda más bajada, otro en el orden de siempre.
+RUTA_POPULARIDAD_BANDAS = PROJECT_ROOT / "data" / "senales" / "popularidad_bandas.json"
 INTRO_VIDEO = PROJECT_ROOT / "content" / "0000000000000000.mp4"
 PLAYWRIGHT_PROFILE_DIR = PROJECT_ROOT / ".playwright_profile"
 PLAYWRIGHT_SELECTORS_DIR = PROJECT_ROOT / "selectores"

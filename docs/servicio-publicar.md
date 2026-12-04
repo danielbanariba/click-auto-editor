@@ -1,0 +1,790 @@
+# Publishing service (Telegram approval)
+
+Full reference for `servicio_publicar.py` and the `pipeline_agente.py` steps it runs.
+`CLAUDE.md` keeps only a summary and points here.
+
+
+`servicio_publicar.py` runs as a systemd user service
+(`systemd/publicar-albumes.service`) and publishes one album at a time. It asks
+before rendering: `buscar` picks the next album and screenshots its YouTube
+search, which goes as one message; then one question with the album cover
+(`portadas.elegir_portada`, the same image the render uses) and the buttons
+"✅ Renderizar y subir" / "🔞 Censurar" / "🗑 Eliminar (ya está publicado)" (Censurar: see
+below). Eliminar moves the
+album's folder to the trash (`eliminar` records it in the published registry first) and
+the service asks about the next one; nothing is rendered. The notice "🗑 Borré ..." carries
+"↩️ Deshacer" for 24 h (see the trash below); it does not hold back the next question. Renderizar y subir
+records the album in `aceptados` (`data/agente/servicio.json`), renders it, runs
+the checks, uploads it privately with no other question and deletes the folder →
+claim check → monetization → publish or schedule. If a check fails, nothing is
+uploaded: the service asks with the video screenshot and the Subir / Rechazar /
+Eliminar buttons, as it does for an album rendered before this flow. The next
+album's question goes out once the upload ends. An accepted album still in its
+source folder after a restart is rendered again without asking; one that is gone
+(moved to Error404) is dropped from `aceptados`. `/aleatorio`, written in the chat
+or picked from the bot's command menu (registered with `setMyCommands` at start),
+toggles random choice and answers "🔀 Aleatorio activado" or "Aleatorio
+desactivado"; while it is on, `buscar --aleatorio` picks at random among the three
+source folders, still moving registered albums aside. It starts off and the
+setting (`aleatorio`) survives restarts. `/crear_lista` (the menu does not take
+hyphens; typing `/crear-lista` also works) turns list mode on: each question then shows
+"➕ A la lista", "🔞 Censurar", "🗑 Eliminar (ya está publicado)" and "▶️ Renderizar la lista (N)".
+➕ saves the album in `lista` without rendering it and the next question comes right away
+(`buscar --excluir` skips the albums on the list). ▶️ moves the list into `aceptados`, so
+they are rendered, checked and uploaded one after another with no question, and turns list
+mode off. The album on screen does not join the list: it is asked again, as a normal
+question, when the list ends (`despues_de_lista`). A failed check of a list album asks as
+usual and the rest of the list goes on; a failed upload or a Reintentar render stops it.
+YouTube's daily upload limit only pauses it (see below).
+While an album uploads the GPU is idle, so the next accepted album (from the list, or one
+accepted after Censurar) is rendered meanwhile (`adelantar_render`, added on 2026-11-13: on
+2026-11-12 renders took 2-8 min and uploads 2-10 min, one after the other). It is checked and
+uploaded when that upload ends. Only one album is rendered ahead (the videos wait on the SSD),
+never during a cover analysis; after a failed upload it waits in `Renderizando/` until the
+question is answered, or until the upload that hit the daily limit goes through. The render and
+the upload then log in to DeathGrind at the same time; on 2026-11-13 a second login did not end
+the first session.
+With no albums left to add, one message comes with only ▶️. Writing `/crear_lista` again
+only says how many albums the list holds, and a "Renderizar y subir" question that was
+open comes back with the list buttons. Messages from anyone else, or any other
+text, are ignored. Right after the upload, `subir` sets the custom thumbnail
+(`thumbnails.set`, 50 quota units) to the frame from the middle of the video that `verificar`
+saved (it takes it again if it is missing); otherwise YouTube picks a frame of the intro. A
+thumbnail that fails never undoes the upload: the upload notice says why and gives the Studio
+link to set it by hand. Videos uploaded before this keep the intro: their frame and folder are
+gone. It needs `PUBLICAR_TELEGRAM_TOKEN` and
+`PUBLICAR_TELEGRAM_CHAT_ID` in `.env` (its own bot: Hermes keeps
+`@banar_precios_bot`). Open questions survive restarts in
+`data/agente/servicio.json`.
+
+When `subir` hits YouTube's daily upload limit (`limite_canal`), the service asks nothing,
+since every attempt would fail the same way. This was added on 2026-11-14: the limit came at
+12:51, after 102 uploads since 18:12 the day before. "¿Reintento?" was pressed seven times in
+five hours, and the upload went through only 24 h after the first of those uploads.
+- The service sends one notice: how many uploads the last 24 h hold, and when it retries.
+- The first retry comes when the oldest `subir` row of `ya_publicados.tsv` from the last 24 h
+  turns 24 h old, plus one minute (`MARGEN_LIMITE_S`). With no such row, it comes in one hour.
+- A retry that hits the limit again is retried every hour (`REINTENTO_LIMITE_S`), with no new
+  notice.
+- Meanwhile the service starts no check, render, upload or search for another album; a render
+  already running ends and its album waits. When the upload goes through, the list goes on.
+- The wait (`limite_canal` in `servicio.json`) survives restarts. Before each retry the
+  service reads `pendientes.json`: an album that went up before a power cut is not uploaded
+  twice.
+- If a "✅ Subir" pressed for another album during the wait hits the limit too, that album
+  gets one notice. It is offered again once the waiting album goes up.
+
+Albums come from `01_limpieza_de_impurezas`, then `Album/`, then `EP/`
+(`DIRS_ORIGEN_RENDER` in `config.py`), newest year first (`buscar` alternates this order with the
+most downloaded band: see "Queue order" below). The render moves
+each one to the SSD and the folder is deleted after publishing. When
+DeathGrind does not know the release type, an `[EP]` suffix in the folder
+name makes the title "Full EP".
+
+`data/agente/ya_publicados.tsv` is the registry of albums that are already
+published (`registro_publicados.py`). Each line holds a key, the name, the
+origin (`canal`, `eliminar` or `subir`), the video id and the date. `eliminar`
+records the album before moving the folder to the trash; `subir` records it after the
+upload got a video id. `sembrar_publicados` loads the channel titles and the
+albums the service already deleted or uploaded (not one that "↩️ Deshacer" put back after
+its last deletion: it reads the `servicio_restaurar_*.out` logs too), and it can run again without
+duplicating rows. The key is "band|album": no case, accents, signs, year, type
+tag or `__N` suffix. A censored title ("C**") matches any letter of the same
+length. `buscar` (and `renderizar` without `--carpeta`) moves every registered
+album it finds on its way to `Ya publicados/` (under `BASE_DIR`, with `__N` when
+the name is taken) and returns (or renders) the next one. A move that fails leaves
+that album in place, unrendered. With `--carpeta` the registry is not checked. The service lists by
+Telegram what was moved (up to 10 names and how many more) and, once per album,
+what could not be moved. It is a name match, not proof: a reissue with the same
+name is moved too, which is why nothing is deleted.
+
+`lista_negra_bandas.txt` (project root) is the band blacklist, added on 2026-11-18 after the
+channel got 3 copyright strikes: "no quiero volver a subir las mismas bandas que se contactaron
+conmigo o me enviaron strike". It is separate from `lista_negra_reclamantes.txt` (Content ID
+claimants). One band per line; blank lines and `#` lines are ignored.
+- `registro_publicados.clave_banda` normalizes a line like a folder name (no case, accents, signs,
+  year or type tag), so "Prophecy" matches "PROPHECY - Devastated by Mankind (2026) [EP]". The
+  whole band name has to match: "Prophecy of Doom" is not blocked by "Prophecy".
+- `buscar` (and `renderizar` without `--carpeta`) moves every album of a listed band it finds on
+  its way to `Lista negra/` (under `BASE_DIR`, with `__N` when the name is taken), under the same
+  `origenes` lock as the registry, and returns (or renders) the next one. An album that is also in
+  the registry goes to `Lista negra/`.
+- The moved names come back under `lista_negra_bandas` in the result, apart from `ya_publicados`.
+  A move that fails leaves that album in place, unrendered. With `--carpeta` the list is not
+  checked, as the registry is not.
+- The file is read on every call, so adding a band needs no restart. Nothing is deleted.
+- The service lists by Telegram what was moved ("⛔ Aparté N álbumes de bandas en la lista negra
+  (Lista negra/)", up to 10 names and how many more) and, once per album, what could not be moved.
+- It matches by band name only: a different band with the same name is blocked too, and that is
+  accepted. The notice is the way to see it; move the folder back by hand if it was a namesake.
+
+Genre block (added on 2026-12-02): `subir` never uploads an album whose genre contains "porn". On
+2026-12-02 the channel got its first Community Guidelines strike, under "Nudity and sexual content":
+"En YouTube, se prohíben los audios con contenido sexual explícito". The video was a porngrind album,
+"Lesbian Tribbing Squirt - Squirt Development Clinic Princesses", and the title the service built ended
+"• [Porngrind] ⟨FULL ALBUM⟩". A day earlier a warning had come for "69 Squad - Depravada Orgia De Sangre •
+[Goregrind/Porngrind]", and a previous channel was already terminated. The user approved blocking porngrind.
+- The words are in `PALABRAS_GENERO_BLOQUEADO` (`pipeline_agente.py`, `"porn"`), matched without case, so
+  Porngrind, Pornogrind, "Porn Grind" and "Goregrind/Porngrind" are all blocked. Only the genre list of the
+  metadata `procesar_carpeta` builds is read (DeathGrind, or the audio tags when DeathGrind has none), never
+  the band or the album name: a band called "Pornography" that plays death metal still uploads. An album
+  with no genre is not blocked.
+- The check sits in `subir` right after the metadata is built and before `videos.insert`; nothing is
+  uploaded and no thumbnail, pending row or registry row is written. `subir` returns `ok: false`,
+  `motivo = genero_bloqueado`, `album`, `genero` (as in the title, "Goregrind/Porngrind"), and `destino`
+  or, when the move failed, `error`.
+- Nothing is deleted. The folder is renamed to `Lista negra/` next to its root, on the same disk
+  (`apartar_album`): `/mnt/Render/Lista negra/` for `Renderizando/`, and `BASE_DIR/Lista negra/` (the
+  band blacklist's folder) for `upload_video/`. The trash is not used: it empties itself after 24 h and
+  records the album as already published. `Lista negra/` and `Error404/` of `BASE_DIR` are on the NTFS
+  drive, and moving the 4K video there from the SSD would be a copy.
+- The service sends one notice ("⛔ No subí ... el porngrind está bloqueado desde el strike del
+  2026-12-02. Moví la carpeta a ... y no la borré. Sigo con el próximo.") and asks nothing, since trying
+  again never changes the genre. If the move failed, the notice says so, and the album is added to
+  `rechazados` so it is not checked or offered again while it sits in `Renderizando/`.
+- The genre is only known at upload, so such an album is still rendered once. To skip the render of a
+  band, add it to `lista_negra_bandas.txt`. `3. subir_video_API.py`, run by hand, does not read this rule.
+
+Queue order: one album from the most downloaded band, one in today's order (added on 2026-12-03).
+`buscar`, outside random mode, alternates the album it offers. The user chose it on 2026-12-03,
+"Alternar (Recomendado)", whose option text read: "De cada dos discos que ofrece, uno es el de la
+banda más bajada en metal-tracker y el otro sigue el orden de hoy (el más nuevo). Así el canal
+compara cuál rinde más, y no se llena de bandas grandes, que son las que traen más reclamos." The
+albums still come from DeathGrind as always; metal-tracker only ranks the queue bands.
+- The popularity file is `RUTA_POPULARIDAD_BANDAS` (`config.py`), `data/senales/popularidad_bandas.json`,
+  written by `python -m senales metal-tracker bandas`: `{"actualizado": ISO, "bandas": {<clave_banda>:
+  {"banda", "descargas", "lanzamientos", "estilo", "consultada"}}}`, where the key is
+  `registro_publicados.clave_banda` (the same one the band blacklist uses). `buscar` reads it on every
+  call (`leer_popularidad_bandas`), like the blacklist, so a new file needs no restart. Only bands with
+  `descargas` greater than 0 count.
+- The popular order (`siguiente_sin_publicar(popular=True)`) puts first the albums of bands with
+  `descargas` > 0, the most downloaded band first. The sort is stable: within the same downloads, and
+  for every band without data, the order is today's (`01_limpieza_de_impurezas`, `Album/`, `EP/`, newest
+  year first). The skipped and set-aside albums work as always, in this order: one in the `--excluir`
+  list is skipped, one of a blacklisted band goes to `Lista negra/`, and one already in the registry goes
+  to `Ya publicados/`. A popular band's album that is set aside does not use up the turn: the next one in
+  the popular order is offered.
+- The turn lives in `data/agente/turno_cola.json` (`{"turno": "popular"}` or `"nuevo"`). A missing or
+  unreadable file means "popular". `buscar` runs in a new process each time, so the turn is always read
+  from the file: nothing stays in memory. Every time `buscar` returns an album it flips the turn and
+  saves it (temporary file and rename), all under the same `origenes` lock as the choice, so two
+  `buscar` at the same time never read the same turn. With no album to offer (`sin_albumes`) the turn is
+  not used up.
+- Each offered album adds a line to `data/agente/turnos_cola.tsv` (no header, tab separated): the date
+  in ISO with the time zone, the slot (`popular` or `nuevo`), the downloads of its band (0 if unknown)
+  and the album folder name. It exists to compare the views of each slot later. The slot is `popular`
+  only when it was the popular turn and the band of the chosen album has downloads; a popular turn that
+  found no known band (or the turn of today's order, even if its band is known) is `nuevo`. A turn or a
+  record that cannot be written does not stop the offer: `buscar` prints why and goes on.
+- The result of `buscar` gains `turno` (the slot above; it is absent in random mode) and
+  `descargas_metal_tracker` (the downloads of the band of the album, or `null`; always `null` in random
+  mode).
+- The question of an album with `turno` = `popular` shows one more line under its name, "🔥 Popular en
+  metal-tracker: 1.234 descargas" (a dot as the thousands separator; "1 descarga" for one). The
+  downloads are saved in the question (`descargas`, in `servicio.json`) and in `despues_de_lista`, so
+  the line survives a restart, the question that `/crear_lista` sends again and the one asked again
+  when the list ends. Every other question (today's order, random mode, no data) is the one of
+  always, byte for byte.
+- Unchanged: `/aleatorio` (`buscar --aleatorio` ignores the popularity, does not read or flip the turn
+  and records nothing) and `renderizar` without `--carpeta` (it picks the next album in today's order,
+  with no alternation and no record), and so does `renderizar --carpeta`. With no popularity file (or an
+  unreadable or malformed one) the order is today's and nothing fails; the turn still flips and the
+  records say `nuevo` with 0 downloads.
+
+`eliminar` never deletes: added on 2026-11-11, after two albums that were not on YouTube were
+deleted by a mistaken press (the drive is NTFS and had no trash). It renames the album into
+`Papelera/<date>-<id>/` next to its root, on the same disk (`BASE_DIR/Papelera` for the source
+folders and `upload_video/`, `/mnt/Render/Papelera` for `Renderizando/`), with an `origen.json`
+that says where it came from and when. "↩️ Deshacer" runs `restaurar --papelera <entry>`: it
+first removes from the registry only the row `eliminar` added (same name, origin `eliminar`; a
+`canal` or `subir` row stays), then renames the album back. It never overwrites a folder that is
+already in its place (`ya_existe`), and an entry already emptied answers `ya_no_esta`.
+`restaurar` and `buscar` share the `origenes` lock, so a `buscar` running at that moment never
+sees the album back with the old row (it would move it to `Ya publicados/`). The service runs
+`vaciar_papelera` once an hour (the first, one hour after it starts): entries older than 24 h
+(`PLAZO_PAPELERA_S`) are deleted, and their notices lose the Deshacer button. A trash that
+cannot be emptied is reported once. The same `restaurar` and `vaciar_papelera` also handle the
+trash of the user's own videos (see "Own videos" below).
+
+"🔞 Censurar" (added on 2026-11-13, after YouTube warned the channel about an explicit painted
+cover) moves the album to `BASE_DIR/Censura/` (`a_censura`, `DIR_CENSURA`) and the next question
+comes right away: the analysis runs apart and holds back nothing. `censurar --intento N` asks the
+local Qwen 3.6 (`MODELO_CENSURA`, ollama at `OLLAMA_HOST` or `localhost:11434`) two questions about
+each piece of the cover: where a penis, testicles, a vulva, an anus or a female nipple are, painted
+or drawn ones too; and where there is gore: exposed organs or entrails, severed body parts and
+corpses, painted, drawn or photographed (gore added on 2026-11-13: "tambien aplica para imagenes
+gore o cadaveres reales, no solo sexuales"). The two go apart because one question for both found
+fewer sexual zones on 2026-11-13. The question lists what was found in Spanish (`etiqueta_legible`:
+"pezón", "vísceras", "cadáver"...).
+- Blood, wounds and boxes labeled only "gore" are not covered or listed (`se_tapa`), even when an
+  earlier attempt saved them. Changed on 2026-12-04: on Implied - Life To Die the model boxed
+  "blood" over half the cover and every attempt came out all black, title and logo included. The
+  user: "yo solo quiero que censure esto", the naked, opened torso. `OLLAMA_HOST` is read as the ollama CLI reads it: with no scheme and no
+port it goes to port 11434.
+- Attempt 1 sends the whole cover, attempt 2 four overlapping 2×2 pieces (60 % of the side each),
+  attempt 3 and later nine 3×3 pieces plus the whole cover. NudeNet found nothing on the two
+  painted covers tried on 2026-11-13; Qwen found one of them only in the 2×2 pieces.
+- Each box grows by half its width and height on every side (`MARGEN_CENSURA`), but never more
+  than 8 % of the cover's short side (`MARGEN_CENSURA_TOPE`), so a tall box over a torso does not
+  reach the logo or the title. Each box is filled solid black on its own: never blur or pixelation,
+  which a classifier sees through. Boxes are no longer merged into the rectangle around them (two
+  boxes in a diagonal covered everything in between); boxes that touch still leave no gap, and they
+  count as one zone in the message. A new attempt adds its boxes to the earlier ones, so the
+  censorship only grows.
+- The candidate and its boxes live in `data/agente/censura/`: nothing changes inside the album
+  folder until Aceptar. An analysis stops after 25 min (`PRESUPUESTO_ANALISIS_S`).
+- A piece where either reply cannot be read does not drop the other boxes, but it is counted:
+  `censurar` returns `pedazos` and `sin_leer`, and if no reply can be read the attempt fails. A
+  reply with items but no usable box counts as unreadable, not as "nothing to cover"; a bare
+  object (no list around it) counts as one box. A reply whose JSON is cut off, has a stray comma
+  or is followed by a second value is unreadable too: no box is taken from inside it.
+
+When it ends, the original comes as a photo and then the censored one, with "✅ Aceptar",
+"🔁 Volver a analizar" (the next attempt) and "🗑 Eliminar". With nothing found, the question
+says so and Aceptar keeps the cover as it is. With pieces that could not be read, the question adds
+"⚠️ N de M pedazos no se pudieron leer: puede quedar algo sin tapar", and with nothing found it says
+"no encontré nada que tapar en lo que pude leer" instead. A failed analysis asks with the reason,
+and there "🔁 Volver a analizar" repeats the same attempt. When an earlier attempt of that album
+did succeed, and when Aceptar itself fails (a folder with that name in the origin, a rename that
+fails), the question also carries "✅ Aceptar" (`censura_reintentar`): it applies the last
+censorship sent, without running the model again. Aceptar (`aceptar_censura`) writes the censored
+cover as `cover.png`, so `elegir_portada` picks it for the render, the background and the
+thumbnail; the old cover goes to `originales/` under `data/agente/censura/` and is never deleted.
+`aplicada.json` keeps the sha256 of the candidate it applied: a second Aceptar after a failed move
+does not apply that one again, but it does apply a newer candidate from a later analysis, and the
+list of saved originals keeps growing.
+The album then goes back to the folder it came from and joins `aceptados`, as with "Renderizar y
+subir", or `lista` if list mode is on at that moment. Eliminar sends it to the trash, and
+"↩️ Deshacer" puts it back where it was before Censurar, so it is asked again. None of these
+questions holds back the queue, and the steps (`censura` in `servicio.json`) are taken up again
+after a restart. If the restart comes after `eliminar` moved the album but before the service read
+the result, the service finds its trash entry (`entrada_de_papelera`) and still sends the notice
+with "↩️ Deshacer".
+
+The model takes about 17 GB of VRAM (an ollama model made a render fail on 2026-11-03), so an
+analysis and a render never run together: `renderizar` returns `analisis_en_curso` and `censurar`
+returns `render_en_curso`. The service runs one analysis at a time, never while another session's
+`censurar` runs (`analisis_en_curso`), and waits only for the render in progress, not for the whole
+list; the next render waits for the analysis. The model is
+unloaded after each analysis, and if it stays loaded the service says so.
+
+The country-video narration (`video_pais_tts.py`, VoxCPM2, about 8 GB of VRAM) holds the GPU too.
+While it runs, `renderizar` and `censurar` return `narracion_en_curso`, and the service starts
+neither: an accepted album renders, and a queued analysis runs, when the narration ends. Neither
+result sends a Telegram notice. `video_pais.narrar` already refused to start during a render or an
+analysis. Added on 2026-12-03, before re-narrating six country videos in seven languages (about
+14 hours of GPU): the service did not know the voice model existed.
+
+```bash
+journalctl --user -u publicar-albumes -f         # what the service is doing
+systemctl --user restart publicar-albumes        # after changing the code
+```
+
+Each step is a `pipeline_agente.py` subcommand that prints one JSON line;
+logs, screenshots and state go to `data/agente/` (gitignored). A video id that starts with "-"
+(YouTube gives some) goes as `--video-id=<id>`: written apart, argparse reads it as another
+option and the step ends with "expected one argument". The service does it by itself.
+
+```bash
+env/bin/python pipeline_agente.py buscar [--aleatorio] [--excluir NAME]...  # next album (or a random one) (cola, Album/, EP/), skipping the excluded ones, without rendering: its folder, cover and YouTube search screenshot; already published ones → Ya publicados/, blacklisted bands → Lista negra/; outside `--aleatorio` it alternates the most downloaded band and today's order (see "Queue order"): the JSON adds `turno` (`popular` or `nuevo`; absent with `--aleatorio`) and `descargas_metal_tracker` (int, or null)
+env/bin/python pipeline_agente.py renderizar             # next album (cola, Album/, EP/) → Renderizando/; already published ones → Ya publicados/, blacklisted bands → Lista negra/
+env/bin/python pipeline_agente.py verificar --carpeta "<dir>"  # audio/duration/4K checks, screenshot + YouTube search screenshot
+env/bin/python pipeline_agente.py subir --carpeta "<dir>"      # private upload, mid-video frame as thumbnail, then deletes the album folder; a porngrind genre uploads nothing and moves the folder to Lista negra/ (genero_bloqueado)
+env/bin/python pipeline_agente.py eliminar --carpeta "<dir>"   # moves the album folder to the trash of its disk without uploading (already published); a direct child of Renderizando/, upload_video/ or a source folder
+env/bin/python pipeline_agente.py restaurar --papelera "<entry>"  # puts back an album that eliminar moved to the trash and removes its eliminar row from the registry
+env/bin/python pipeline_agente.py vaciar_papelera  # deletes the trash entries older than 24 h, albums and own videos (the service runs it every hour)
+env/bin/python pipeline_agente.py siguiente_original [--excluir FILE]...  # the next own video to offer (finished lyric video or old "(Letra)" file), skipping the discarded and the already uploaded; or sin_originales
+env/bin/python pipeline_agente.py subir_original --archivo FILE  # private upload of an offered own video + pending row for programar; the file stays where it is
+env/bin/python pipeline_agente.py papelera_original --archivo FILE  # moves an own video that YouTube already processed to the trash of its disk (24 h, ↩️ Deshacer)
+env/bin/python pipeline_agente.py a_censura --carpeta "<dir>"  # 🔞 Censurar: moves the album (a direct child of a source folder) to Censura/
+env/bin/python pipeline_agente.py censurar --carpeta "<Censura/dir>" --intento N  # asks the local Qwen what to cover and writes the censored candidate outside the album (never during a render)
+env/bin/python pipeline_agente.py aceptar_censura --carpeta "<Censura/dir>"  # makes the candidate the album cover, keeps the original and moves the album back to where it was
+env/bin/python pipeline_agente.py programar --video-id ID --esperar  # claim check → monetization on (if ACTIVAR_MONETIZACION) → public now / first free moment, or +2 years if claimed
+env/bin/python pipeline_agente.py eliminar_video --video-id ID [--retirado]  # deletes the video from YouTube (irreversible; the service only runs it from a Telegram button); --retirado skips the existence check for a video YouTube removed as a copy
+env/bin/python pipeline_agente.py impugnar --video-id ID [--sin-enviar]  # disputes every claim of the video in Studio (a legal statement in the user's name); --sin-enviar fills the first form and closes it without sending
+env/bin/python pipeline_agente.py impugnar_con_ventana --video-id ID [--video-id ID]... [--sin-enviar]  # the same for several videos, in one visible Brave window that waits for the user to pass "Verifica que eres tú"
+env/bin/python pipeline_agente.py apelar [--sin-enviar] [--limite N]  # appeals age restrictions and limited ads in Hebrew (in the user's name); --sin-enviar fills one form of each kind and closes it
+env/bin/python pipeline_agente.py seguir_impugnaciones  # reads /claims of the disputed videos and reports what changed (read-only)
+env/bin/python pipeline_agente.py mapear_canal  # reads /claims of every video parked by a claim and sorts them; lists the private videos with no date (read-only)
+env/bin/python pipeline_agente.py estado [--esperar-render]  # unscheduled uploads, rendered albums awaiting approval, render running
+env/bin/python pipeline_agente.py sembrar_publicados  # loads the channel titles (1 quota unit per 50 videos) and the albums the service deleted or uploaded into the published registry
+```
+
+Scheduling: the videos stay at least one hour apart. An unclaimed video is
+made public right away when no other video was published or is scheduled
+less than one hour from now (published times come from the newest page of the
+channel's uploads, scheduled ones from the API and `programados.jsonl`);
+otherwise it is scheduled for the earliest moment that keeps one hour from
+every published or scheduled video. Claimed videos go two years ahead, on the
+first free hour, and monetization is not attempted for them.
+`programar --reclamo no` keeps the date it already gave the video as an unclaimed one
+(`fecha_ya_programada`) and says "ya estaba programado para ..., no lo muevo".
+- That date is still in the future, and the video's last `programados.jsonl` row has no claim and
+  the same date YouTube has. On 2026-11-14 that held for 38 of the 39 parked videos; the other one
+  had been moved since.
+- This was added on 2026-11-14: `mapear_canal` and `seguir_impugnaciones` freed the same video,
+  and the second run moved it from 11-14 13:00 to 11-16 21:00, because its own date counted as
+  taken.
+- A video parked by a claim is not kept, even when its date is less than a year away: its last row
+  has the claim. It still goes into the queue.
+- Monetization is still attempted, since the run that set the date may have failed at it.
+- The date is read again inside the `programar` lock, so a run that waited for the lock does not
+  move a date another run has just set.
+
+No unclaimed video goes public before `NO_PUBLICAR_ANTES` (`config.py`, a date at local
+midnight; currently `None`, so there is no embargo).
+- Until that day `programar` schedules the video, private, for the first moment from that
+  midnight that keeps one hour from every other video. The upload notice then says
+  "programado para ...".
+- This holds for every path through `programar`: a new upload, a video freed from its claim, and
+  "▶️ Programar" on a private video with no date.
+- This was added on 2026-11-16 ("2027-01-06"), after the channel got a nudity strike and a
+  copyright strike on the same day. It was removed on 2026-11-30, when the service moved to a new
+  channel (see "Channel" below).
+- Once the day has passed it changes nothing, and `None` removes it.
+- `3. subir_video_API.py`, run by hand, does not read it.
+
+Channel. Since 2026-11-30 the service publishes to `UCq7P63C7hEXTbBajaE99Y1Q`
+(@DanielBanariba-c8t), on a different Google account. YouTube suspended the previous
+"Daniel Banariba" channel: every token got 403 `authenticatedUserAccountSuspended`.
+- The new channel is also named "Daniel Banariba", so check any new token with
+  `channels.list(mine=True)` against that id, never against the name.
+- Studio uses the Brave profile "Profile 1", which is signed in to the new account. `.env`
+  carries `PLAYWRIGHT_PROFILE_NAME=Profile 1`, with no quotes: `cargar_env` does not strip them.
+- Signing out of that profile breaks every Studio step.
+- `token_upload_1` and `token_upload_2` cannot be authorized with the new account. Their Google
+  Cloud projects are in testing mode, which blocks any account that is not a test user
+  (Error 403 `access_denied`) and expires tokens after 7 days. The other 3 upload and 5
+  playlist credentials are enough.
+- The old channel's state, which describes videos and playlists that no longer exist, is in
+  `data/agente/canal_suspendido_2026-11-30/`:
+  - `programados.jsonl`, `impugnaciones.json`, `apelaciones.json` and `mapeo_canal.json`;
+  - `pendientes.json`, with 5 videos the old channel uploaded that were still waiting to be
+    scheduled. Left in place, `programar` relaunched them on every start and sent one ❌ each:
+    the API no longer finds them, and Studio does not report them as gone;
+  - the playlist cache and checkpoint;
+  - a copy of `servicio.json` taken before its 35 video questions were removed.
+- The old tokens are in `credentials/canal_suspendido_2026-11-30/`.
+- `rechazados` was kept. The rest of the old channel's state was moved out the same day:
+  - The registry rows with origin `canal` and `subir` (2527) were removed. They named videos of
+    the closed channel, and `buscar` kept moving those albums to `Ya publicados/` (Mutilated By
+    Zombies was the first notice). The full registry is backed up in the folder above.
+  - The 451 `eliminar` rows stay: they are the user's own "🗑 Eliminar (ya está publicado)".
+  - The 25 albums in `Ya publicados/` no longer matched any row and went back to `Album/`.
+  - `subidos` in `servicio.json` now only holds uploads to the new channel. With the 522 old
+    names, `sembrar_publicados` (which reads that list) would have written them back as `subir`
+    rows.
+
+Own videos (added 2026-12-01). Besides albums, the service asks by Telegram whether to upload a
+video the user made himself, to empty the hard drive little by little. Asked on 2026-11-30 "tambien
+que me salga como pregunta si quiero subir algunos de los videos originales miso, osea los videos
+liricos, y el video de los conciertos en vivo para ir vaciando poco a poco el disco duro".
+- Which files are offered (`candidatos_originales`, roots in `config.py`: `DIR_LYRIC_VIDEOS`,
+  `DIR_LETRAS_VIEJAS`):
+  - A finished lyric video: for each folder `~/lyric-videos/songs/<slug>/`, only the file
+    `out/<slug>.mp4`. Drafts, `.whatsapp`, `.v1…`, `pre-…` copies and `out/reels/` are never
+    offered. Title = first non-empty line of `<slug>/work/youtube-description.txt`; description =
+    the rest, without the blank lines at its start. A song with no video, no such file or no text in
+    it is not offered (nothing is uploaded with an invented title).
+  - An old lyric video: each `* (Letra).mp4` directly inside `~/Downloads/DIsco Duro de 500GB/Daniel
+    Banariba/`. Title = the file name without `.mp4`; description empty.
+  - Concerts are never offered, and neither is any other folder. On the arsenal-media concerts the
+    user said "Aleja eso, eso no tiene nada que ver con el canal"; the commercial concerts
+    (`Videos/Conciertos`: AC/DC, Metallica…) are out too. `subir_original` uploads only a file that
+    `candidatos_originales` lists, so a path put by hand in `--archivo` cannot send one.
+  - Title and description follow the channel rule of `3. subir_video_API.py`: `<` and `>` become
+    `‹` and `›` (YouTube rejects them), the title has at most 100 characters and the description
+    at most 5000 bytes.
+- The question (type `original`) shows the title, the file, its size and the start of the
+  description, with "⬆️ Subir" and "🚫 No subir". It is asked one at a time: no other question is
+  asked while one is open or one of these videos is being uploaded. It does not hold back the album
+  flow (it is not in `PREGUNTAS_QUE_FRENAN`) and an album question and an own-video question can be
+  open together. With nothing to offer (or no root folder present) the service looks again after an
+  hour (`INTERVALO_ORIGINALES_S`).
+- "🚫 No subir" is saved in `originales_descartados` (`servicio.json`) and passed back to
+  `siguiente_original --excluir=...` on every search, also after a restart: it is never asked again.
+- "⬆️ Subir" (`original` in `servicio.json`: file, title, `paso`, video id):
+  1. `subir_original` uploads it private and writes the pending row (`pendientes.json`, no album) and
+     `data/agente/originales_subidos.json` (file → video id, title, time). It does not touch the
+     published registry (`ya_publicados.tsv`): its names are not album names, and `buscar` must not
+     compare them. A file in `originales_subidos.json` is never offered again, not even one that
+     "↩️ Deshacer" put back.
+  2. The usual `programar --video-id ID --esperar` (processing wait, claim check, monetization,
+     publish or schedule). Its claim, copy and dispute questions work as for an album.
+  3. When `programar` ends well, YouTube has processed the video and `papelera_original` moves only
+     that file to `Papelera/` next to its root (`~/lyric-videos/Papelera`, `.../DIsco Duro de
+     500GB/Papelera`: the same disk, so it is a rename). The song's other files stay. The notice
+     "🗑 Pasé … a la papelera" carries "↩️ Deshacer".
+  4. `papelera_original` refuses a file that is not in `originales_subidos.json`, and a file whose
+     size or modification time differs from the upload's (`archivo_cambiado`: a new render made
+     while `programar` waited is not the copy on YouTube). If `programar` ends without a published
+     video (`fallo`, `no_existe`, `copia_retirada`, `inexistente`, `no_es_privado`), the file stays
+     in place and the service says so. After `inexistente` or `fallo` YouTube has no usable copy, so
+     the row gets `"reofrecer": true` and the file is offered again; its `subido_en` still counts for
+     the daily limit. `no_existe` without an answer from Studio is not proof, so it is not offered
+     again. An unreadable `originales_subidos.json` makes the three steps answer
+     `registro_ilegible` (nothing is offered, uploaded or moved) and the limit counts albums only. Once the service restarts it
+     takes the video up where it was: `subir_original` again (it returns the same video id if the
+     upload had finished), `programar` from `pendientes.json`, or the trash move; if `programar`
+     finished while the service was down it checks `programados.jsonl`, and with no trace of the video it
+     leaves the file in place.
+  5. A failed upload (no credentials, no network) is reported and the video is asked again 30 min
+     later; it is not discarded.
+- The trash decision, "Papelera 24 h (Recomendado)": "Pasa a una Papelera y se borra a las 24 h,
+  con botón Deshacer en Telegram. Lo que queda es la copia de YouTube, que está recomprimida: se
+  pierde la calidad del archivo original." Entries have an `origen.json` with `tipo`
+  `video_propio`: `restaurar` puts the file back without touching the album registry (only to a
+  place under the own-video roots, never over an existing file), and `vaciar_papelera` deletes the
+  entry after `PLAZO_PAPELERA_S` (24 h), the same hourly run as for albums.
+- These trash folders sit next to the user's own folders. There `vaciar_papelera` deletes only
+  the entries whose `origen.json` carries `"tipo": "video_propio"`, never another folder the
+  user keeps in a `Papelera/`. Added on 2026-12-01: the first version emptied every entry older
+  than 24 h there, as it does in the album trash; the independent review caught it before the
+  first run, when neither folder existed.
+- Daily upload limit: an own upload is written in `originales_subidos.json` with its time, and
+  `subidas_recientes` counts it with the album uploads, so the retry time after `limite_canal` is
+  computed from the oldest upload of the last 24 h of both kinds. No own upload starts while an
+  album or an own upload waits for the limit. If an own upload hits the limit, the service reports
+  it once, keeps the wait in `limite_canal` (with `original: true` and the file) and retries
+  `subir_original` (not `subir`) at the same times as for an album; meanwhile no album is uploaded
+  either.
+
+Studio (claim check and monetization) runs Brave headless with a copy of the
+signed-in profile (`.runtime_browser_profiles/agente`). It must launch without
+Playwright's `--password-store=basic` / `--use-mock-keychain` flags (so Brave
+can read the cookies from KWallet) and with a normal Chrome user agent; see
+`abrir_contexto_studio`. The account has several channels, and YouTube sometimes
+opens "Selecciona un canal" (`www.youtube.com/signin_prompt`) instead of Studio:
+`pagina_de_studio` opens Studio first and, when that question shows, clicks the
+exact, visible "Daniel Banariba" (`CANAL_DE_STUDIO`; "Daniel Banariba Drummer" is
+another channel). If it is not listed, the step fails with `canal_no_disponible`.
+Claim detection reads `/video/<id>/claims`; an unclear
+page returns `reclamo_desconocido` and the service asks the user instead of
+guessing, and a missing session returns `sin_sesion_en_studio`. The one exception
+is `detalle = error_navegador` (the browser failed, so the page was never read):
+the service counts it like any other `programar` failure (`fallos_programar`), says
+"No pude revisar los reclamos de ... (falló el navegador). Reintento en 30 min." and
+runs the same command again, and asks the question only after `INTENTOS_PROGRAMAR` (3)
+failures in a row; that video's count then starts again, as it does after a success.
+
+The claim rows carry no claimant name. `extract_claimants_from_video`
+(`11. apelacion.py`) waits up to 30 s for the "Ver detalles" buttons, opens each
+one (up to 20 claims), waits for the visible "Reclamantes" header and reads the
+block under it. Studio keeps every closed dialog in the DOM, hidden, and appends a
+new one per click, so only the visible header counts; a navigation during the wait
+(`/copyright` redirects to `/claims`) is treated as "not ready yet". It is read-only (it never clicks "Tomar medidas") and
+a browser error leaves that claim out instead of stopping the scheduling.
+
+`lista_negra_reclamantes.txt` (project root, one label per line, `#` lines are
+ignored) is the claimant blacklist. For a claimed video, `programar` checks each
+claimant line against it, case-insensitively and by containment ("umg" matches
+"Believe Music, UMG"), and returns the matches in `reclamantes_en_lista_negra`.
+The match never changes the schedule: the video still goes two years ahead. A
+missing or unreadable file means no matches.
+
+When `programar` returns matches, the service sends one Telegram question for
+that video with its title, the matching claimants, the `/video/<id>/claims` link
+and the Studio screenshot (`captura_studio`). "Conservar" only closes the
+question. "🗑️ Eliminar video" runs `pipeline_agente.py eliminar_video`, which
+checks the video exists, calls `videos.delete` through `ejecutar_api` and prints
+one JSON line; the service reports the result. A video that is already gone
+(`no_existe`) is reported as already deleted, not as a failure. Deleting cannot be undone, so
+nothing deletes a video without that button press. The question is persisted in
+`data/agente/servicio.json` like the others, so it survives restarts.
+
+YouTube sometimes removes a fresh upload because it is a copy of another video that was
+taken down for copyright (seen on 2026-11-04: the band itself had filed the takedown). The
+API then does not list the video, not even to its owner, so `programar` sees `no_existe`.
+Only then it reads Studio, inside the `programar` lock (`leer_retiro_en_studio`): it opens
+`/video/<id>/edit` and clicks only the "Retirado" notice and the "Revisar problemas" button
+of its tooltip. That tooltip says "...es un duplicado de otro que se ha retirado...". The dialog
+says who filed the takedown ("De:"), for which content, and when. Anything else, or a page that
+cannot be read, keeps the old `no_existe` notice. Once the tooltip has confirmed the copy, a
+screenshot that fails (browser or disk error) does not lose it: the result is still
+`copia_retirada`, with `captura_studio` None, and the question goes without the photo. For a copy, `programar` returns
+`motivo = copia_retirada`, removes the video from `pendientes.json` (it can never be published)
+and adds its album to the published registry if it is not there yet. `album_registrado` says
+whether there was an album to add: a video with no entry in `pendientes.json` (one released from
+a claim) has none. The service sends one
+Telegram question with only "🗑️ Eliminar video": "No se puede publicar porque es copia de
+otro video que YouTube retiró por derechos de autor", the title, those lines, the Studio link and
+the screenshot. Only when `album_registrado` is true does it add that the album is in the
+registry and is not rendered or uploaded again. The button runs `eliminar_video --retirado`,
+which calls `videos.delete` without
+the `videos.list` check (it would always answer `no_existe`). The question keeps the title and
+the notice that the video was deleted names it, because `--retirado` returns the id as title (a
+question saved before this keeps the id). If YouTube refuses, the failure
+notice gives the Studio link to delete it by hand. A 404 from `videos.delete` returns
+`motivo = no_encontrado`: the notice says YouTube does not find the video (it may have been
+deleted already) and gives the Studio link, instead of "Sigue en YouTube", which any other API
+error keeps.
+
+A video that is not in the channel at all (deleted) is neither a copy nor something to wait for.
+Studio then shows only "Vaya, se ha producido un error." instead of the video, as it does for a
+made-up id. This was added on 2026-11-15: Mithras (lrDI8fXgEjY) and Chaos Inception (byiO8xdI_IQ)
+were gone, and their "rechazó o perdió" notice came back on every restart, 38 times for one of them.
+- That page is Studio's generic error page, which a passing failure also shows. So it counts only
+  when `leer_retiro_en_studio` sees it on two loads of `/video/<id>/edit` in a row. On a load where
+  the "Retirado" notice and the error text show together, the notice wins. Only then `programar`
+  returns `motivo = inexistente`, and the video leaves `pendientes.json`, so a restart does not
+  launch it again.
+- The album is not added to the registry, since the video is not on YouTube.
+- The service sends one notice ("🗑 YouTube ya no tiene ...") and never retries.
+- A page that cannot be read keeps the old `no_existe` notice, and the video stays pending.
+- If such a video did exist after all, `/mapear_canal` lists it among the private videos with no
+  date.
+- Studio took 22 to 42 s to load `/video/<id>/edit` that night, so the read waits up to 90 s for
+  it (`ESPERA_PAGINA_STUDIO_MS`) instead of the default 30 s.
+
+A claimed video with no blacklist match gets a different Telegram question: its
+title, the claimants, the `/claims` link, the Studio screenshot and a note that
+the dispute goes out with the reason "Licencia" and the configured text and
+signature. "⚖️ Impugnar" runs `pipeline_agente.py impugnar --video-id <id>` and the
+service reports "Impugné N de M reclamos" with the failures and the `/claims`
+link; "Conservar" only closes the question; "🗑️ Eliminar video" runs
+`pipeline_agente.py eliminar_video`, as in the blacklist question. Nothing is disputed or
+deleted without that press, and a blacklisted video keeps only the delete question.
+
+Nothing appeals a claim. The user's decision is: dispute yes, appeal never. Appealing a rejected
+dispute risks a copyright strike, and the user has had bad experiences with it.
+- After "Tomar medidas", `impugnar` goes on only when the menu offers an option named "Impugnar"
+  (`P_DISPUTE_MENU_OPTION` in `10. inpunar_video.py`). An "Apelar" option never matches, so that
+  claim fails without anything being sent.
+- The dispute form itself says "puedes apelar la decisión" (seen in `data/impugnar_evidencia/`).
+  So a text check for "apel" would also stop real disputes.
+- The service asks "Conservar" or "🗑️ Eliminar video" about a rejected dispute
+  (`impugnacion_rechazada`).
+- The scheduling notice of a claimed video says "programado para ..., hasta que se resuelva el
+  reclamo".
+- On 2026-11-10, PR #63 removed disputing after a misreading of "ya tuve malas experiencia con
+  apelar". It came back on 2026-11-11.
+
+The daily `apelar` step is a separate thing: it appeals age restrictions and limited ads, not
+claims.
+
+When a dispute fails with `verificacion_de_identidad`, the notice carries "🖥 Impugnar con
+ventana" and how to use it (be at the PC, pass the verification in the window, touch nothing
+else). The press runs `impugnar_con_ventana` for that video, and the service reports the
+result in one message. If the verification was not passed in time, the report offers the window
+again for what was left. A window run that ends with no result (`sin_respuesta`) may have
+sent something, so the notice lists the `/claims` links to check and offers nothing.
+`seguir_impugnaciones` also reads the `servicio_impugnar_con_ventana_*.out` logs. The notice of
+a single dispute that asks for the verification keeps the step's `Log:` line, like the other
+failure notices. The press drops the videos that are already in the running «Impugnar todos»
+batch or in another running window (if none is left, one line says they are already being
+disputed and no window opens). The window's videos stay in `ventanas_en_curso`
+(`data/agente/servicio.json`) until it ends. If the service restarts meanwhile, the window died
+with it: the service sends one notice with each video's `/claims` link and does not launch it
+again, since it may have sent a dispute.
+
+Disputing (`impugnar`) reuses the recipe of `10. inpunar_video.py`: for each claim
+whose "Tomar medidas" is visible and enabled it opens the form, picks "Licencia",
+ticks the permission and the three declarations, fills `mensaje` and `firma`, and
+presses "Enviar". It opens `/claims` directly (Studio redirects `/copyright` there from the browser, and
+an `evaluate` caught in that navigation fails with "Execution context was destroyed";
+the count also retries when that still happens). It runs inside the `programar` lock (same Studio profile copy)
+and never waits for a 2FA (the service is headless): a verification page (also the
+small "Verifica que eres tú" dialog Studio stacks over the form a few seconds after it opens:
+it is looked for in the whole page, and for `VERIFY_DIALOG_DELAY_S` (6 s) more once the form
+shows), a missing form or any unexpected page fails that claim without sending and dumps evidence to
+`data/impugnar_evidencia/`. It never disputes more claims than there were
+disputable claims at the start. A dispute counts as done only when `/claims`,
+reloaded, shows exactly one enabled "Tomar medidas" fewer. Studio sometimes leaves
+the form open after "Enviar" (`form_persistente`), with no error, and registers
+nothing. Only in that case, and only when `/claims` still shows the same count, the
+step waits `PAUSA_REINTENTO_IMPUGNAR_S` (30 s) and looks again: one fewer counts as
+done (Studio was just slow), and the claim is sent once more only if both the
+disputable count and the number of claim rows are unchanged (a new claim would
+otherwise be disputed in its place). With the retry form ready, it checks `/claims`
+once more and does not press "Enviar" if anything changed (that tab may have opened
+the next claim). A form that closed is never resent. If the retry
+is not registered either, the list cannot be read (no proof that nothing went out)
+or the count is anything else, the claim is `no_confirmado` and the run stops. Any
+failure stops the run, and the
+JSON reports `reclamos`, `impugnados`, `fallos` and a `captura` of `/claims`. A
+video with no disputable claims returns `motivo = sin_reclamos_impugnables`.
+
+`seguir_impugnaciones` follows the disputes once a day; the service launches it right after
+`apelar`, unless `apelar` failed with `sin_sesion_en_studio` (the follow-up would fail the same
+way and repeat the notice). It takes the videos from the `servicio_impugnar_*.out` logs with at least one claim
+disputed, opens their `/claims` and only reads it (it never presses anything). Each claim is
+a `ytcr-video-content-list-row`: its name is the song and the artist, and its status is the
+text of `#impact-container` without its buttons. The first read of a video is the baseline,
+kept in `data/agente/impugnaciones.json`. After that, a status that changed (the day count
+of "Caduca dentro de N días" does not count, nor does "1 día" instead of "N días") or a claim
+that is no longer listed is a change: it is written there and reported once in one Telegram message, with the old and new text and
+the `/claims` link. A page with neither the list nor Studio's "no claims" notice, or with
+rows that do not match the "Ver detalles" buttons, is a failure and changes nothing. The list
+draws in parts and Studio may show the "no claims" notice for a moment first, so a read
+with a claim missing, or with none, counts only when a re-read of the same page
+`PAUSA_RELECTURA_RECLAMOS_S` (10 s) later sees the same, and 30 s later when the list is empty
+(an empty list frees the video, and the service then publishes it by itself); two re-reads that
+keep changing are a failure. A video with no claim "en proceso" is no longer followed, unless
+the service disputes another of its claims later (a `servicio_impugnar_*.out` log written after
+its last read): then it is followed again. The run holds the `programar` lock, looks
+first at the videos checked longest ago and stops after 30 min (`TIEMPO_MAXIMO_SEGUIMIENTO_S`).
+A video whose read fails (a browser error, or a `/claims` that cannot be read) gets its check
+time updated, so it goes to the end of the next run and does not hold back the rest; if the
+browser or the session is not available, which fails every video, none is marked.
+
+When a video stops being followed, the run reports it once. If `/claims` shows no claims, it
+goes in `liberados` and the service runs `programar --video-id <id> --reclamo no` without
+asking: monetization on and published now or at the first free moment, like an unclaimed
+video (the title comes from `programados.jsonl`, since the video is no longer pending). If
+it still has a claim (the dispute was rejected, or another claim remains), it goes in
+`rechazados` with each claim's status and a `/claims` screenshot, and the service asks
+"Conservar" or "🗑️ Eliminar video"; Eliminar runs `eliminar_video` with its usual check. The
+screenshot is taken before the video is saved as finished: if it fails with a disk or browser
+error, the video is not closed and its question comes in the next run.
+
+`/mapear_canal` (also written `/mapear-canal`; in the bot's menu) runs `mapear_canal` once.
+The step takes the parked videos from the API: the private ones scheduled more than a year
+ahead among the last `ESCANEO_PROGRAMADOS` uploads (claimed videos go two years ahead, whoever
+scheduled them). It reads each `/claims` under the `programar` lock and presses nothing.
+- No claims, in two reads 30 s apart: the video goes in `liberados`, and the service runs
+  `programar --reclamo no` (unless one is already running for that video).
+- An enabled "Tomar medidas": the step reads the claimants. If they cannot be read, the video
+  goes in `fallos`: without them the blacklist cannot be checked. A blacklist match goes in
+  `lista_negra`, and the service asks the usual blacklist question unless one is already open
+  for that video. Anything else goes in `sin_impugnar`.
+- Claims, none disputable: `en_proceso`. A page that cannot be read: `fallos`. A browser error
+  stops the run, and the video being read goes to the end of the next run (if the browser did
+  not even open, nothing was read and no video is marked).
+
+The run stops after 30 min (`TIEMPO_MAXIMO_MAPEO_S`); the rest comes back in `sin_revisar`.
+`data/agente/mapeo_canal.json` keeps when each video was last read, so the next run starts
+with the others. The service then sends one message: the counts, the videos that could not
+be read, and every video left to dispute with its claimants and `/claims` link. If anything
+is left to dispute, the message carries one button, "⚖️ Impugnar todos (N)". A message longer
+than Telegram's 4096 characters is split, and the button goes on the last part.
+
+Nothing is disputed without that press. The press stores the batch in `lote_impugnar`
+(`data/agente/servicio.json`) and runs `impugnar` for one video at a time. A second press
+adds to the running batch the videos that are not in it yet. At the end the service sends one
+report: claims disputed per video, and failures with their `/claims` link. A
+`verificacion_de_identidad`, `sin_sesion_en_studio` or `canal_no_disponible` stops the batch,
+since the rest would fail the same way, and the report lists what was left. When it was
+the verification, the report carries "🖥 Impugnar con ventana" for the video that asked and
+the ones left: one window, one verification. After a restart,
+the video in progress is not run again: it may have sent a dispute that Studio does not show
+yet. The report marks it as interrupted, with its `/claims` link, and the batch goes on.
+
+`mapear_canal` also returns `privados_sin_programar`: the private videos with no
+`status.publishAt` among ALL the channel's uploads (not only the last `ESCANEO_PROGRAMADOS`)
+whose id is not in `pendientes.json`, as `[{"video_id", "titulo", "subido"}]` (`subido` is
+`snippet.publishedAt`). Such a video is never published and nothing waits for it. It comes from
+the API only (`privados_sin_fecha`): Studio is never opened for these videos, and the parked-video
+scan does not change. Reading every upload costs about 2 quota units per 50 uploads (one
+`playlistItems.list` page and one `videos.list`), so a channel of 1,000 uploads spends about 40
+units per run, on top of the parked-video scan. The list is in the result whenever `aparcados`
+is, also when no video is parked (Studio is then not opened) or when Studio fails. This search
+runs after the parked-video scan and on its own (each page and each `videos.list` through
+`ejecutar_api`): if it fails, the parked videos are still reviewed, the list comes empty with
+`motivo_privados`, and the summary says "❌ No pude buscar los privados sin fecha (...)". The service
+adds one line to the summary, "🔒 Privados sin fecha de publicación (te pregunto aparte por cada
+uno): N", and then one question per video (kind `privado_sin_programar`): title, upload date,
+`/video/<id>/edit` link, "▶️ Programar", "Conservar" and, on its own row, "🗑️ Eliminar video". A
+video that already has an open question of that kind, or whose `programar` is running, is not
+asked again. "▶️ Programar" runs
+`programar --video-id ID --esperar`, the command an upload gets (60-minute margin, claim check,
+monetization, publish or schedule); that step adds the video to `pendientes.json`, and its
+notices name it by id, since the title is only known for videos this pipeline uploaded.
+"🗑️ Eliminar video" runs `eliminar_video`. "Conservar" only closes the question, so the next
+`/mapear_canal` asks again. Nothing is scheduled or deleted without a press.
+
+`impugnar_con_ventana` disputes one or several videos, one after another, in one visible
+Brave window (`pagina_de_studio(visible=True)`) on the user's desktop. Passing "Verifica que
+eres tú" in the everyday Brave does not help: the service's profile copy does not get it. When
+the dialog shows, each claim waits up to `ESPERA_VERIFICACION_VENTANA_S` (10 min) for the user
+to pass it in that window; once passed, it holds for the next claims of the same window (seen
+on 2026-11-07). A verification not passed in time, a missing session or channel, or a browser
+error stops the run (`FRENAN_LA_VENTANA`); the videos left come back in `sin_revisar`. It prints
+one JSON line with `videos`, one dispute result each.
+
+Monetization (`studio_monetizacion.py`) turns ads on at
+`/video/<id>/monetization`. After opening it, Studio navigates several times and ends
+on `/monetization/ads`; a read of the ads state caught in one of those navigations
+("Execution context was destroyed") counts as not loaded yet, and any other browser
+error fails the step. Studio then asks for the ad-suitability
+questionnaire; its answers cannot be changed afterwards. The user's decision
+(`RESPUESTA_CUESTIONARIO`) is to always answer "Nada de lo anterior" (his videos
+are art) and select no radios. The step sends it (Enviar, then Guardar, then
+reloads to confirm ads are on) only if the side panel reads "Adecuado para
+anuncios"; with anything else, or no checkbox, it cancels and the video is left
+as it was. A failure after Enviar returns `motivo = cuestionario_ya_enviado`.
+Any monetization failure never stops the video: the service sends a Telegram
+notice with the `/monetization` link of that video.
+
+`ACTIVAR_MONETIZACION` (`config.py`) turns this step on or off.
+- It has been off since 2026-11-30. The new channel is not in the YouTube Partner Program: the
+  API reports `isChannelMonetizationEnabled: False`.
+- With the step on, it failed on every unclaimed video. Each failure added minutes of Studio to
+  the publication and sent the notice above.
+- While it is off, `programar` does not open Studio for ads. It returns
+  `monetizacion = {"estado": "omitida", "motivo": "canal_sin_monetizacion"}` and sends no notice.
+- Turn it on once YouTube accepts the channel.
+- A test that passes its own `activar` to `programar` always runs it, whatever the setting.
+
+Appeals (`apelar`, `studio_apelaciones.py`) run once a day, launched by the service
+without asking (the user's decision: "Mandalo solo"); the time of the last run is
+`ultima_apelacion` in `data/agente/servicio.json`. The step walks the Studio content
+list filtered by age restriction (`AGE_RESTRICTION`) and then by limited ads
+(`MONETIZATION` `LIMITED`), page by page, and sends a fixed text in modern Hebrew
+(`TEXTO_APELACION_EDAD`, `TEXTO_COMENTARIOS_ANUNCIOS`; the age field takes 300
+characters):
+
+- Age: the "Avisos" tooltip cause "YouTube ha limitado la audiencia...", "Ver todas
+  las opciones", and in "Apelar la decisión" the checkbox, "Tu explicación" and
+  "Enviar apelación". "Entendido" (confirm the problem) is never pressed. An already
+  resolved appeal ("Apelación rechazada") is recorded as `ya_apelado`. Some tooltips
+  show only "Revisar y tomar medidas" instead of the cause: it opens the same problem
+  dialog, but only a resolved appeal is recorded from it. An appealable form opened
+  that way does not say which problem it is about, so nothing is sent: it is recorded
+  as `revisar_a_mano` and the service lists it with its Studio link.
+- Limited ads (rows without an age restriction): "Ver comentarios", "Enviar
+  comentarios", and the Google feedback panel. The panel is an `about:blank` iframe
+  inside the `google.com/tools/feedback` one; its box is the textarea labelled
+  "Explica tus comentarios (obligatorio)". This is not a formal appeal. A tooltip with
+  no "Ver comentarios" (no manual review) is recorded as `sin_opcion`, without sending.
+- A video YouTube removed stays in both filtered lists, and its only notice is "Retirado"
+  (`P_RETIRADO`). Nothing is appealed or followed up for it.
+  - It still counts as a row of the list, so its page is not taken as half-loaded.
+  - It also counts as present, so a pending appeal on it is not taken as accepted.
+  - This was added on 2026-11-14. From 2026-11-08, Pigto - The Collector (removed after its
+    appeal was rejected) stopped every run with `lista_no_disponible`, and nothing was sent.
+
+`data/agente/apelaciones.json` keeps one entry per `<tipo>:<video_id>`. Each one is
+written before the send button is pressed (`enviando`), so a cut or crash never sends
+twice, and nothing is ever sent twice to a video in that file. A send whose form does
+not close is `no_confirmado`. It sends at most `LIMITE_APELACIONES` (10) per run, age
+first. It runs under the `programar` lock and stops after 3 failures in a row, except
+a dialog that does not open (`dialogo_desconocido`), which is counted apart and stops it only
+after 10 in a row (`MAX_SIN_ABRIR`): it is usually a passing Studio failure, the video is
+not recorded and it is tried again the next day. Appealing a video well resets both counts.
+The "Revisar un problema" dialog does not close with Escape: it is closed with its X and
+then "Salir". The service reports what was sent, what was not confirmed and what failed
+in one Telegram message, and stays silent when there was nothing to appeal. This report and the
+follow-up's are saved in `avisos_pendientes` (`data/agente/servicio.json`) before they are sent
+and leave it only when Telegram accepts them: a message Telegram refuses goes out again on the
+next steps, and after `INTENTOS_AVISO` (5) refusals while Telegram answers it is dropped, so a
+text Telegram never accepts cannot block the next ones. With Telegram down it waits and spends
+no attempts.
+
+The same daily walk follows up what was sent (`enviando`, `enviado`, `no_confirmado`
+with no `resultado`), also after the send limit is reached. Following up has its own
+cap of 15 min (`TIEMPO_MAXIMO_SEGUIMIENTOS_S`) inside the 45 min of the run
+(`TIEMPO_MAXIMO_S`): once it is spent the follow-ups are skipped, the list is still walked,
+and the sends keep the rest of the time. For age, it opens the
+problem dialog and only reads it: a first line "Apelación rechazada" is `rechazada`.
+Limited ads have no formal rejection. A followed-up video that is missing from a list
+walked to its last page is first marked `ausente` (a date in its entry; `estado` and
+`resultado` stay as they are, and `--sin-enviar` writes nothing). It is `aceptada` only if
+the next run finds it missing again: a video also leaves the list when it is deleted or
+made private, and the result is written once. If it shows up in the list again, the mark is
+removed (an empty list proves nothing, so nothing is marked or accepted from it). The
+result is written to the entry (`resultado`, `detalle_resultado`,
+`fecha_resultado`) and reported once in the same Telegram message, with the Studio link.
+A follow-up that cannot be read is listed apart ("No pude ver cómo va la apelación") and
+does not count toward the 3 failures that stop the run. The follow-up opens the tooltip's
+cause or "Revisar y tomar medidas", which only opens the problem dialog (not the "Tomar
+medidas" of `/claims`), and presses nothing in it.

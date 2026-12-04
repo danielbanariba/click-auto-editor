@@ -12,6 +12,9 @@ decida el paso siguiente; el resto de la salida va a data/agente/logs/.
     censurar     busca con un modelo local qué tapar de la portada y deja una candidata censurada
     aceptar_censura  pone la portada censurada en el álbum y lo devuelve a su carpeta de origen
     programar    espera el procesado, revisa reclamos, activa la monetización y programa
+    siguiente_original  el próximo video propio (lyric video o letra vieja) que se puede ofrecer subir
+    subir_original      sube como privado un video propio; `programar` lo programa después
+    papelera_original   aparta en la papelera el video propio ya subido (↩️ Deshacer lo devuelve)
     eliminar_video  borra un video de YouTube (no se puede deshacer; lo pide un botón)
     impugnar        impugna en Studio los reclamos de un video (declaración legal; lo pide un botón)
     estado       videos sin programar, álbumes sin aprobar y render en curso
@@ -43,18 +46,24 @@ from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 
 from config import (
+    ACTIVAR_MONETIZACION,
     AUDIO_FORMATS,
     CARPETA_RESCATE_RENDER,
     DIR_CENSURA,
     DIR_ERROR404,
+    DIR_LETRAS_VIEJAS,
+    DIR_LISTA_NEGRA_BANDAS,
+    DIR_LYRIC_VIDEOS,
     DIR_RENDERIZANDO,
     DIR_UPLOAD,
     DIR_YA_PUBLICADOS,
     DIRS_ORIGEN_RENDER,
     INTRO_DURATION,
     MIN_FREE_SPACE_GB,
+    NO_PUBLICAR_ANTES,
     PROJECT_ROOT,
     RENDER_SSD_DIR,
+    RUTA_POPULARIDAD_BANDAS,
     SSD_TEMP_DIR,
     VIDEO_HEIGHT,
     VIDEO_WIDTH,
@@ -70,6 +79,14 @@ REGISTRO_PUBLICADOS = DIR_AGENTE / "ya_publicados.tsv"
 PROGRAMADOS_JSONL = DIR_AGENTE / "programados.jsonl"
 DIR_CAPTURAS = DIR_AGENTE / "capturas"
 LISTA_NEGRA_RECLAMANTES = PROJECT_ROOT / "lista_negra_reclamantes.txt"
+# Las bandas cuyos álbumes no se renderizan ni se suben (pidieron bajar sus videos o dieron strike).
+LISTA_NEGRA_BANDAS = PROJECT_ROOT / "lista_negra_bandas.txt"
+# Palabras que bloquean un género: `subir` no sube un álbum cuyo género (no su banda ni su nombre)
+# contenga alguna, sin importar mayúsculas: Porngrind, Pornogrind, "Porn Grind", "Goregrind/Porngrind".
+# El 2026-12-02 el canal recibió su primer strike de Pautas de la comunidad ("Desnudez y contenido
+# sexual": "se prohíben los audios con contenido sexual explícito") por un álbum de porngrind, y un
+# día antes un aviso por otro; un canal anterior ya fue cerrado.
+PALABRAS_GENERO_BLOQUEADO = ("porn",)
 # Los videos que ya se apelaron (o que no se pueden apelar): a ninguno se le manda nada dos veces.
 APELACIONES_JSON = DIR_AGENTE / "apelaciones.json"
 DIR_LOGS = DIR_AGENTE / "logs"
@@ -81,12 +98,28 @@ DIR_CENSURA_DATOS = DIR_AGENTE / "censura"
 CARPETA_ORIGINALES = "originales"
 # Lo que aparta `eliminar` se puede devolver con `restaurar` hasta que `vaciar_papelera` lo borra.
 PLAZO_PAPELERA_S = 24 * 3600
+# Los videos propios que ya se subieron: {archivo: {"video_id", "titulo", "subido_en"}}. Va aparte
+# del registro de álbumes: sus nombres no son de álbumes y `buscar` no tiene que compararlos.
+ORIGINALES_JSON = DIR_AGENTE / "originales_subidos.json"
+# Lo que se marca en el `origen.json` de la papelera para que `restaurar` sepa que es un archivo
+# suelto y no un álbum: no toca el registro de álbumes y lo valida contra las raíces de videos propios.
+VIDEO_PROPIO = "video_propio"
+# Los topes de YouTube, los mismos de "3. subir_video_API.py" (TITLE_MAX_CHARS y DESCRIPTION_MAX_BYTES).
+TOPE_TITULO = 100
+TOPE_DESCRIPCION_BYTES = 5000
+# YouTube rechaza < y > en un título o una descripción (400 invalidDescription): mismo cambio que
+# `sin_angulos` de "3. subir_video_API.py".
+SIN_ANGULOS = str.maketrans({"<": "‹", ">": "›"})
 
 TOLERANCIA_DURACION_S = 3.0
 VOLUMEN_MEDIO_MINIMO_DB = -45.0
 SILENCIO_LARGO_S = 20
 # Mínimo de anticipación al programar: YouTube rechaza un publishAt que ya pasó.
 ANTICIPACION_MIN = 2
+# Medianoche local del día de NO_PUBLICAR_ANTES: antes de eso nada sin reclamo sale público.
+PUBLICAR_DESDE = (
+    datetime.fromisoformat(NO_PUBLICAR_ANTES).astimezone() if NO_PUBLICAR_ANTES else None
+)
 # Entre un video publicado o programado y otro tiene que haber al menos esto.
 SEPARACION_ENTRE_VIDEOS = timedelta(hours=1)
 MARGEN_RECLAMO_MIN = 60
@@ -113,6 +146,9 @@ PROCESO_RENDER = "ffmpeg_render.py"
 # render y el análisis no pueden correr a la vez.
 SCRIPT_PIPELINE = "pipeline_agente.py"
 SUBCOMANDO_CENSURA = "censurar"
+# La narración de los videos por país es este script, en el venv del modelo de voz (VoxCPM2,
+# ~8 GB de VRAM): con él cargado no entra ni un render ni un análisis de portada.
+SCRIPT_NARRACION_PAIS = "video_pais_tts.py"
 ESPERA_RENDER_MAX_S = 6 * 3600
 ESCANEO_PROGRAMADOS = int(os.environ.get("AGENTE_ESCANEO_PROGRAMADOS", "500"))
 CAMPOS_STATUS_CONSERVADOS = ("embeddable", "license", "publicStatsViewable")
@@ -237,22 +273,67 @@ def destino_libre(directorio, nombre):
     return destino
 
 
-def siguiente_sin_publicar(aleatorio=False, excluir=()):
-    """Como siguiente_album, pero aparta en DIR_YA_PUBLICADOS los que están en el registro.
+def apartar_album(origen, nombre, directorio, apartado):
+    """Mueve `origen/nombre` a `directorio` y anota en `apartado` su `destino`, o el `error`.
 
-    Devuelve el álbum (o None) y los apartados; uno que no se pudo mover lleva `error` y
-    queda en su carpeta sin renderizar. Con `aleatorio`, el orden es al azar entre todas las
-    carpetas de origen. Los nombres de `excluir` (la lista del /crear_lista) se saltan.
+    Un álbum que no se pudo mover queda en su carpeta.
+    """
+    try:
+        directorio.mkdir(parents=True, exist_ok=True)
+        destino = destino_libre(directorio, nombre)
+        # rename y no shutil.move: los orígenes y las carpetas de apartados están en BASE_DIR, y si
+        # rename falla, shutil.move copia el álbum y, sin poder borrar el original, deja
+        # una copia entera en cada vuelta.
+        (origen / nombre).rename(destino)
+        apartado["destino"] = str(destino)
+    except OSError as exc:
+        apartado["error"] = str(exc)
+    return apartado
+
+
+def siguiente_sin_publicar(aleatorio=False, excluir=(), popular=False):
+    """Como siguiente_album, pero aparta los álbumes que no hay que renderizar.
+
+    Devuelve el álbum (o None), los apartados a DIR_YA_PUBLICADOS por estar en el registro y los
+    apartados a DIR_LISTA_NEGRA_BANDAS por ser de una banda de `lista_negra_bandas.txt`. Un
+    apartado que no se pudo mover lleva `error` y queda en su carpeta sin renderizar. Con
+    `aleatorio`, el orden es al azar entre todas las carpetas de origen. Los nombres de
+    `excluir` (la lista del /crear_lista) se saltan. Con `popular`, van primero los álbumes de
+    las bandas más bajadas en metal-tracker (`leer_popularidad_bandas`) y el resto sigue en el
+    orden de siempre; sin datos de popularidad el orden es el de siempre.
     """
     # `restaurar` devuelve álbumes a los orígenes con este candado: sin él, un álbum devuelto
     # mientras se recorre podría verse con el registro leído antes y apartarse.
     with bloqueo("origenes"):
-        return _siguiente_sin_publicar(aleatorio, excluir)
+        return _siguiente_sin_publicar(aleatorio, excluir, popular)
 
 
-def _siguiente_sin_publicar(aleatorio, excluir):
+def leer_popularidad_bandas():
+    """{clave_banda: descargas en metal-tracker} de RUTA_POPULARIDAD_BANDAS, solo con descargas > 0.
+
+    Un archivo que falta, que no se puede leer o que no tiene la forma esperada da {}: el orden
+    es el de siempre y nada falla (lo reescribe `python -m senales metal-tracker bandas`, a veces
+    mientras `buscar` corre). Se lee en cada llamada, como la lista negra.
+    """
+    try:
+        bandas = json.loads(RUTA_POPULARIDAD_BANDAS.read_text(encoding="utf-8"))["bandas"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    if not isinstance(bandas, dict):
+        return {}
+    popularidad = {}
+    for clave, datos in bandas.items():
+        descargas = datos.get("descargas") if isinstance(datos, dict) else None
+        if isinstance(descargas, int) and not isinstance(descargas, bool) and descargas > 0:
+            popularidad[clave] = descargas
+    return popularidad
+
+
+def _siguiente_sin_publicar(aleatorio, excluir, popular=False, popularidad=None):
     registro = registro_publicados.leer(REGISTRO_PUBLICADOS)
-    apartados = []
+    # La lista se lee en cada llamada: agregar una banda no necesita reiniciar el servicio.
+    bandas_negras = registro_publicados.leer_bandas(LISTA_NEGRA_BANDAS)
+    apartados, lista_negra = [], []
     # En orden se listan de a una: un origen se recorre solo si los anteriores no tienen nada.
     candidatos = (
         (origen, nombre)
@@ -262,25 +343,102 @@ def _siguiente_sin_publicar(aleatorio, excluir):
     if aleatorio:
         candidatos = list(candidatos)
         random.shuffle(candidatos)
+    elif popular:
+        if popularidad is None:
+            popularidad = leer_popularidad_bandas()
+        # Sin datos se deja el recorrido de siempre: no hace falta listar los tres orígenes enteros.
+        if popularidad:
+            # sorted es estable: dentro de las mismas descargas (y entre las bandas sin datos,
+            # que valen 0) sigue el orden de siempre, el más nuevo primero.
+            candidatos = sorted(
+                candidatos, key=lambda c: -popularidad.get(registro_publicados.clave_banda(c[1]), 0)
+            )
     for origen, nombre in candidatos:
         if nombre in excluir:
             continue
+        # La banda primero: un álbum de una banda de la lista negra va a su carpeta aunque
+        # también esté en el registro.
+        if registro_publicados.clave_banda(nombre) in bandas_negras:
+            lista_negra.append(apartar_album(origen, nombre, DIR_LISTA_NEGRA_BANDAS, {"album": nombre}))
+            continue
         fila = registro.buscar(nombre)
         if fila is None:
-            return origen / nombre, apartados
+            return origen / nombre, apartados, lista_negra
         apartado = {"album": nombre, "origen": fila["origen"], "como": fila["nombre"]}
+        apartados.append(apartar_album(origen, nombre, DIR_YA_PUBLICADOS, apartado))
+    return None, apartados, lista_negra
+
+
+# La alternancia de `buscar` (decisión del usuario del 2026-12-03, "Alternar (Recomendado)": "De cada
+# dos discos que ofrece, uno es el de la banda más bajada en metal-tracker y el otro sigue el orden
+# de hoy (el más nuevo). Así el canal compara cuál rinde más, y no se llena de bandas grandes, que
+# son las que traen más reclamos"). Dos archivos en DIR_AGENTE: el turno que toca y, por cada álbum
+# ofrecido, una fila con el lado que le tocó, para comparar después las vistas de cada lado.
+TURNO_POPULAR = "popular"
+TURNO_NUEVO = "nuevo"
+ARCHIVO_TURNO_COLA = "turno_cola.json"
+ARCHIVO_TURNOS_COLA = "turnos_cola.tsv"
+
+
+def leer_turno_cola():
+    """El turno que toca, de `turno_cola.json`; popular si el archivo falta o no se entiende."""
+    try:
+        datos = json.loads((DIR_AGENTE / ARCHIVO_TURNO_COLA).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return TURNO_POPULAR
+    turno = datos.get("turno") if isinstance(datos, dict) else datos
+    return turno if turno in (TURNO_POPULAR, TURNO_NUEVO) else TURNO_POPULAR
+
+
+def guardar_turno_cola(turno):
+    """Guarda el turno que toca, atómico: un corte a mitad no deja el archivo cortado."""
+    ruta = DIR_AGENTE / ARCHIVO_TURNO_COLA
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    temporal = ruta.with_name(f"{ruta.name}.{os.getpid()}.tmp")
+    with open(temporal, "w", encoding="utf-8") as f:
+        json.dump({"turno": turno}, f)
+    temporal.replace(ruta)
+
+
+def anotar_turno_cola(turno, descargas, album):
+    """Agrega a `turnos_cola.tsv` la fila: fecha ISO, lado (popular o nuevo), descargas, álbum."""
+    ruta = DIR_AGENTE / ARCHIVO_TURNOS_COLA
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    fecha = datetime.now().astimezone().replace(microsecond=0).isoformat()
+    album = re.sub(r"[\t\r\n]+", " ", album)
+    with open(ruta, "a", encoding="utf-8") as f:
+        f.write(f"{fecha}\t{turno}\t{descargas}\t{album}\n")
+
+
+def siguiente_por_turno(excluir=()):
+    """El álbum de `buscar` fuera del modo aleatorio: el orden popular o el de hoy, según el turno.
+
+    Devuelve (álbum o None, apartados, lista_negra, lado, descargas). El lado es "popular" solo si
+    tocaba el turno popular y la banda del álbum tiene descargas conocidas; si no, es "nuevo" (el
+    orden de hoy). `descargas` es lo que se sabe de la banda del álbum, o None. Cuando devuelve un
+    álbum voltea el turno y anota la fila, todo con el candado de `origenes`: dos `buscar` a la vez
+    no leen el mismo turno. Sin álbum no se gasta el turno.
+    """
+    with bloqueo("origenes"):
+        toca = leer_turno_cola()
+        popularidad = leer_popularidad_bandas()
+        origen, apartados, lista_negra = _siguiente_sin_publicar(
+            False, excluir, popular=toca == TURNO_POPULAR, popularidad=popularidad
+        )
+        if origen is None:
+            return None, apartados, lista_negra, None, None
+        descargas = popularidad.get(registro_publicados.clave_banda(origen.name), 0)
+        lado = TURNO_POPULAR if toca == TURNO_POPULAR and descargas > 0 else TURNO_NUEVO
+        # Si el turno o la fila no se pueden escribir, el álbum se ofrece igual: es solo la alternancia.
         try:
-            DIR_YA_PUBLICADOS.mkdir(parents=True, exist_ok=True)
-            destino = destino_libre(DIR_YA_PUBLICADOS, nombre)
-            # rename y no shutil.move: los orígenes y Ya publicados/ están en BASE_DIR, y si
-            # rename falla, shutil.move copia el álbum y, sin poder borrar el original, deja
-            # una copia entera en cada vuelta.
-            (origen / nombre).rename(destino)
-            apartado["destino"] = str(destino)
+            guardar_turno_cola(TURNO_NUEVO if toca == TURNO_POPULAR else TURNO_POPULAR)
         except OSError as exc:
-            apartado["error"] = str(exc)
-        apartados.append(apartado)
-    return None, apartados
+            print(f"No se pudo guardar el turno de la cola: {exc}")
+        try:
+            anotar_turno_cola(lado, descargas, origen.name)
+        except (OSError, ValueError) as exc:  # ValueError: un nombre de carpeta que no es UTF-8
+            print(f"No se pudo anotar el turno en {ARCHIVO_TURNOS_COLA}: {exc}")
+        return origen, apartados, lista_negra, lado, descargas or None
 
 
 def slug(texto):
@@ -375,6 +533,11 @@ def momento_procesado(video_id, ahora):
         return datetime.fromisoformat(pendiente["procesado_en"])
 
 
+def quitar_pendiente(video_id):
+    with bloqueo("estado"):
+        guardar_pendientes([p for p in leer_pendientes() if p["video_id"] != video_id])
+
+
 def buscar_pendiente(video_id):
     for pendiente in leer_pendientes():
         if pendiente["video_id"] == video_id:
@@ -393,8 +556,7 @@ def registrar_programado(video_id, titulo, publica_en, con_reclamo):
             "programado_en": datetime.now().astimezone().isoformat(),
         }
         f.write(json.dumps(registro, ensure_ascii=False) + "\n")
-    with bloqueo("estado"):
-        guardar_pendientes([p for p in leer_pendientes() if p["video_id"] != video_id])
+    quitar_pendiente(video_id)
 
 
 def fechas_programadas_localmente():
@@ -443,11 +605,15 @@ def siguiente_momento_libre(ahora, tomados, separacion=SEPARACION_ENTRE_VIDEOS):
     return momento
 
 
-def elegir_fecha(ahora, con_reclamo, tomados):
-    """Cuándo sale el video. Sin reclamo puede devolver `ahora`: se publica en el acto."""
+def elegir_fecha(ahora, con_reclamo, tomados, publicar_desde=None):
+    """Cuándo sale el video. Sin reclamo puede devolver `ahora`: se publica en el acto.
+
+    Sin reclamo, nunca antes de `publicar_desde` (la veda de NO_PUBLICAR_ANTES).
+    """
     if con_reclamo:
         return siguiente_hora_libre(sumar_dos_anios(ahora), horas_ocupadas(tomados))
-    momento = siguiente_momento_libre(ahora, tomados)
+    desde = max(ahora, publicar_desde) if publicar_desde else ahora
+    momento = siguiente_momento_libre(desde, tomados)
     if momento <= ahora:
         return ahora
     return max(momento, ahora + timedelta(minutes=ANTICIPACION_MIN))
@@ -553,6 +719,11 @@ def analisis_en_curso():
     )
 
 
+def narracion_en_curso():
+    """True si narra el modelo de voz de los videos por país, lo haya lanzado quien sea."""
+    return _python_corre(lambda argumentos: any(a.endswith(SCRIPT_NARRACION_PAIS) for a in argumentos))
+
+
 def limpiar_temporales_render():
     """Borra lo que los renders dejaron en su carpeta temporal del SSD, menos los videos rescatados.
 
@@ -582,6 +753,9 @@ def renderizar(carpeta=None):
     # El modelo que analiza las portadas ocupa la GPU: el render espera a que termine.
     if analisis_en_curso():
         return {"ok": False, "motivo": "analisis_en_curso"}
+    # La narración de los videos por país también: el render espera a que termine.
+    if narracion_en_curso():
+        return {"ok": False, "motivo": "narracion_en_curso"}
     # El álbum renderizado queda en el SSD: sin él montado no se renderiza.
     if not os.path.ismount(RENDER_SSD_DIR):
         return {
@@ -598,7 +772,7 @@ def renderizar(carpeta=None):
     if libre_gb < MIN_FREE_SPACE_GB:
         return {"ok": False, "motivo": "sin_espacio", "libre_gb": round(libre_gb, 1)}
 
-    apartados = []
+    apartados, lista_negra = [], []
     if carpeta:
         # Solo un álbum listado: "..", por ejemplo, haría mover la carpeta madre entera.
         candidatas = [o / carpeta for o in DIRS_ORIGEN_RENDER if carpeta in listar_carpetas(o)]
@@ -606,9 +780,14 @@ def renderizar(carpeta=None):
             return {"ok": False, "motivo": "album_no_encontrado", "album": carpeta}
         origen = candidatas[0]
     else:
-        origen, apartados = siguiente_sin_publicar()
+        origen, apartados, lista_negra = siguiente_sin_publicar()
         if origen is None:
-            return {"ok": False, "motivo": "sin_albumes", "ya_publicados": apartados}
+            return {
+                "ok": False,
+                "motivo": "sin_albumes",
+                "ya_publicados": apartados,
+                "lista_negra_bandas": lista_negra,
+            }
 
     renderizando_antes = set(listar_carpetas(DIR_RENDERIZANDO))
     error_antes = set(listar_carpetas(DIR_ERROR404))
@@ -639,6 +818,7 @@ def renderizar(carpeta=None):
                 "video": str(video),
                 "restantes": restantes,
                 "ya_publicados": apartados,
+                "lista_negra_bandas": lista_negra,
                 "log": str(log),
             }
 
@@ -651,6 +831,7 @@ def renderizar(carpeta=None):
         "movido_a_error404": bool(con_error),
         "restantes": restantes,
         "ya_publicados": apartados,
+        "lista_negra_bandas": lista_negra,
         "log": str(log),
         "log_final": cola_de_log(log),
     }
@@ -984,16 +1165,29 @@ def buscar(uploader=None, aleatorio=False, excluir=()):
 
     El servicio pregunta con esa captura y la portada antes de renderizar: un álbum que ya está
     publicado se borra sin gastar el render. Los que están en el registro se apartan como en
-    `renderizar`. Sin portada en la carpeta (puede venir dentro del audio), va solo la búsqueda.
+    `renderizar`, y los de las bandas de la lista negra, a Lista negra/. Sin portada en la
+    carpeta (puede venir dentro del audio), va solo la búsqueda.
     Con `aleatorio` (el /aleatorio del servicio), elige al azar entre las carpetas de origen.
     Salta los de `excluir`: los que ya están en la lista del /crear_lista.
+    Fuera del modo aleatorio alterna (`siguiente_por_turno`): un álbum de la banda más bajada en
+    metal-tracker y otro en el orden de hoy. El resultado lleva `turno` ("popular" o "nuevo"; no
+    está en el modo aleatorio) y `descargas_metal_tracker` (las de la banda, o None).
     """
-    origen, apartados = siguiente_sin_publicar(aleatorio, excluir)
+    if aleatorio:
+        origen, apartados, lista_negra = siguiente_sin_publicar(True, excluir)
+        turno, descargas = None, None
+    else:
+        origen, apartados, lista_negra, turno, descargas = siguiente_por_turno(excluir)
     if origen is None:
-        return {"ok": False, "motivo": "sin_albumes", "ya_publicados": apartados}
+        return {
+            "ok": False,
+            "motivo": "sin_albumes",
+            "ya_publicados": apartados,
+            "lista_negra_bandas": lista_negra,
+        }
     captura, busqueda = capturar_busqueda(origen, uploader)
     portada = elegir_portada(origen)
-    return {
+    resultado = {
         "ok": True,
         "album": origen.name,
         "carpeta": str(origen),
@@ -1001,7 +1195,12 @@ def buscar(uploader=None, aleatorio=False, excluir=()):
         "captura_busqueda": str(captura) if captura else None,
         "busqueda": busqueda,
         "ya_publicados": apartados,
+        "lista_negra_bandas": lista_negra,
     }
+    if turno:
+        resultado["turno"] = turno
+    resultado["descargas_metal_tracker"] = descargas
+    return resultado
 
 
 # ---------------------------------------------------------------------------
@@ -1107,10 +1306,12 @@ def censurar(carpeta, intento, cliente=None):
     """Busca con el modelo local qué tapar de la portada y deja la candidata censurada.
 
     Intento 1 mira la imagen entera, el 2 cuatro pedazos y del 3 en adelante nueve más la entera.
-    Suma las cajas de los intentos anteriores: la censura solo crece. Solo lee la portada y escribe
+    Suma las cajas de los intentos anteriores: la censura solo crece. La sangre, las heridas y el
+    gore sin nombre no se tapan ni se anuncian, tampoco los que anotó un intento anterior. Solo lee la portada y escribe
     en `DIR_CENSURA_DATOS`: nada cambia dentro de la carpeta del álbum hasta `aceptar_censura`, y
     repetir un intento (el servicio se reinició a mitad) reemplaza sus cajas. Nunca corre con un
-    render en marcha, y al terminar descarga el modelo de la GPU, haya salido bien o mal.
+    render ni con la narración de los videos por país en marcha, y al terminar descarga el modelo
+    de la GPU, haya salido bien o mal.
     """
     carpeta, error = carpeta_de_censura(carpeta)
     if error:
@@ -1118,6 +1319,8 @@ def censurar(carpeta, intento, cliente=None):
     album = carpeta.name
     if render_en_curso():
         return {"ok": False, "motivo": "render_en_curso"}
+    if narracion_en_curso():
+        return {"ok": False, "motivo": "narracion_en_curso"}
     portada = elegir_portada(carpeta)
     if portada is None:
         return {"ok": False, "motivo": "sin_portada", "album": album, "intento": intento}
@@ -1138,11 +1341,11 @@ def censurar(carpeta, intento, cliente=None):
             "ok": False, "motivo": fallo.motivo, "detalle": fallo.detalle, "album": album,
             "intento": intento, "descargado": descargado,
         }
-    nuevas = busqueda.cajas
+    nuevas = [caja for caja in busqueda.cajas if censura_portadas.se_tapa(caja[0])]
 
     datos = datos_de_censura(album)
     datos.mkdir(parents=True, exist_ok=True)
-    anteriores = cajas_de_censura(album, intento - 1)
+    anteriores = [caja for caja in cajas_de_censura(album, intento - 1) if censura_portadas.se_tapa(caja[0])]
     zonas = censura_portadas.ampliar_cajas(
         [caja[1:] for caja in [*anteriores, *nuevas]], *imagen.size
     )
@@ -1168,7 +1371,7 @@ def censurar(carpeta, intento, cliente=None):
         "intento": intento,
         "encontradas": etiquetas,
         "nuevas": len(nuevas),
-        "zonas": len(zonas),
+        "zonas": censura_portadas.contar_zonas(zonas),
         "pedazos": busqueda.pedazos,
         "sin_leer": busqueda.sin_leer,
         "original": str(original),
@@ -1307,24 +1510,33 @@ def entrada_de_papelera(carpeta):
     return str(max(entradas, key=lambda e: e.name)) if entradas else None
 
 
-def restaurar(entrada, raices=None):
+def restaurar(entrada, raices=None, raices_propias=None):
     """Devuelve a su carpeta un álbum que `eliminar` apartó y saca del registro su fila.
 
     Solo la fila que puso `eliminar`: una del canal o de una subida se queda. El registro va
     primero y con el candado de los orígenes, así `buscar` nunca ve el álbum de vuelta con la
     fila vieja. Nunca pisa una carpeta que ya está en el lugar del álbum.
+
+    Una entrada de `papelera_original` (un video propio, marcado en su `origen.json`) vuelve a su
+    lugar sin tocar el registro de álbumes, y solo si ese lugar está en las raíces de videos propios.
     """
     entrada = Path(entrada)
     if raices is None:
         raices = raices_de_eliminar()
+    if raices_propias is None:
+        raices_propias = raices_de_originales()
     raices = {Path(raiz).resolve() for raiz in raices}
-    if entrada.resolve().parent not in {papelera_de(raiz) for raiz in raices}:
+    propias = {Path(raiz).resolve() for raiz in raices_propias}
+    if entrada.resolve().parent not in {papelera_de(raiz) for raiz in raices | propias}:
         return {"ok": False, "motivo": "fuera_de_papelera", "papelera": str(entrada)}
     with bloqueo("papelera"), bloqueo("origenes"):
         try:
-            destino = Path(json.loads((entrada / "origen.json").read_text(encoding="utf-8"))["carpeta"])
+            origen = json.loads((entrada / "origen.json").read_text(encoding="utf-8"))
+            destino = Path(origen["carpeta"])
         except (OSError, ValueError, KeyError, TypeError):
             return {"ok": False, "motivo": "ya_no_esta", "papelera": str(entrada)}
+        if origen.get("tipo") == VIDEO_PROPIO:
+            return restaurar_original(entrada, destino, propias)
         album = destino.name
         apartado = entrada / album
         if not apartado.is_dir():
@@ -1355,14 +1567,34 @@ def eliminado_en(entrada):
         return entrada.stat().st_mtime
 
 
-def vaciar_papelera(raices=None):
-    """Borra de cada papelera las entradas apartadas hace más de PLAZO_PAPELERA_S."""
-    if raices is None:
-        raices = raices_de_eliminar()
+def es_entrada_de_video_propio(entrada):
+    """Si la entrada de papelera la creó `papelera_original` (su origen.json lleva la marca)."""
+    try:
+        origen = json.loads((Path(entrada) / "origen.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(origen, dict) and origen.get("tipo") == VIDEO_PROPIO
+
+
+def vaciar_papelera(raices=None, raices_propias=None):
+    """Borra de cada papelera las entradas apartadas hace más de PLAZO_PAPELERA_S.
+
+    Sin argumentos, las de los álbumes (`raices_de_eliminar`) y las de los videos propios
+    (`raices_de_originales`). La papelera de los videos propios queda al lado de carpetas personales
+    del usuario (~/lyric-videos, el disco viejo): ahí solo se borran las entradas que marcó
+    `papelera_original`, nunca otra carpeta que el usuario haya puesto en una "Papelera".
+    """
+    if raices is None and raices_propias is None:
+        raices, raices_propias = raices_de_eliminar(), raices_de_originales()
+    # True: la papelera es de álbumes y se vacía entera; False: solo las entradas de videos propios.
+    papeleras = {papelera_de(raiz): False for raiz in raices_propias or ()}
+    papeleras.update({papelera_de(raiz): True for raiz in raices or ()})
     vaciadas, fallos = [], []
-    for papelera in sorted({papelera_de(raiz) for raiz in raices}):
+    for papelera, entera in sorted(papeleras.items()):
         for nombre in listar_carpetas(papelera):
             entrada = papelera / nombre
+            if not entera and not es_entrada_de_video_propio(entrada):
+                continue
             # De a una entrada: `restaurar` no espera a que se vacíe toda la papelera.
             with bloqueo("papelera"):
                 try:
@@ -1378,6 +1610,16 @@ def vaciar_papelera(raices=None):
     return {"ok": not fallos, "vaciadas": vaciadas, "fallos": fallos}
 
 
+def genero_bloqueado(metadata):
+    """El género de la metadata, como va en el título ("Goregrind/Porngrind"), si alguno de los
+    géneros contiene una palabra de PALABRAS_GENERO_BLOQUEADO; si no, None. Solo mira el género."""
+    generos = metadata.get("genres") or []
+    for genero in generos:
+        if any(palabra in genero.casefold() for palabra in PALABRAS_GENERO_BLOQUEADO):
+            return "/".join(generos)
+    return None
+
+
 def subir(carpeta, uploader=None, sin_deathgrind=False, raices=RAICES_BORRABLES):
     carpeta = Path(carpeta)
     if not carpeta.is_dir():
@@ -1390,9 +1632,9 @@ def subir(carpeta, uploader=None, sin_deathgrind=False, raices=RAICES_BORRABLES)
     log = ruta_log("subir")
     with open(log, "w", encoding="utf-8") as salida, contextlib.redirect_stdout(salida):
         uploader.cargar_env()
-        youtube, *_ = uploader.probar_credenciales_disponibles(prefix="upload")
+        youtube, fallo = cliente_de_subida(uploader)
         if not youtube:
-            return {"ok": False, "motivo": "sin_credenciales", "log": str(log)}
+            return {"ok": False, **fallo, "log": str(log)}
         video = uploader.encontrar_video(carpeta)
         if not video:
             return {"ok": False, "motivo": "sin_video", "carpeta": str(carpeta)}
@@ -1404,6 +1646,16 @@ def subir(carpeta, uploader=None, sin_deathgrind=False, raices=RAICES_BORRABLES)
         )
         if not metadata:
             return {"ok": False, "motivo": "sin_metadata", "log": str(log)}
+        genero = genero_bloqueado(metadata)
+        if genero:
+            # Antes de cualquier llamada de subida. Sin borrar nada: la carpeta (con el video 4K) se
+            # aparta en `Lista negra/` al lado de su raíz, en el mismo disco, y es un rename.
+            print(f"Género bloqueado ({genero}): {carpeta.name} no se sube.")
+            apartado = apartar_album(
+                carpeta.parent, carpeta.name, raiz.parent / DIR_LISTA_NEGRA_BANDAS.name,
+                {"album": carpeta.name, "genero": genero},
+            )
+            return {"ok": False, "motivo": "genero_bloqueado", **apartado, "log": str(log)}
         try:
             respuesta = subir_con_rotacion(uploader, youtube, video, metadata)
         except uploader.UploadLimitExceededError:
@@ -1440,6 +1692,352 @@ def subir(carpeta, uploader=None, sin_deathgrind=False, raices=RAICES_BORRABLES)
 
 
 # ---------------------------------------------------------------------------
+# Videos propios (lyric videos y letras viejas)
+# ---------------------------------------------------------------------------
+
+
+def raices_de_originales():
+    """Las carpetas de donde salen los videos propios; la papelera de cada una va a su lado."""
+    return (DIR_LYRIC_VIDEOS, DIR_LETRAS_VIEJAS)
+
+
+def sin_angulos(texto):
+    return texto.translate(SIN_ANGULOS)
+
+
+def titulo_de_youtube(titulo):
+    """El título sin ángulos, en una línea y de hasta TOPE_TITULO caracteres."""
+    titulo = re.sub(r"\s+", " ", sin_angulos(titulo)).strip()
+    if len(titulo) <= TOPE_TITULO:
+        return titulo
+    return titulo[: TOPE_TITULO - 3].rstrip() + "..."
+
+
+def descripcion_de_youtube(descripcion):
+    """La descripción sin ángulos y de hasta TOPE_DESCRIPCION_BYTES bytes (sin cortar una letra)."""
+    descripcion = sin_angulos(descripcion).rstrip()
+    bruto = descripcion.encode("utf-8")
+    if len(bruto) <= TOPE_DESCRIPCION_BYTES:
+        return descripcion
+    return bruto[:TOPE_DESCRIPCION_BYTES].decode("utf-8", errors="ignore").rstrip()
+
+
+def titulo_y_descripcion(texto):
+    """La primera línea con texto es el título; el resto, sin las líneas en blanco del comienzo,
+    la descripción. (None, None) si no hay ninguna línea con texto."""
+    lineas = texto.replace("\r\n", "\n").split("\n")
+    primera = next((n for n, linea in enumerate(lineas) if linea.strip()), None)
+    if primera is None:
+        return None, None
+    resto = lineas[primera + 1:]
+    while resto and not resto[0].strip():
+        resto.pop(0)
+    return lineas[primera].strip(), "\n".join(resto)
+
+
+def candidato_lyric(nombre):
+    """El video final `<slug>/out/<slug>.mp4` de una canción de DIR_LYRIC_VIDEOS, con el título y la
+    descripción de `<slug>/work/youtube-description.txt`; None si falta el video o el título.
+
+    Los borradores, las copias de WhatsApp, las versiones anteriores y los reels de `out/` no se
+    ofrecen: solo el archivo que lleva el nombre de la canción.
+    """
+    cancion = Path(DIR_LYRIC_VIDEOS) / nombre
+    archivo = cancion / "out" / f"{nombre}.mp4"
+    try:
+        if not archivo.is_file():
+            return None
+        texto = (cancion / "work" / "youtube-description.txt").read_text(encoding="utf-8")
+        tamano = archivo.stat().st_size
+    except (OSError, ValueError):
+        return None
+    titulo, descripcion = titulo_y_descripcion(texto)
+    if not titulo:
+        return None
+    return {
+        "archivo": str(archivo),
+        "titulo": titulo_de_youtube(titulo),
+        "descripcion": descripcion_de_youtube(descripcion),
+        "tamano": tamano,
+        "tipo": "lyric_video",
+    }
+
+
+def candidatos_letras_viejas():
+    """Los `* (Letra).mp4` sueltos de DIR_LETRAS_VIEJAS: el nombre sin extensión es el título y no
+    llevan descripción. Las subcarpetas (conciertos y demás) no se miran."""
+    try:
+        nombres = sorted(os.listdir(DIR_LETRAS_VIEJAS))
+    except OSError:
+        return []
+    candidatos = []
+    for nombre in nombres:
+        archivo = Path(DIR_LETRAS_VIEJAS) / nombre
+        if nombre.startswith(".") or not nombre.endswith(" (Letra).mp4"):
+            continue
+        try:
+            if not archivo.is_file():
+                continue
+            tamano = archivo.stat().st_size
+        except OSError:
+            continue
+        candidatos.append({
+            "archivo": str(archivo),
+            "titulo": titulo_de_youtube(archivo.stem),
+            "descripcion": "",
+            "tamano": tamano,
+            "tipo": "letra_vieja",
+        })
+    return candidatos
+
+
+def candidatos_originales():
+    """Todo lo que se puede ofrecer subir: los lyric videos terminados y las letras viejas."""
+    candidatos = []
+    for nombre in listar_carpetas(Path(DIR_LYRIC_VIDEOS)):
+        candidato = candidato_lyric(nombre)
+        if candidato:
+            candidatos.append(candidato)
+    return candidatos + candidatos_letras_viejas()
+
+
+class RegistroOriginalesIlegible(ValueError):
+    """originales_subidos.json existe pero no se puede leer: nada se ofrece, sube ni aparta con él."""
+
+
+def leer_originales_subidos():
+    try:
+        subidos = json.loads(ORIGINALES_JSON.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except ValueError as exc:
+        raise RegistroOriginalesIlegible(f"{ORIGINALES_JSON}: {exc}") from exc
+    if not isinstance(subidos, dict):
+        raise RegistroOriginalesIlegible(f"{ORIGINALES_JSON}: no es un objeto JSON")
+    return subidos
+
+
+def guardar_originales_subidos(subidos):
+    ORIGINALES_JSON.parent.mkdir(parents=True, exist_ok=True)
+    temporal = ORIGINALES_JSON.with_name(f"{ORIGINALES_JSON.name}.{os.getpid()}.tmp")
+    temporal.write_text(json.dumps(subidos, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporal.replace(ORIGINALES_JSON)
+
+
+def huella_de(archivo):
+    """Tamaño y fecha de modificación: si cambian, el archivo ya no es el que se subió."""
+    datos = Path(archivo).stat()
+    return {"tamano": datos.st_size, "modificado_ns": datos.st_mtime_ns}
+
+
+def anotar_original_subido(archivo, video_id, titulo, subido_en=None, huella=None):
+    """Anota que el video propio ya está en YouTube. `subido_en` cuenta para el límite diario.
+
+    `huella` es la del archivo que se subió (por defecto, la de ahora): `papelera_original` no
+    aparta un archivo que cambió desde entonces, por ejemplo un render nuevo. Sin archivo no hay
+    huella, y entonces `papelera_original` no lo aparta nunca.
+    """
+    subido_en = subido_en or datetime.now().astimezone()
+    if huella is None:
+        try:
+            huella = huella_de(archivo)
+        except FileNotFoundError:
+            huella = {}
+    with bloqueo("originales"):
+        subidos = leer_originales_subidos()
+        subidos[str(archivo)] = {
+            "video_id": video_id,
+            "titulo": titulo,
+            "subido_en": subido_en.isoformat(timespec="seconds"),
+            **huella,
+        }
+        guardar_originales_subidos(subidos)
+
+
+def reofrecer_original(archivo):
+    """YouTube no tiene una copia usable del video (la perdió o falló al procesarlo): se puede volver
+    a ofrecer y subir. La fila se queda, con su `subido_en`, porque esa subida contó en el límite."""
+    with bloqueo("originales"):
+        subidos = leer_originales_subidos()
+        if str(archivo) not in subidos:
+            return
+        subidos[str(archivo)]["reofrecer"] = True
+        guardar_originales_subidos(subidos)
+
+
+def ya_subidos(subidos):
+    """Los archivos que tienen una copia en YouTube (sin los que se pueden volver a ofrecer)."""
+    return {archivo for archivo, fila in subidos.items() if not fila.get("reofrecer")}
+
+
+def siguiente_original(excluir=()):
+    """El próximo video propio para ofrecer, sin subirlo: el primero que no se descartó (`excluir`,
+    los que el usuario contestó «No subir») ni se subió ya (aunque ↩️ Deshacer lo haya devuelto)."""
+    try:
+        excluidos = set(excluir) | ya_subidos(leer_originales_subidos())
+    except RegistroOriginalesIlegible as exc:
+        return {"ok": False, "motivo": "registro_ilegible", "detalle": str(exc)}
+    for candidato in candidatos_originales():
+        if candidato["archivo"] not in excluidos:
+            return {"ok": True, **candidato}
+    return {"ok": False, "motivo": "sin_originales"}
+
+
+def subir_original(archivo, uploader=None):
+    """Sube como privado un video propio, sin fecha, y lo deja en pendientes para `programar`.
+
+    No borra ni mueve el archivo: `papelera_original` lo aparta cuando YouTube ya lo procesó. Solo
+    sube lo que `candidatos_originales` ofrece, así un concierto o un borrador nunca llega al canal.
+    Un video ya subido (el servicio se reinició a mitad del paso) devuelve el mismo `video_id`.
+    """
+    archivo = Path(archivo)
+    try:
+        previo = leer_originales_subidos().get(str(archivo))
+    except RegistroOriginalesIlegible as exc:
+        return {"ok": False, "motivo": "registro_ilegible", "detalle": str(exc), "archivo": str(archivo)}
+    if previo and not previo.get("reofrecer"):
+        return {"ok": True, "ya_subido": True, "video_id": previo["video_id"], "titulo": previo["titulo"]}
+    candidato = next((c for c in candidatos_originales() if c["archivo"] == str(archivo)), None)
+    if candidato is None:
+        return {"ok": False, "motivo": "no_es_candidato", "archivo": str(archivo)}
+
+    uploader = uploader or uploader_real()
+    log = ruta_log("subir_original")
+    metadata = {"title": candidato["titulo"], "description": candidato["descripcion"]}
+    # La del archivo que se sube: un render nuevo durante la subida ya no es el que quedó en YouTube.
+    huella = huella_de(archivo)
+    with open(log, "w", encoding="utf-8") as salida, contextlib.redirect_stdout(salida):
+        uploader.cargar_env()
+        youtube, fallo = cliente_de_subida(uploader)
+        if not youtube:
+            return {"ok": False, **fallo, "log": str(log)}
+        try:
+            respuesta = subir_con_rotacion(uploader, youtube, archivo, metadata)
+        except uploader.UploadLimitExceededError:
+            return {"ok": False, "motivo": "limite_canal", "log": str(log)}
+        except SinCredenciales:
+            return {"ok": False, "motivo": "sin_credenciales", "log": str(log)}
+        except HttpError as exc:
+            print(f"Error YouTube API: {exc}")
+            return {"ok": False, "motivo": "error_api", "detalle": str(exc), "log": str(log)}
+
+    video_id = (respuesta or {}).get("id")
+    if not video_id:
+        return {"ok": False, "motivo": "sin_id", "log": str(log)}
+    # Sin álbum: `programar` no anota nada en el registro de álbumes para este video.
+    registrar_pendiente(video_id, metadata["title"], None, datetime.now().astimezone())
+    anotar_original_subido(archivo, video_id, metadata["title"], huella=huella)
+    return {
+        "ok": True,
+        "video_id": video_id,
+        "titulo": metadata["title"],
+        "studio": f"https://studio.youtube.com/video/{video_id}/edit",
+        "log": str(log),
+    }
+
+
+def entrada_de_papelera_original(archivo):
+    """La entrada más nueva de la papelera que guarda ese video propio, o None.
+
+    Sirve cuando `papelera_original` lo movió y su resultado se perdió (el servicio se reinició).
+    """
+    archivo = Path(archivo)
+    entradas = []
+    for raiz in raices_de_originales():
+        papelera = papelera_de(raiz)
+        for nombre in listar_carpetas(papelera):
+            entrada = papelera / nombre
+            try:
+                origen = json.loads((entrada / "origen.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if origen.get("carpeta") == str(archivo) and (entrada / archivo.name).is_file():
+                entradas.append(entrada)
+    return str(max(entradas, key=lambda e: e.name)) if entradas else None
+
+
+def papelera_original(archivo):
+    """Aparta en la papelera de su disco un video propio que YouTube ya procesó.
+
+    Solo mueve el archivo del video (la canción y su trabajo se quedan) y solo si figura como
+    subido: la copia de YouTube es la que queda. La entrada lleva `origen.json` con la marca
+    VIDEO_PROPIO: `restaurar` lo devuelve y `vaciar_papelera` lo borra pasado PLAZO_PAPELERA_S.
+    Nunca escribe en el registro de álbumes. Si ya estaba apartado devuelve la misma entrada.
+    """
+    archivo = Path(archivo)
+    if not archivo.is_file():
+        entrada = entrada_de_papelera_original(archivo)
+        if entrada:
+            return {"ok": True, "album": archivo.name, "papelera": entrada, "original": True}
+        return {"ok": False, "motivo": "archivo_no_existe", "archivo": str(archivo)}
+    raiz = raiz_borrable(archivo, raices_de_originales())
+    if raiz is None:
+        return {"ok": False, "motivo": "archivo_fuera_de_raiz", "archivo": str(archivo)}
+    try:
+        fila = leer_originales_subidos().get(str(archivo))
+    except RegistroOriginalesIlegible as exc:
+        return {"ok": False, "motivo": "registro_ilegible", "detalle": str(exc), "archivo": str(archivo)}
+    if not fila or fila.get("reofrecer"):
+        return {"ok": False, "motivo": "no_esta_subido", "archivo": str(archivo)}
+    if huella_de(archivo) != {"tamano": fila.get("tamano"), "modificado_ns": fila.get("modificado_ns")}:
+        return {"ok": False, "motivo": "archivo_cambiado", "archivo": str(archivo)}
+    entrada = papelera_de(raiz) / f"{datetime.now():%Y%m%d-%H%M%S}-{os.urandom(3).hex()}"
+    try:
+        # Sin exist_ok: una entrada con el mismo nombre es de otro video y no se toca.
+        entrada.mkdir(parents=True)
+    except OSError as exc:
+        return {"ok": False, "motivo": "no_se_pudo_mover", "archivo": str(archivo), "detalle": str(exc)}
+    try:
+        origen = {"carpeta": str(archivo), "album": archivo.name, "eliminado": time.time(), "tipo": VIDEO_PROPIO}
+        (entrada / "origen.json").write_text(json.dumps(origen, ensure_ascii=False), encoding="utf-8")
+        # rename y no shutil.move: si falla, shutil.move copiaría un video de gigas.
+        archivo.rename(entrada / archivo.name)
+    except OSError as exc:
+        shutil.rmtree(entrada, ignore_errors=True)
+        return {"ok": False, "motivo": "no_se_pudo_mover", "archivo": str(archivo), "detalle": str(exc)}
+    return {"ok": True, "album": archivo.name, "papelera": str(entrada), "original": True}
+
+
+def restaurar_original(entrada, destino, raices):
+    """La parte de `restaurar` que devuelve un video propio. Corre con el candado de la papelera."""
+    nombre = destino.name
+    apartado = entrada / nombre
+    if not apartado.is_file():
+        return {"ok": False, "motivo": "ya_no_esta", "album": nombre, "papelera": str(entrada), "original": True}
+    if raiz_borrable(destino, raices) is None:
+        return {"ok": False, "motivo": "carpeta_fuera_de_raiz", "album": nombre, "carpeta": str(destino), "original": True}
+    if destino.exists():
+        return {"ok": False, "motivo": "ya_existe", "album": nombre, "carpeta": str(destino), "original": True}
+    try:
+        apartado.rename(destino)
+    except OSError as exc:
+        return {"ok": False, "motivo": "no_se_pudo_mover", "album": nombre, "detalle": str(exc), "original": True}
+    try:
+        (entrada / "origen.json").unlink()
+        entrada.rmdir()
+    except OSError:
+        pass  # el video ya volvió; lo que quede de la entrada lo borra vaciar_papelera
+    return {"ok": True, "album": nombre, "carpeta": str(destino), "original": True}
+
+
+def video_programado(video_id):
+    """Si `programar` ya dejó programado ese video (su línea en programados.jsonl, que va justo
+    antes de sacarlo de pendientes)."""
+    try:
+        with open(PROGRAMADOS_JSONL, "r", encoding="utf-8") as archivo:
+            lineas = archivo.read().splitlines()
+    except FileNotFoundError:
+        return False
+    for linea in lineas:
+        try:
+            if json.loads(linea).get("video_id") == video_id:
+                return True
+        except (ValueError, AttributeError):
+            continue
+    return False
+
+
+# ---------------------------------------------------------------------------
 # programar
 # ---------------------------------------------------------------------------
 
@@ -1454,6 +2052,28 @@ def es_error_de_conexion(exc):
     if isinstance(exc, ERRORES_DE_CONEXION):
         return True
     return isinstance(exc, OSError) and exc.errno in ERRNOS_DE_RED
+
+
+def cliente_de_subida(uploader):
+    """Prueba las credenciales de subida: (cliente, None) con la primera sana, (None, fallo) si no.
+
+    `fallo` va a la respuesta del paso. Si ninguna se pudo probar por un corte de red, es
+    `sin_conexion` y no `sin_credenciales`: el 2026-11-15 el servicio arrancó antes que el DNS y
+    `programar` avisó dos veces que no había credenciales, y estaban bien.
+    """
+    try:
+        youtube, *_ = uploader.probar_credenciales_disponibles(
+            prefix="upload", es_error_de_red=es_error_de_conexion
+        )
+    except POSIBLES_ERRORES_DE_CONEXION as exc:
+        if not es_error_de_conexion(exc):
+            raise
+        detalle = f"{type(exc).__name__}: {exc}"[:200]
+        print(f"Sin conexion al probar las credenciales de subida: {detalle}")
+        return None, {"motivo": "sin_conexion", "detalle": detalle}
+    if not youtube:
+        return None, {"motivo": "sin_credenciales"}
+    return youtube, None
 
 
 def ejecutar_api(uploader, yt, llamada):
@@ -1758,6 +2378,14 @@ P_DATOS_DE_LA_RETIRADA = re.compile(
     r"(Contenido cuyos derechos de autor se infringen|Solicitud recibida|De):\s*([^\n]+)"
 )
 ESPERA_AVISO_RETIRADO_MS = 30_000
+# El 2026-11-15 /video/<id>/edit tardó de 22 a 42 s en cargar: la espera por defecto (30 s) cortaba.
+ESPERA_PAGINA_STUDIO_MS = 90_000
+# Lo que Studio muestra para un video que no es del canal: el 2026-11-15, lrDI8fXgEjY y
+# byiO8xdI_IQ (borrados) y un id inventado; un video que existe abre sus detalles.
+P_VIDEO_INEXISTENTE = re.compile(r"Vaya, se ha producido un error")
+# Es la página de error genérica de Studio: una falla pasajera también la muestra. Solo cuenta
+# si se repite tras recargar.
+VISTAS_DE_VIDEO_INEXISTENTE = 2
 ESPERA_DIALOGO_RETIRADO_MS = 20_000
 
 
@@ -1772,13 +2400,33 @@ def datos_de_la_retirada(texto):
     return list(datos.values())
 
 
+def aviso_o_error_de_studio(pagina):
+    """Lo primero visible en /video/<id>/edit: "aviso" (Retirado), "error" (la página de error) o
+    None si no apareció ninguno a tiempo. Con los dos a la vista, gana el aviso."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    # Solo lo visible: la espera combinada toma el primero en el orden de la página, y un texto
+    # oculto antes del aviso la dejaría esperando algo que nunca se ve.
+    aviso = pagina.get_by_text("Retirado", exact=True).filter(visible=True).first
+    error = pagina.get_by_text(P_VIDEO_INEXISTENTE).filter(visible=True).first
+    try:
+        aviso.or_(error).first.wait_for(state="visible", timeout=ESPERA_AVISO_RETIRADO_MS)
+    except PlaywrightError:
+        return None
+    if aviso.is_visible():
+        return "aviso"
+    # El aviso pudo cambiar entre la espera y esta mirada: "error" solo con el error a la vista.
+    return "error" if error.is_visible() else None
+
+
 def leer_retiro_en_studio(video_id, abrir_studio=None):
     """Por qué YouTube retiró el video, según Studio.
 
     Solo lee: pulsa el aviso "Retirado" y "Revisar problemas", que abren información, y nada
     dentro del diálogo. Devuelve `estado` "copia_retirada" (con `detalle`, las líneas de quién
     pidió la retirada, y `captura_studio`, None si la captura falló) solo cuando Studio dice que
-    es una copia; cualquier otra cosa, o una página que no se pudo leer, es "otro".
+    es una copia, e "inexistente" cuando muestra su página de error en vez del video en dos cargas
+    seguidas. Cualquier otra cosa, o una página que no se pudo leer, es "otro".
     """
     from playwright.sync_api import Error as PlaywrightError
 
@@ -1787,13 +2435,20 @@ def leer_retiro_en_studio(video_id, abrir_studio=None):
     try:
         with (abrir_studio or pagina_de_studio)() as pagina:
             try:
-                pagina.goto(f"{URL_STUDIO}video/{video_id}/edit", wait_until="domcontentloaded")
-                aviso = pagina.get_by_text("Retirado", exact=True).first
-                try:
-                    aviso.wait_for(state="visible", timeout=ESPERA_AVISO_RETIRADO_MS)
-                except PlaywrightError:
+                url = f"{URL_STUDIO}video/{video_id}/edit"
+                pagina.goto(url, wait_until="domcontentloaded", timeout=ESPERA_PAGINA_STUDIO_MS)
+                visto = aviso_o_error_de_studio(pagina)
+                vistas_de_error = 0
+                while visto == "error":
+                    vistas_de_error += 1
+                    if vistas_de_error >= VISTAS_DE_VIDEO_INEXISTENTE:
+                        return {"estado": "inexistente"}
+                    # A la URL del video y no `reload`: un error de Studio puede cambiar de ruta.
+                    pagina.goto(url, wait_until="domcontentloaded", timeout=ESPERA_PAGINA_STUDIO_MS)
+                    visto = aviso_o_error_de_studio(pagina)
+                if visto is None:
                     return {"estado": "otro", "motivo": "sin_aviso_de_retirado"}
-                aviso.click()
+                pagina.get_by_text("Retirado", exact=True).filter(visible=True).first.click()
                 globo = pagina.locator("ytcp-video-notices-tooltip-body:visible").first
                 globo.wait_for(timeout=ESPERA_AVISO_RETIRADO_MS)
                 if not P_COPIA_RETIRADA.search(globo.inner_text()):
@@ -1830,8 +2485,7 @@ def apartar_copia_retirada(video_id, titulo, retiro, log):
         with bloqueo("publicados"):
             if registro_publicados.leer(REGISTRO_PUBLICADOS).buscar(album) is None:
                 registro_publicados.anotar(REGISTRO_PUBLICADOS, [(album, "subir", video_id)])
-    with bloqueo("estado"):
-        guardar_pendientes([p for p in leer_pendientes() if p["video_id"] != video_id])
+    quitar_pendiente(video_id)
     return {
         "ok": False,
         "motivo": "copia_retirada",
@@ -1972,19 +2626,22 @@ def programar(
     esperar=False,
     reclamo=None,
     revisar=revisar_reclamo_en_studio,
-    activar=activar_monetizacion_en_studio,
+    activar=None,
     uploader=None,
     leer_retiro=leer_retiro_en_studio,
 ):
     uploader = uploader or uploader_real()
+    # Sin un `activar` propio decide ACTIVAR_MONETIZACION: apagado, no se abre Studio para anuncios.
+    if activar is None and ACTIVAR_MONETIZACION:
+        activar = activar_monetizacion_en_studio
     # Un video que se vuelve a programar (su reclamo se liberó) ya no está en pendientes.
     titulo = (buscar_pendiente(video_id) or {}).get("titulo") or titulo_conocido(video_id)
     log = ruta_log("programar")
     with open(log, "w", encoding="utf-8") as salida, contextlib.redirect_stdout(salida):
         uploader.cargar_env()
-        youtube, *_ = uploader.probar_credenciales_disponibles(prefix="upload")
+        youtube, fallo = cliente_de_subida(uploader)
         if not youtube:
-            return {"ok": False, "motivo": "sin_credenciales", "log": str(log)}
+            return {"ok": False, **fallo, "log": str(log)}
         yt = {"cliente": youtube}
         try:
             while True:
@@ -1996,6 +2653,17 @@ def programar(
                         retiro = leer_retiro(video_id)
                     if retiro["estado"] == "copia_retirada":
                         return apartar_copia_retirada(video_id, titulo, retiro, log)
+                    if retiro["estado"] == "inexistente":
+                        # Ni la API ni Studio lo tienen: relanzarlo en cada reinicio solo repite el
+                        # aviso. Si existiera, `mapear_canal` lo lista entre los privados sin fecha.
+                        quitar_pendiente(video_id)
+                        return {
+                            "ok": False,
+                            "motivo": "inexistente",
+                            "video_id": video_id,
+                            "titulo": titulo,
+                            "log": str(log),
+                        }
                 if estado in ("no_existe", "fallo"):
                     return {"ok": False, "motivo": estado, "status": status, "video_id": video_id}
                 if estado == "listo":
@@ -2077,13 +2745,19 @@ def programar(
                 # Con reclamo el video no genera ingresos: no se intenta activar nada.
                 if con_reclamo:
                     monetizacion = {"estado": "omitida", "motivo": "con_reclamo"}
+                elif activar is None:
+                    # El canal no está en el Programa de Socios: el paso fallaría siempre.
+                    monetizacion = {"estado": "omitida", "motivo": "canal_sin_monetizacion"}
                 else:
                     monetizacion = activar_sin_frenar(activar, video_id)
                 # La fecha se elige DESPUÉS del paso de Studio, que tarda minutos: una fecha
                 # calculada antes podría estar ya en el pasado al enviarla.
                 ahora = datetime.now().astimezone().replace(microsecond=0)
                 publica_en = elegir_fecha(
-                    ahora, con_reclamo, momentos_tomados(uploader, yt, ahora, con_reclamo)
+                    ahora,
+                    con_reclamo,
+                    momentos_tomados(uploader, yt, ahora, con_reclamo),
+                    publicar_desde=PUBLICAR_DESDE,
                 )
                 publicado_ahora = publica_en == ahora and not con_reclamo
                 if publicado_ahora:
@@ -2884,9 +3558,9 @@ def mapear_canal(uploader=None, abrir_studio=pagina_de_studio, modulo=None, leer
     listas = {"liberados": [], "sin_impugnar": [], "lista_negra": [], "en_proceso": [], "fallos": []}
     with open(log, "w", encoding="utf-8") as salida, contextlib.redirect_stdout(salida):
         uploader.cargar_env()
-        youtube, *_ = uploader.probar_credenciales_disponibles(prefix="upload")
+        youtube, fallo = cliente_de_subida(uploader)
         if not youtube:
-            return {"ok": False, "motivo": "sin_credenciales", **base}
+            return {"ok": False, **fallo, **base}
         ahora = datetime.now().astimezone()
         yt = {"cliente": youtube}
         try:
@@ -3038,9 +3712,9 @@ def eliminar_video(video_id, retirado=False, uploader=None):
     log = ruta_log("eliminar_video")
     with open(log, "w", encoding="utf-8") as salida, contextlib.redirect_stdout(salida):
         uploader.cargar_env()
-        youtube, *_ = uploader.probar_credenciales_disponibles(prefix="upload")
+        youtube, fallo = cliente_de_subida(uploader)
         if not youtube:
-            return {"ok": False, "motivo": "sin_credenciales", "video_id": video_id, "log": str(log)}
+            return {"ok": False, **fallo, "video_id": video_id, "log": str(log)}
         yt = {"cliente": youtube}
         try:
             titulo = video_id
@@ -3160,9 +3834,9 @@ def sembrar_publicados(uploader=None):
     log = ruta_log("sembrar_publicados")
     with open(log, "w", encoding="utf-8") as salida, contextlib.redirect_stdout(salida):
         uploader.cargar_env()
-        youtube, *_ = uploader.probar_credenciales_disponibles(prefix="upload")
+        youtube, fallo = cliente_de_subida(uploader)
         if not youtube:
-            return {"ok": False, "motivo": "sin_credenciales", "log": str(log)}
+            return {"ok": False, **fallo, "log": str(log)}
         try:
             canal = subidas_del_canal(uploader, {"cliente": youtube})
         except SinCredenciales:
@@ -3258,6 +3932,24 @@ def parse_args(argv=None):
     p.add_argument("--papelera", required=True, help="Entrada de la papelera devuelta por eliminar.")
 
     sub.add_parser("vaciar_papelera", help="Borra lo que lleva más de 24 h en la papelera.")
+
+    p = sub.add_parser(
+        "siguiente_original",
+        help="El próximo video propio (lyric video o letra vieja) para ofrecer subir, sin subirlo.",
+    )
+    p.add_argument(
+        "--excluir", action="append", default=[], help="Archivo que se salta (repetible): los que el usuario descartó."
+    )
+
+    p = sub.add_parser(
+        "subir_original", help="Sube como privado un video propio; `programar` lo programa después."
+    )
+    p.add_argument("--archivo", required=True, help="Archivo devuelto por siguiente_original.")
+
+    p = sub.add_parser(
+        "papelera_original", help="Aparta en la papelera un video propio que YouTube ya procesó."
+    )
+    p.add_argument("--archivo", required=True, help="Archivo que subir_original subió.")
 
     p = sub.add_parser("programar", help="Revisa reclamos y programa la fecha de publicación.")
     p.add_argument("--video-id", required=True)
@@ -3369,6 +4061,12 @@ def main(argv=None):
         return responder(restaurar(args.papelera))
     if args.comando == "vaciar_papelera":
         return responder(vaciar_papelera())
+    if args.comando == "siguiente_original":
+        return responder(siguiente_original(excluir=args.excluir))
+    if args.comando == "subir_original":
+        return responder(subir_original(args.archivo))
+    if args.comando == "papelera_original":
+        return responder(papelera_original(args.archivo))
     if args.comando == "programar":
         reclamo = None if args.reclamo is None else args.reclamo == "si"
         return responder(programar(args.video_id, esperar=args.esperar, reclamo=reclamo))
