@@ -231,6 +231,13 @@ port it goes to port 11434.
   boxes in a diagonal covered everything in between); boxes that touch still leave no gap, and they
   count as one zone in the message. A new attempt adds its boxes to the earlier ones, so the
   censorship only grows.
+- The margin never covers lettering (`buscar_texto`, `texto_de_censura`). When an attempt has
+  something to cover, a third question asks once for the whole cover where the band logo, the album
+  title and any other text are, and the answer is kept in `texto.json` for the next attempts. Inside
+  those boxes only the box the model gave (before the margin) is painted, so anything it marked under
+  a letter is still covered. If that answer cannot be read or the call fails, the attempt still
+  covers as before and the next attempt asks again. Added on 2026-12-04. On Chainsaw Dismemberment -
+  Exquisite Corpse the corpse box started just below the title, and its margin covered the title.
 - The candidate and its boxes live in `data/agente/censura/`: nothing changes inside the album
   folder until Aceptar. An analysis stops after 25 min (`PRESUPUESTO_ANALISIS_S`).
 - A piece where either reply cannot be read does not drop the other boxes, but it is counted:

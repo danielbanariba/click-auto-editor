@@ -1251,6 +1251,29 @@ def cajas_de_censura(album, hasta):
     return cajas
 
 
+def texto_de_censura(album, imagen, cliente):
+    """Dónde están el logo, el título y las demás letras de la portada: [(x1, y1, x2, y2)] en píxeles.
+
+    Se le pregunta al modelo una vez por álbum y queda en `texto.json`. Si la respuesta no se puede
+    leer o la pregunta falla, no hay texto que respetar en este intento, nada se anota y el próximo
+    vuelve a preguntar: la censura no se cae por esto.
+    """
+    archivo = datos_de_censura(album) / "texto.json"
+    try:
+        return [tuple(caja) for caja in json.loads(archivo.read_text(encoding="utf-8"))]
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        texto = censura_portadas.buscar_texto(imagen, cliente)
+    except censura_portadas.ErrorDeCensura:
+        return []
+    if texto is None:
+        return []
+    archivo.parent.mkdir(parents=True, exist_ok=True)
+    escribir_json(archivo, [list(caja) for caja in texto])
+    return texto
+
+
 def a_censura(carpeta):
     """Aparta el álbum de su carpeta de origen en Censura/ y anota de dónde salió.
 
@@ -1307,8 +1330,9 @@ def censurar(carpeta, intento, cliente=None):
 
     Intento 1 mira la imagen entera, el 2 cuatro pedazos y del 3 en adelante nueve más la entera.
     Suma las cajas de los intentos anteriores: la censura solo crece. La sangre, las heridas y el
-    gore sin nombre no se tapan ni se anuncian, tampoco los que anotó un intento anterior. Solo lee la portada y escribe
-    en `DIR_CENSURA_DATOS`: nada cambia dentro de la carpeta del álbum hasta `aceptar_censura`, y
+    gore sin nombre no se tapan ni se anuncian, tampoco los que anotó un intento anterior. El margen
+    de las cajas no tapa las letras (el logo, el título): se preguntan una vez por álbum, solo si
+    hay algo que tapar. Solo lee la portada y escribe en `DIR_CENSURA_DATOS`: nada cambia dentro de la carpeta del álbum hasta `aceptar_censura`, y
     repetir un intento (el servicio se reinició a mitad) reemplaza sus cajas. Nunca corre con un
     render ni con la narración de los videos por país en marcha, y al terminar descarga el modelo
     de la GPU, haya salido bien o mal.
@@ -1332,6 +1356,10 @@ def censurar(carpeta, intento, cliente=None):
     fallo = None
     try:
         busqueda = censura_portadas.buscar_cajas(imagen, intento, cliente)
+        nuevas = [caja for caja in busqueda.cajas if censura_portadas.se_tapa(caja[0])]
+        anteriores = [caja for caja in cajas_de_censura(album, intento - 1) if censura_portadas.se_tapa(caja[0])]
+        marcadas = [caja[1:] for caja in [*anteriores, *nuevas]]
+        texto = texto_de_censura(album, imagen, cliente) if marcadas else []
     except censura_portadas.ErrorDeCensura as exc:
         fallo = exc
     finally:
@@ -1341,23 +1369,20 @@ def censurar(carpeta, intento, cliente=None):
             "ok": False, "motivo": fallo.motivo, "detalle": fallo.detalle, "album": album,
             "intento": intento, "descargado": descargado,
         }
-    nuevas = [caja for caja in busqueda.cajas if censura_portadas.se_tapa(caja[0])]
 
     datos = datos_de_censura(album)
     datos.mkdir(parents=True, exist_ok=True)
-    anteriores = [caja for caja in cajas_de_censura(album, intento - 1) if censura_portadas.se_tapa(caja[0])]
-    zonas = censura_portadas.ampliar_cajas(
-        [caja[1:] for caja in [*anteriores, *nuevas]], *imagen.size
-    )
+    zonas = censura_portadas.ampliar_cajas(marcadas, *imagen.size)
     candidata = datos / "candidata.png"
-    if zonas:
-        censura_portadas.pintar_cajas(imagen, zonas).save(candidata)
+    pintada = censura_portadas.pintar_cajas(imagen, zonas, texto, marcadas) if zonas else None
+    if pintada:
+        pintada.save(candidata)
     else:
         candidata.unlink(missing_ok=True)
     original = vista_para_el_celular(imagen, datos / "vista_original.jpg")
     censurada = None
-    if zonas:
-        censurada = vista_para_el_celular(censura_portadas.pintar_cajas(imagen, zonas), datos / "vista_censurada.jpg")
+    if pintada:
+        censurada = vista_para_el_celular(pintada, datos / "vista_censurada.jpg")
     # Lo último: con las cajas anotadas, el intento cuenta como hecho.
     escribir_json(datos / f"cajas_{intento}.json", [list(caja) for caja in nuevas])
     etiquetas = []
@@ -1372,6 +1397,7 @@ def censurar(carpeta, intento, cliente=None):
         "encontradas": etiquetas,
         "nuevas": len(nuevas),
         "zonas": censura_portadas.contar_zonas(zonas),
+        "texto": len(texto),
         "pedazos": busqueda.pedazos,
         "sin_leer": busqueda.sin_leer,
         "original": str(original),
