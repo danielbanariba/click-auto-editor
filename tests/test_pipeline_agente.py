@@ -1457,8 +1457,8 @@ class TestCensura(unittest.TestCase):
         self.assertTrue(pa.a_censura(carpeta)["ok"])
         return self.censura / nombre
 
-    def censurar(self, carpeta, intento, *respuestas):
-        OllamaFalso(list(respuestas)).parchar(self)
+    def censurar(self, carpeta, intento, *respuestas, gore=()):
+        OllamaFalso(list(respuestas), gore=gore).parchar(self)
         return pa.censurar(carpeta, intento)
 
     def candidata(self, album):
@@ -1539,12 +1539,14 @@ class TestCensura(unittest.TestCase):
         self.assertEqual(resultado["encontradas"], ["pene"])
         self.assertEqual(resultado["zonas"], 1)
         self.assertIs(resultado["descargado"], True)
-        # La caja del modelo es (100, 80)-(200, 160); ampliada llega a (50, 40)-(250, 200).
+        # La caja del modelo es (100, 80)-(200, 160). Crecería la mitad de cada lado, pero el tope
+        # es el 8 % del lado corto (16 px): ampliada llega a (84, 64)-(216, 176).
         candidata = self.candidata(carpeta.name)
         self.assertEqual(candidata.getpixel((150, 100)), (0, 0, 0))
-        self.assertEqual(candidata.getpixel((55, 45)), (0, 0, 0))
-        self.assertEqual(candidata.getpixel((245, 195)), (0, 0, 0))
-        self.assertEqual(candidata.getpixel((45, 100)), self.COLOR)
+        self.assertEqual(candidata.getpixel((85, 65)), (0, 0, 0))
+        self.assertEqual(candidata.getpixel((215, 175)), (0, 0, 0))
+        self.assertEqual(candidata.getpixel((80, 100)), self.COLOR)
+        self.assertEqual(candidata.getpixel((150, 180)), self.COLOR)
         self.assertEqual(candidata.getpixel((10, 10)), self.COLOR)
         # Las dos vistas para el celular existen, y la original sigue sin censura.
         self.assertEqual(Image.open(resultado["original"]).convert("RGB").getpixel((150, 100)), self.COLOR)
@@ -1567,6 +1569,51 @@ class TestCensura(unittest.TestCase):
         self.assertEqual(candidata.getpixel((30, 20)), (0, 0, 0))
         # Y no se tapa de más: lo que ninguna caja alcanza sigue como estaba.
         self.assertEqual(candidata.getpixel((5, 150)), self.COLOR)
+
+    def test_la_sangre_las_heridas_y_el_gore_suelto_no_se_tapan_ni_se_anuncian(self):
+        # Defecto (2026-12-04, Implied - Life To Die): el modelo marcó «sangre» en cajas de media
+        # portada y salió todo negro, título y logo incluidos. El usuario: «yo solo quiero que
+        # censure esto» (el torso desnudo y abierto). Lo desnudo y las vísceras se siguen tapando.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+
+        resultado = self.censurar(
+            carpeta, 1, respuesta_con(("female nipple", (100, 100, 150, 200))),
+            gore=[respuesta_con(
+                ("blood", (0, 0, 1000, 1000)), ("open wounds", (600, 0, 1000, 500)), ("gore", (0, 500, 1000, 1000)),
+                ("exposed organs or entrails", (700, 600, 800, 900)),
+            )],
+        )
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(resultado["encontradas"], ["pezón", "vísceras"])
+        self.assertEqual(resultado["zonas"], 2)
+        candidata = self.candidata(carpeta.name)
+        # Pezón: caja (40, 20)-(60, 40). Vísceras: caja (280, 120)-(320, 180).
+        self.assertEqual(candidata.getpixel((50, 30)), (0, 0, 0))
+        self.assertEqual(candidata.getpixel((300, 150)), (0, 0, 0))
+        # Lo que solo cubría la sangre, las heridas o el gore suelto queda como estaba.
+        for punto in ((5, 195), (200, 100), (395, 5), (395, 195)):
+            self.assertEqual(candidata.getpixel(punto), self.COLOR, punto)
+        self.assertEqual(
+            [caja[0] for caja in json.loads((self.datos / pa.slug(carpeta.name) / "cajas_1.json").read_text())],
+            ["female nipple", "exposed organs or entrails"],
+        )
+
+    def test_la_sangre_que_anoto_un_intento_anterior_tampoco_se_tapa(self):
+        # Defecto: las cajas de sangre que dejó la versión anterior en cajas_1.json volvían a
+        # tapar toda la portada al pulsar «Volver a analizar».
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        datos = self.datos / pa.slug(carpeta.name)
+        datos.mkdir(parents=True, exist_ok=True)
+        (datos / "cajas_1.json").write_text(json.dumps([["blood", 0, 0, 400, 200]]), encoding="utf-8")
+
+        resultado = self.censurar(carpeta, 2, respuesta_con(("penis", (0, 0, 100, 100))), "[]", "[]", "[]")
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(resultado["zonas"], 1)
+        candidata = self.candidata(carpeta.name)
+        self.assertEqual(candidata.getpixel((10, 5)), (0, 0, 0))
+        self.assertEqual(candidata.getpixel((395, 195)), self.COLOR)
 
     def test_repetir_el_mismo_intento_reemplaza_sus_cajas_y_no_las_duplica(self):
         # Defecto: un análisis relanzado tras un reinicio sumaba dos veces el mismo intento.
