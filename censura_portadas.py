@@ -158,6 +158,9 @@ TOLERANCIA_DENTRO_PX = 1.0
 # mismas y no un cuerpo (2026-12-05, Detrimento: las dos cajas del logo caían 97 % y 100 % dentro; en
 # los demás análisis guardados ninguna caja pasaba del 50 %).
 FRACCION_EN_LAS_LETRAS = 0.9
+# Una zona de letras más grande que esta parte de la portada no se cree: dejaría a la vista el gore que
+# cae debajo. En 8 portadas reales la más grande, logo y título juntos, era el 37 % (2026-12-05).
+TOPE_LETRAS = 0.5
 
 
 def etiqueta_legible(etiqueta):
@@ -263,6 +266,12 @@ def fraccion_dentro(caja, otra):
     if ancho <= 0 or alto <= 0 or area <= 0:
         return 0.0
     return ancho * alto / area
+
+
+def letras_creibles(texto, ancho, alto):
+    """Las zonas de letras que no pasan TOPE_LETRAS de la portada: una más grande es un error del
+    modelo, y con ella un cadáver o unas vísceras quedarían sin tapar."""
+    return [zona for zona in texto if (zona[2] - zona[0]) * (zona[3] - zona[1]) <= TOPE_LETRAS * ancho * alto]
 
 
 def son_letras(caja, texto):

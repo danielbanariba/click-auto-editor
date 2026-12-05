@@ -297,6 +297,10 @@ fewer sexual zones on 2026-11-13. The question lists what was found in Spanish (
   Detrimento - EP 2018 the model took the spiky logo for "severed body parts", and the two boxes, 97 %
   and 100 % inside the logo, covered it entirely. In the other stored analyses no box was even 50 %
   inside the lettering.
+- A text box larger than half the cover (`TOPE_LETRAS`, `letras_creibles`) is ignored, for the cut
+  and for the 90 % rule alike: with one, a wrong answer would leave every corpse under it visible and
+  unnamed. On 8 real covers the largest one, logo and title together, was 37 %. Added on 2026-12-05,
+  from the review of this change.
 - The candidate and its boxes live in `data/agente/censura/`: nothing changes inside the album
   folder until Aceptar. An analysis stops after 25 min (`PRESUPUESTO_ANALISIS_S`); the photo
   question, every detection, every confirmation and the lettering question count against it.

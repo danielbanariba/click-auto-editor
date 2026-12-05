@@ -1618,6 +1618,7 @@ def censurar(carpeta, intento, cliente=None):
 
     datos = datos_de_censura(album)
     datos.mkdir(parents=True, exist_ok=True)
+    texto = censura_portadas.letras_creibles(texto, *imagen.size)
     pintada, zonas = censura_portadas.tapar(imagen, todas, texto)
     candidata = datos / "candidata.png"
     if pintada:
