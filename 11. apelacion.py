@@ -1665,9 +1665,12 @@ def claimant_matches_filter(page, filtros):
     return any(f in text for f in filtros)
 
 
-P_RECLAMANTES_HEADER = re.compile(r"(reclamantes|claimants)", re.IGNORECASE)
+# Desde el 2026-12-04 Studio titula el bloque "Solicitantes" (antes "Reclamantes") y la sección
+# siguiente "Consecuencia en el video".
+P_RECLAMANTES_HEADER = re.compile(r"(reclamantes|solicitantes|claimants)", re.IGNORECASE)
 P_NEXT_SECTION = re.compile(
-    r"^(impacto|qu[eé] puedes|monetizaci[oó]n|tipo de contenido|contenido encontrado|impact|what you can)",
+    r"^(impacto|consecuencia|qu[eé] puedes|monetizaci[oó]n|tipo de contenido|contenido encontrado|impact|"
+    r"what you can)",
     re.IGNORECASE,
 )
 P_VER_DETALLES_BTN = re.compile(r"^(ver detalles|see details)$", re.IGNORECASE)
@@ -1702,7 +1705,7 @@ ESPERA_BOTONES_S = 30
 # Tras "Ver detalles" el diálogo abre y el bloque "Reclamantes" carga un momento después.
 ESPERA_DIALOGO_S = 8
 MAX_RECLAMOS_POR_VIDEO = 20
-P_RECLAMANTES_ENCABEZADO = re.compile(r"^(reclamantes|claimants)$", re.IGNORECASE)
+P_RECLAMANTES_ENCABEZADO = re.compile(r"^(reclamantes|solicitantes|claimants)$", re.IGNORECASE)
 # Solo acorta la espera de un video limpio; la clasificación del reclamo es de pipeline_agente.
 P_SIN_RECLAMOS = re.compile(
     r"(no se han encontrado reclamaciones|no se encontraron problemas|no claims found|"
