@@ -171,11 +171,13 @@ def test_parsear_portada_de_la_ficha_real():
     assert fm.parsear_portada("<html><body><h1>sin portada</h1></body></html>") is None
 
 
-def test_generos_activos_reales_sin_el_encabezado():
+def test_generos_activos_sin_el_encabezado(tmp_path):
     # Defecto: el encabezado "Nombre" del archivo tomado como un género (todo estilo con "nombre" pasaría) o
-    # una columna corrida que deja la lista vacía.
-    generos = fm.leer_generos(config.PROJECT_ROOT / "generos_activos.txt")
-    assert "Nombre" not in generos and "Death Metal" in generos and "Porngrind" in generos
+    # una columna corrida (el ID o los artículos en vez del nombre). El formato es el de generos_activos.txt.
+    ruta = tmp_path / "generos_activos.txt"
+    ruta.write_text("ID\tArticulos\tNombre\r\n2\t13\tAtmospheric Death Metal\r\n7\t13\tBeatdown Hardcore\n\n",
+                    encoding="utf-8")
+    assert fm.leer_generos(ruta) == ["Atmospheric Death Metal", "Beatdown Hardcore"]
 
 
 # --- filtros de la selección -------------------------------------------------------------------------
