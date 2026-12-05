@@ -49,6 +49,9 @@ from config import PROJECT_ROOT
 
 ESTADO_JSON = pa.DIR_AGENTE / "servicio.json"
 ESPERA_TELEGRAM_S = 20
+# Con un paso corriendo: el servicio mira los pasos recién cuando vuelve de esperar mensajes, y con la
+# espera larga un paso de 0 s se veía a los 20 s. Un ⏭️ Saltar tardaba ~40 s en traer la oferta (2026-12-05).
+ESPERA_TELEGRAM_CON_PASOS_S = 1
 # Tope de la espera creciente con Telegram caído: la espera frena todo el ciclo,
 # y las tareas terminadas se atienden recién al volver.
 PAUSA_TELEGRAM_MAX_S = 60
@@ -2261,7 +2264,8 @@ class Servicio:
 
     def atender_telegram(self):
         try:
-            actualizaciones = self.telegram.actualizaciones(self.estado["offset"], ESPERA_TELEGRAM_S)
+            espera = ESPERA_TELEGRAM_CON_PASOS_S if self.tareas else ESPERA_TELEGRAM_S
+            actualizaciones = self.telegram.actualizaciones(self.estado["offset"], espera)
         except ERRORES_TELEGRAM as exc:
             self.fallo_telegram(exc)
             # 5 s, 10 s, 20 s... hasta PAUSA_TELEGRAM_MAX_S; el exponente se acota para no crecer sin fin.

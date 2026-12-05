@@ -33,8 +33,10 @@ class TelegramFalso:
         self.updates = []
         self.siguiente_update = 1
         self.falla = None
+        self.esperas = []
 
     def actualizaciones(self, offset, espera):
+        self.esperas.append(espera)
         if self.falla:
             raise self.falla
         pendientes = [u for u in self.updates if u["update_id"] >= offset]
@@ -212,6 +214,27 @@ class BaseServicio(unittest.TestCase):
         self.lanzador.terminar("renderizar", {"ok": True, "album": nombre, "carpeta": carpeta})
         self.servicio.paso()
         return carpeta
+
+
+class TestEsperaDeTelegram(BaseServicio):
+    def test_con_un_paso_corriendo_no_espera_20_s_para_ver_su_resultado(self):
+        # Defecto (2026-12-05): el servicio esperaba mensajes hasta 20 s y recién después miraba los pasos.
+        # Un ⏭️ Saltar (0 s de trabajo) y la búsqueda siguiente (4 s) tardaban unos 40 s en traer la oferta.
+        self.album_en_cola("Banda - Disco")
+        self.servicio.paso()  # lanza la búsqueda
+
+        self.assertEqual(self.lanzador.lanzados("buscar"), [["buscar"]])
+        self.assertEqual(self.telegram.esperas[-1], sp.ESPERA_TELEGRAM_CON_PASOS_S)
+        self.assertLessEqual(sp.ESPERA_TELEGRAM_CON_PASOS_S, 2)
+
+    def test_sin_pasos_corriendo_espera_los_mensajes_como_siempre(self):
+        # Defecto que atrapa: preguntarle a Telegram cada segundo aunque nada esté corriendo.
+        self.preguntar_antes_de_renderizar()
+        self.assertEqual(self.servicio.tareas, [])
+
+        self.servicio.paso()
+
+        self.assertEqual(self.telegram.esperas[-1], sp.ESPERA_TELEGRAM_S)
 
 
 class TestAprobacion(BaseServicio):
