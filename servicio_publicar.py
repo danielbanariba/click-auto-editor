@@ -1509,17 +1509,21 @@ class Servicio:
     def tras_censurar(self, resultado, argumentos):
         carpeta = valor(argumentos, "--carpeta")
         album = Path(carpeta).name
+        # Antes que todo: un modelo que quedó cargado se avisa aunque el álbum ya no esté o el análisis
+        # siga en cola. Una vez por racha: con la GPU ocupada se reintenta cada pocos minutos.
+        if resultado.get("descargado") is False:
+            self.avisar_una_vez(
+                "modelo_cargado",
+                f"⚠️ El modelo que analizó la portada de {album} sigue cargado en la GPU. Un render "
+                "ahora puede fallar por falta de memoria: revisá `ollama ps`.",
+            )
+        elif resultado.get("descargado") is True:
+            self.avisos.discard("modelo_cargado")
         entrada = self.estado["censura"].get(album)
         if entrada is None:
             log.warning("Terminó el análisis de %s, que ya no está en el estado", album)
             return
         motivo = resultado.get("motivo")
-        # Antes que todo: un modelo que quedó cargado se avisa aunque el análisis siga en cola.
-        if resultado.get("descargado") is False:
-            self.avisar(
-                f"⚠️ El modelo que analizó la portada de {album} sigue cargado en la GPU. Un render "
-                "ahora puede fallar por falta de memoria: revisá `ollama ps`."
-            )
         if motivo in ("render_en_curso", "narracion_en_curso"):
             # Se resuelve solo cuando termine el render o la narración: el análisis sigue en cola.
             return

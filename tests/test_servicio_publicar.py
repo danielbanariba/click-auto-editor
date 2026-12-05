@@ -1099,13 +1099,20 @@ class TestCensurar(BaseServicio):
         # de gpu_ocupada, y el modelo quedaba en la GPU sin que nadie se enterara.
         self.mandar_a_censura()
 
-        self.lanzador.terminar(
-            "censurar", {"ok": False, "motivo": "gpu_ocupada", "detalle": "entró 84 %", "descargado": False}
-        )
+        cargado = {"ok": False, "motivo": "gpu_ocupada", "detalle": "entró 84 %", "descargado": False}
+        self.lanzador.terminar("censurar", cargado)
         self.servicio.paso()
 
-        textos = [m["texto"] for m in self.telegram.mensajes]
-        self.assertTrue(any("sigue cargado en la GPU" in t for t in textos), textos[-2:])
+        def avisos():
+            return sum("sigue cargado en la GPU" in m["texto"] for m in self.telegram.mensajes)
+
+        self.assertEqual(avisos(), 1)
+        # Si la descarga sigue fallando en cada reintento, no avisa cada 5 minutos.
+        self.ahora += sp.ESPERA_GPU_CENSURA_S
+        self.servicio.paso()
+        self.lanzador.terminar("censurar", cargado)
+        self.servicio.paso()
+        self.assertEqual(avisos(), 1)
 
     def test_un_reinicio_a_mitad_del_analisis_lo_vuelve_a_lanzar(self):
         # Defecto: perder el análisis y dejar el álbum en Censura/ sin que nadie lo vuelva a mirar.

@@ -1610,10 +1610,12 @@ def censurar(carpeta, intento, cliente=None):
     # Sin poder leerla no se frena: la carga de abajo igual mira si el modelo entró entero. Lo que ya
     # ocupa el propio modelo (un análisis cortado por un reinicio) es lugar suyo, no de otro programa.
     libre = vram_libre_mib()
-    if libre is not None and libre + cliente.vram_en_uso_mib() < VRAM_LIBRE_CENSURA_MIB:
+    propia = cliente.vram_en_uso_mib() if libre is not None else 0
+    if libre is not None and libre + propia < VRAM_LIBRE_CENSURA_MIB:
+        suyos = f" (más {propia} que ya ocupa el modelo)" if propia else ""
         return {
             "ok": False, "motivo": "gpu_ocupada", "album": album, "intento": intento,
-            "detalle": f"{libre} MiB libres en la GPU, y el modelo necesita {VRAM_LIBRE_CENSURA_MIB}",
+            "detalle": f"{libre} MiB libres en la GPU{suyos}, y el modelo necesita {VRAM_LIBRE_CENSURA_MIB}",
         }
     portada = elegir_portada(carpeta)
     if portada is None:

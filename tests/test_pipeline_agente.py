@@ -2063,14 +2063,18 @@ class TestCensura(unittest.TestCase):
         # Defecto: un /api/ps que falla tiraba el análisis entero, y antes no se consultaba al cargar.
         carpeta = self.en_censura("Banda - Disco (2020)")
         ollama = OllamaFalso(entera=[self.PENE], confirmar=self.CONFIRMA).parchar(self)
-        respuestas = iter([RespuestaFalsa(500, {"error": "no"})])  # solo la de la carga falla
+        fallidas = []
 
         def ps(url, timeout=None):
-            return next(respuestas, None) or ollama.get(url, timeout)
+            if not fallidas and urlparse(url).path == "/api/ps":  # solo la de la carga falla
+                fallidas.append(url)
+                return RespuestaFalsa(500, {"error": "no"})
+            return ollama.get(url, timeout)
 
         with mock.patch.object(pa, "vram_libre_mib", return_value=None), mock.patch.object(requests, "get", ps):
             resultado = pa.censurar(carpeta, 1)
 
+        self.assertEqual(len(fallidas), 1)
         self.assertTrue(resultado["ok"], resultado)
         self.assertEqual(resultado["encontradas"], ["pene"])
 
