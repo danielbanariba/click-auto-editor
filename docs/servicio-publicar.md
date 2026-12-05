@@ -212,7 +212,11 @@ albums still come from DeathGrind as always; metal-tracker only ranks the queue 
        action Stop: sharing stops when the download completes (the tracker's rules ask for no ratio);
     5. when it completes, removes the torrent (keeping the files) and moves `metal-tracker/Banda - Álbum (año)`
        to the first render source, because `renderizar` only takes albums from `DIRS_ORIGEN_RENDER`;
-    6. then the album renders and uploads like an approved queue album.
+    6. then the album renders and uploads like an approved queue album. In list mode it joins the list
+       instead, like ➕, and renders with ▶️. The question and the download notice say so. The mode that
+       counts is the one when the download ends, as for an accepted censorship. Added on 2026-12-05,
+       after "ahorita estoy en modo lista? osea aun estoy creando la lista": the download rendered and
+       uploaded right away, outside the list.
   - With no progress for 30 min (no seeds) or after 6 h, it gives up, removes the torrent and cleans up a partial
     download. Paused or stopped torrents never count as stalled. Nothing that may hold the album is deleted:
     - a torrent at 100 % whose files are not in the host folder (`sin_archivos`, a wrong container path) stays in

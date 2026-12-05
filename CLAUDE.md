@@ -67,7 +67,7 @@ User decisions that hold everywhere:
   - `nuevo`: one in the usual order (newest first);
   - `metal_tracker` (2026-12-04): a recent metal-tracker release that is not downloaded yet, offered with
     ⬇️ Descargar / ⏭️ Saltar. Descargar downloads it through the user's qBittorrent and renders it with no
-    second question.
+    second question; in list mode (`/crear_lista`) it joins the list instead.
 
   Each offer is logged with its turn, so the views of each side can be compared. Since 2026-12-04 ("quiero empezar
   ya a descargar en metal traker") metal-tracker is also a download source. Downloads go only through `fuentes/`;

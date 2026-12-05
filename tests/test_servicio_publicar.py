@@ -4747,6 +4747,49 @@ class TestMetalTracker(BaseServicio):
         self.assertEqual(self.lanzador.lanzados("subir"), [["subir", "--carpeta", carpeta]])
         self.assertEqual(len(self.con_botones()), preguntas_antes)
 
+    def test_en_modo_lista_la_oferta_dice_que_lo_suma_a_la_lista(self):
+        # Defecto (2026-12-05, «ahorita estoy en modo lista? osea aun estoy creando la lista»): la
+        # oferta prometía renderizarlo y subirlo aunque el usuario estuviera armando una lista.
+        escribir_en(self.telegram, "/crear_lista")
+        self.servicio.paso()
+
+        texto = self.preguntar_metal_tracker()["texto"]
+
+        self.assertIn("lo sumo a la lista", texto)
+        self.assertNotIn("lo renderizo y lo subo", texto)
+
+    def test_en_modo_lista_lo_bajado_va_a_la_lista_sin_renderizarse(self):
+        # Defecto: el estreno bajado se renderizaba y se subía enseguida, fuera de la lista.
+        escribir_en(self.telegram, "/crear_lista")
+        self.servicio.paso()
+        self.descargar()
+        self.assertIn("si sale bien, lo sumo a la lista", self.telegram.mensajes[-1]["texto"])
+        busquedas = len(self.lanzador.lanzados("buscar"))
+
+        self.lanzador.terminar("descargar_metal_tracker", self.bajado())
+        self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("renderizar"), [])
+        self.assertEqual((self.servicio.estado["lista"], self.servicio.estado["aceptados"]), ([self.ALBUM], []))
+        textos = [m["texto"] for m in self.telegram.mensajes]
+        self.assertIn(f"✅ Bajé {self.ALBUM} de metal-tracker y lo sumé a la lista (1).", textos)
+        # La búsqueda que sigue armando la lista, lanzada después de la descarga, no lo vuelve a ofrecer.
+        self.assertEqual(len(self.lanzador.lanzados("buscar")), busquedas + 1)
+        self.assertIn(f"--excluir={self.ALBUM}", self.lanzador.lanzados("buscar")[-1])
+
+    def test_decide_el_modo_en_que_esta_el_servicio_al_terminar_la_descarga(self):
+        # Defecto: /crear_lista durante la descarga no cuenta y el álbum se renderiza fuera de la
+        # lista que el usuario empezó a armar (lo mismo hace una censura aceptada).
+        self.descargar()
+        escribir_en(self.telegram, "/crear_lista")
+        self.servicio.paso()
+
+        self.lanzador.terminar("descargar_metal_tracker", self.bajado())
+        self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("renderizar"), [])
+        self.assertEqual(self.servicio.estado["lista"], [self.ALBUM])
+
     def test_con_la_gpu_ocupada_el_album_bajado_espera_su_render_aceptado(self):
         # Defecto: el camino nuevo lanza el render encima de un análisis de portada; el de la
         # aprobación común lo deja en `aceptados` y avanzar_album lo renderiza al terminar.

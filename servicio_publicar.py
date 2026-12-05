@@ -1242,6 +1242,15 @@ class Servicio:
         album = resultado.get("album") or bajando.get("album") or f"el estreno {id_metal_tracker_de(argumentos)}"
         if resultado.get("ok") and resultado.get("carpeta"):
             self.avisos.clear()
+            # Lo mismo que ➕ o «Renderizar y subir», según el modo en que esté el servicio ahora
+            # (2026-12-05: en modo lista se renderizaba y se subía enseguida, fuera de la lista).
+            if self.estado["modo_lista"]:
+                nombre = Path(resultado["carpeta"]).name
+                if nombre not in self.estado["lista"]:
+                    self.estado["lista"].append(nombre)
+                self.guardar()
+                self.avisar(f"✅ Bajé {album} de metal-tracker y lo sumé a la lista ({len(self.estado['lista'])}).")
+                return
             # Como si el usuario hubiera aprobado un álbum de la cola en esa carpeta: no pregunta de nuevo.
             self.aceptar_album(resultado["carpeta"])
             return
@@ -2404,7 +2413,10 @@ class Servicio:
             lineas.append(f"⬇️ Descargas: {lanzamiento['descargas']:,}".replace(",", "."))
         if lanzamiento.get("url"):
             lineas.append(f"🔗 {lanzamiento['url']}")
-        cierre = "¿Lo descargo? Si lo bajo, lo renderizo y lo subo sin volver a preguntar."
+        if self.estado["modo_lista"]:
+            cierre = "¿Lo descargo? Si lo bajo, lo sumo a la lista."
+        else:
+            cierre = "¿Lo descargo? Si lo bajo, lo renderizo y lo subo sin volver a preguntar."
         texto = "\n".join(lineas) + f"{enlace}\n\n{cierre}"
         self.preguntar(
             "metal_tracker",
@@ -2475,7 +2487,8 @@ class Servicio:
         self.estado["descargando_metal_tracker"] = {"id": id_lanzamiento, "album": album}
         self.guardar()
         self.lanzar_paso("descargar_metal_tracker", f"--id={id_lanzamiento}")
-        self.avisar(f"⬇️ Descargando {album} de metal-tracker; te aviso si falla y, si sale bien, sigo con el render.")
+        despues = "lo sumo a la lista" if self.estado["modo_lista"] else "sigo con el render"
+        self.avisar(f"⬇️ Descargando {album} de metal-tracker; te aviso si falla y, si sale bien, {despues}.")
 
     def respuesta_censura(self, accion, pregunta):
         self.seguir_con_la_censura(accion, pregunta, pregunta["intento"] + 1)
