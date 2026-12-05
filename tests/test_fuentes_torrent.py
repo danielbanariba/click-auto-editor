@@ -104,7 +104,8 @@ def sitio_falso(login="ok", descarga=(200, TORRENT, {})):
         if request.url == f"{HOST}/":
             return 200, PAGINA_INICIO
         if "/torrents/download/id/" in request.url:
-            return descarga
+            # Una lista se sirve en orden, una respuesta por pedido.
+            return descarga.pop(0) if isinstance(descarga, list) else descarga
         return 404, "no existe"
 
     return http_falso(responder)
@@ -240,6 +241,53 @@ def test_respuesta_que_no_es_torrent_es_torrent_invalido(cuerpo):
     with pytest.raises(tr.ErrorDescarga) as exc:
         sesion.bajar_torrent(370492)
     assert exc.value.motivo == "torrent_invalido"
+
+
+PAGINA_PASAJERA = ("<html><head><title>Aviso</title><script>var x = 1;</script></head>"
+                   "<body><p>Servidor ocupado: probá de nuevo en un minuto</p></body></html>")
+HTML = {"Content-Type": "text/html"}
+
+
+def descargas_pedidas(adaptador):
+    return [p for p in adaptador.peticiones if "/torrents/download/id/" in p.url]
+
+
+def test_una_pagina_html_pasajera_se_vuelve_a_pedir_una_vez(capsys):
+    # Defecto que atrapa (2026-12-05): una página HTML pasajera del sitio en lugar del .torrent hacía fallar la
+    # descarga aprobada, y el estreno no se volvía a ofrecer; 15 minutos después el mismo pedido traía el torrent.
+    esperas = []
+    http, adaptador = sitio_falso(descarga=[(200, PAGINA_PASAJERA, HTML), (200, TORRENT, {})])
+    sesion = tr.SesionMetalTracker(USUARIO, CLAVE, sesion=http, dormir=esperas.append)
+    sesion.iniciar()
+
+    assert sesion.bajar_torrent(370492) == TORRENT
+
+    assert len(descargas_pedidas(adaptador)) == 2
+    assert tr.ESPERA_REINTENTO_TORRENT_S in esperas
+    # Lo que decía la página queda en el log del paso, sin el código de la página.
+    salida = capsys.readouterr().out
+    assert "Servidor ocupado: probá de nuevo en un minuto" in salida
+    assert "var x" not in salida
+
+
+def test_si_la_pagina_html_vuelve_a_salir_no_insiste_mas():
+    # Defecto que atrapa: insistir sin fin contra un sitio que pide no hacerlo.
+    sesion, adaptador = sesion_mt(descarga=(200, PAGINA_PASAJERA, HTML))
+    sesion.iniciar()
+    with pytest.raises(tr.ErrorDescarga) as exc:
+        sesion.bajar_torrent(370492)
+    assert exc.value.motivo == "torrent_invalido"
+    assert len(descargas_pedidas(adaptador)) == 2
+
+
+def test_la_pagina_de_login_no_se_reintenta():
+    # Defecto que atrapa: esperar un minuto y volver a pedir con una sesión que ya no sirve.
+    sesion, adaptador = sesion_mt(descarga=(200, PAGINA_LOGIN, HTML))
+    sesion.iniciar()
+    with pytest.raises(tr.ErrorDescarga) as exc:
+        sesion.bajar_torrent(370492)
+    assert exc.value.motivo == "login_fallido"
+    assert len(descargas_pedidas(adaptador)) == 1
 
 
 @pytest.mark.parametrize("estado, motivo", [(404, "torrent_invalido"), (403, "login_fallido"),

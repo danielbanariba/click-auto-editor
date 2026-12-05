@@ -35,6 +35,10 @@ USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Ge
 ESPERA_ENTRE_PETICIONES_S = 3.5  # el sitio pide al menos unos segundos entre peticiones
 TIMEOUT_S = 30
 MAX_BYTES_TORRENT = 10_000_000
+# Una página HTML que no es la de login, en lugar del .torrent, se pide una vez más tras esta espera.
+# El 2026-12-05 el sitio devolvió una así y 15 minutos después el mismo pedido trajo el torrent.
+ESPERA_REINTENTO_TORRENT_S = 60
+MAX_CARACTERES_PAGINA_EN_LOG = 600
 
 INTERVALO_CONSULTA_S = 30
 ESPERA_APARICION_S = 120         # un torrent recién agregado puede tardar en salir en la lista
@@ -143,6 +147,13 @@ def _es_torrent(datos):
     return datos.startswith(b"d") and datos.endswith(b"e") and b"4:infod" in datos
 
 
+def _texto_visible(pagina):
+    """El texto que se lee en una página HTML (título incluido), sin scripts ni estilos, recortado."""
+    texto = re.sub(r"(?is)<(script|style)\b.*?</\1\s*>", " ", pagina)
+    texto = html.unescape(re.sub(r"(?s)<[^>]+>", " ", texto))
+    return re.sub(r"\s+", " ", texto).strip()[:MAX_CARACTERES_PAGINA_EN_LOG]
+
+
 def _es_html(datos):
     inicio = datos[:512].lstrip().lower()
     return inicio.startswith(b"<") or b"<html" in inicio
@@ -206,11 +217,27 @@ class SesionMetalTracker:
         return respuesta
 
     def bajar_torrent(self, id_lanzamiento):
-        """Los bytes del `.torrent` del lanzamiento; la URL pasa por `validar_url_descarga`."""
+        """Los bytes del `.torrent` del lanzamiento; la URL pasa por `validar_url_descarga`.
+
+        Si el sitio devuelve una página HTML que no es la de login, lo que dice queda en el log y se pide
+        una vez más tras `ESPERA_REINTENTO_TORRENT_S`; si vuelve a salir, es `torrent_invalido`.
+        """
         id_texto = str(id_lanzamiento)
         if not _ID.fullmatch(id_texto):
             raise ValueError(f"id de lanzamiento inválido: {id_texto!r}")
         url = validar_url_descarga(f"{BASE_URL}/torrents/download/id/{id_texto}.html")
+        datos = self._pedir_torrent(url)
+        if datos is None:
+            self._dormir(ESPERA_REINTENTO_TORRENT_S)
+            datos = self._pedir_torrent(url)
+        if datos is None:
+            raise ErrorDescarga("torrent_invalido", "metal-tracker devolvió una página HTML, no un torrent")
+        if len(datos) > MAX_BYTES_TORRENT or not _es_torrent(datos):
+            raise ErrorDescarga("torrent_invalido", "la respuesta no es un archivo .torrent")
+        return datos
+
+    def _pedir_torrent(self, url):
+        """El cuerpo de la descarga, o None si el sitio devolvió una página HTML que no es la de login."""
         respuesta = self._pedir("GET", url, allow_redirects=False)
         estado = respuesta.status_code
         if 300 <= estado < 400:
@@ -227,9 +254,8 @@ class SesionMetalTracker:
         if _es_html(datos):
             if _formulario_de_login(respuesta.text):
                 raise ErrorDescarga("login_fallido", "metal-tracker devolvió la página de login, no un torrent")
-            raise ErrorDescarga("torrent_invalido", "metal-tracker devolvió una página HTML, no un torrent")
-        if len(datos) > MAX_BYTES_TORRENT or not _es_torrent(datos):
-            raise ErrorDescarga("torrent_invalido", "la respuesta no es un archivo .torrent")
+            print(f"metal-tracker devolvió una página HTML en lugar del .torrent: {_texto_visible(respuesta.text)}")
+            return None
         return datos
 
 
