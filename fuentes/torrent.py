@@ -9,9 +9,10 @@ La guarda `validar_url_descarga` deja pasar una sola URL (`/torrents/download/id
 `senales.metal_tracker.validar_url`, que sigue siendo solo de metadatos.
 
 Cada fallo es un `ErrorDescarga` con un `motivo`, y `descargar` lo devuelve como `{"ok": False, "motivo": ...}`,
-igual que los pasos de `pipeline_agente`.
+igual que los pasos de `pipeline_agente`. `descargar` siempre devuelve un diccionario: nada se escapa como excepción.
 """
 import html.parser
+import json
 import os
 import re
 import shutil
@@ -38,12 +39,24 @@ MAX_BYTES_TORRENT = 10_000_000
 INTERVALO_CONSULTA_S = 30
 ESPERA_APARICION_S = 120         # un torrent recién agregado puede tardar en salir en la lista
 FALLOS_DE_CONSULTA_MAX = 3       # consultas seguidas sin respuesta del qBittorrent antes de rendirse
-# Estados de qBittorrent en los que no hay avance por una razón que no es falta de semillas.
+CONSULTAS_CON_ERROR_MAX = 3      # consultas seguidas con `error`/`missingFiles` antes de darlo por fallido
+REDIRECCIONES_MAX = 5            # saltos que se siguen tras el POST del login
+# Estados de qBittorrent en los que no hay avance por una razón que no es falta de semillas: la cola, la
+# verificación, el movimiento de archivos y la pausa que el usuario pone a mano (`stoppedDL` en qBittorrent 5,
+# `pausedDL` en 4.x; un torrent detenido no tiene pares y se leería como «sin semillas»).
 ESTADOS_SIN_AVANCE_ESPERADO = frozenset({"queuedDL", "queuedUP", "checkingDL", "checkingUP",
-                                         "checkingResumeData", "allocating", "moving"})
+                                         "checkingResumeData", "allocating", "moving", "stoppedDL", "pausedDL"})
 ESTADOS_DE_ERROR = frozenset({"error", "missingFiles"})
-# Fallos de la espera tras los que el torrent se quita y su carpeta de trabajo se borra.
+# Con el progreso en 1.0, estos estados significan que ya bajó todo (lo que sigue es subir, esperar o mover).
+ESTADOS_TERMINADO = frozenset({"queuedUP", "checkingUP", "moving", "stoppedUP", "pausedUP", "uploading",
+                               "stalledUP", "forcedUP"})
+# Fallos de la espera tras los que el torrent se quita del cliente (sin sus archivos).
 MOTIVOS_DE_ABANDONO = ("sin_semillas", "tiempo_agotado", "error_qbittorrent", "torrent_perdido")
+# De esos, los que nunca borran la carpeta de trabajo: el error de qBittorrent puede ser pasajero o de un mapeo
+# de rutas, y lo bajado sirve para recuperarlo.
+MOTIVOS_QUE_CONSERVAN = ("error_qbittorrent",)
+MAX_BYTES_NOMBRE = 200           # tope del nombre de la carpeta final (los discos admiten 255 bytes por nombre)
+_ANIO = re.compile(r"[0-9]{4}")
 _CARACTERES_INVALIDOS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
 
@@ -56,8 +69,9 @@ class ErrorDescarga(Exception):
         self.detalle = detalle
 
 
-# Fallos de la red (no del programa). `requests` ya envuelve en `ConnectionError` los OSError de socket.
-ERRORES_DE_RED = (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError)
+# Fallos de la red (no del programa). `requests` ya envuelve en `ConnectionError` los OSError de socket; el resto
+# (`TooManyRedirects`, `ContentDecodingError`, `InvalidURL`...) también son `RequestException` y salen igual.
+ERRORES_DE_RED = (requests.RequestException,)
 
 
 def credenciales():
@@ -166,12 +180,30 @@ class SesionMetalTracker:
         destino = urllib.parse.urljoin(URL_LOGIN, formulario["action"])
         if not _url_del_sitio(destino):
             raise ErrorDescarga("login_fallido", "el formulario de login apunta fuera de metal-tracker")
+        # Sin seguir redirecciones solas: un 307 o 308 reenvía el cuerpo (la clave) al host que diga `Location`.
         respuesta = self._pedir("POST", destino, data=_datos_de_login(formulario, self._usuario, self._clave),
-                                headers={"Referer": URL_LOGIN})
+                                headers={"Referer": URL_LOGIN}, allow_redirects=False)
+        respuesta = self._seguir_redirecciones(respuesta, destino)
         campo_clave = next(nombre for nombre, tipo, _ in formulario["campos"] if tipo == "password")
         otro = _formulario_de_login(respuesta.text)
         if respuesta.status_code >= 400 or (otro and any(n == campo_clave for n, _, _ in otro["campos"])):
             raise ErrorDescarga("login_fallido", "metal-tracker no aceptó el usuario o la clave")
+
+    def _seguir_redirecciones(self, respuesta, url):
+        """Sigue las redirecciones del login a mano: solo hacia https de metal-tracker, y siempre con un GET sin
+        cuerpo (la clave viaja una sola vez, en el POST). Una redirección sin `Location` se deja como está."""
+        for _ in range(REDIRECCIONES_MAX):
+            ubicacion = respuesta.headers.get("Location", "")
+            if not 300 <= respuesta.status_code < 400 or not ubicacion:
+                return respuesta
+            url = urllib.parse.urljoin(url, ubicacion)
+            if not _url_del_sitio(url):
+                raise ErrorDescarga("login_fallido", "el login redirige fuera de metal-tracker; no se sigue")
+            respuesta = self._pedir("GET", url, allow_redirects=False)
+        ubicacion = respuesta.headers.get("Location", "")
+        if 300 <= respuesta.status_code < 400 and ubicacion:
+            raise ErrorDescarga("login_fallido", "el login da demasiadas redirecciones")
+        return respuesta
 
     def bajar_torrent(self, id_lanzamiento):
         """Los bytes del `.torrent` del lanzamiento; la URL pasa por `validar_url_descarga`."""
@@ -227,18 +259,57 @@ def _limpiar_nombre(texto):
     return " ".join(texto.split()).strip(". ")
 
 
+def _anio_valido(anio):
+    """El año como texto si es un entero de 1 a 9999 o cuatro dígitos ASCII; si no, None (se deja fuera)."""
+    if isinstance(anio, int) and not isinstance(anio, bool):
+        return str(anio) if 0 < anio <= 9999 else None
+    if isinstance(anio, str) and _ANIO.fullmatch(anio.strip()):
+        return anio.strip()
+    return None
+
+
+def _cortar_bytes(texto, maximo):
+    """`texto` recortado a `maximo` bytes de UTF-8 sin partir un carácter (y sin ` `, `.` ni `-` al final del corte)."""
+    crudo = texto.encode("utf-8")
+    if len(crudo) <= maximo:
+        return texto
+    return crudo[:maximo].decode("utf-8", errors="ignore").rstrip(". -")
+
+
 def nombre_carpeta(lanzamiento):
-    """«Banda - Album (Año)» de un lanzamiento (`banda`, `album`, `anio`); sin banda o sin año, sin esa parte."""
+    """«Banda - Album (Año)» de un lanzamiento (`banda`, `album`, `anio`); sin banda o sin año, sin esa parte.
+
+    El año solo entra si es un entero o cuatro dígitos (nunca texto libre: no puede traer `/` ni `..`), y el nombre
+    entero no pasa de `MAX_BYTES_NOMBRE` bytes de UTF-8: si se pasa, se recorta la banda y el álbum, no el año.
+    """
     banda = _limpiar_nombre(lanzamiento.get("banda"))
     album = _limpiar_nombre(lanzamiento.get("album"))
     nombre = " - ".join(parte for parte in (banda, album) if parte)
     if not nombre:
         raise ValueError("el lanzamiento no tiene ni banda ni álbum")
-    anio = lanzamiento.get("anio")
-    return f"{nombre} ({anio})" if anio else nombre
+    anio = _anio_valido(lanzamiento.get("anio"))
+    sufijo = f" ({anio})" if anio else ""
+    nombre = _cortar_bytes(nombre, MAX_BYTES_NOMBRE - len(sufijo.encode("utf-8")))
+    if not nombre:
+        raise ValueError("el lanzamiento no tiene ni banda ni álbum")
+    return f"{nombre}{sufijo}"
 
 
 # --- qBittorrent ----------------------------------------------------------------------------------------------
+
+
+def _alta_fallida(cuerpo):
+    """Si el cuerpo de `torrents/add` (que sale con HTTP 200 aunque falle) dice que no se agregó: «Fails.» en
+    texto, o `failure_count` mayor que 0 en el JSON de qBittorrent 5.x."""
+    cuerpo = (cuerpo or "").strip()
+    if cuerpo.lower().startswith("fail"):
+        return True
+    try:
+        datos = json.loads(cuerpo)
+    except ValueError:
+        return False  # «Ok.» o vacío
+    fallos = datos.get("failure_count") if isinstance(datos, dict) else None
+    return isinstance(fallos, int) and not isinstance(fallos, bool) and fallos > 0
 
 
 class QBittorrent:
@@ -282,6 +353,8 @@ class QBittorrent:
             raise ErrorDescarga("torrent_invalido", "qBittorrent dice que el archivo no es un torrent válido")
         if respuesta.status_code not in (200, 202):
             raise ErrorDescarga("qbittorrent_rechazo", f"no agregó el torrent (HTTP {respuesta.status_code})")
+        if _alta_fallida(respuesta.text):
+            raise ErrorDescarga("qbittorrent_rechazo", "qBittorrent contestó 200 pero no agregó el torrent")
 
     def info(self, etiqueta):
         """`{hash, progress, state, num_seeds, content_path}` del torrent con esa etiqueta, o None si no está."""
@@ -328,10 +401,15 @@ def _borrar_staging(staging):
         pass  # no está vacía (otra descarga) o ya no existe
 
 
+def _contenido(staging):
+    """Lo que hay dentro de la carpeta de trabajo (nada si no existe)."""
+    return list(staging.iterdir()) if staging.is_dir() else []
+
+
 def _mover_contenido(staging, destino):
     """Lleva lo descargado a `destino`: la carpeta única del torrent se renombra, los archivos sueltos van con
     toda la carpeta de trabajo. Ambos son renombres dentro del mismo disco: no queda un destino a medias."""
-    entradas = list(staging.iterdir()) if staging.is_dir() else []
+    entradas = _contenido(staging)
     if not entradas:
         raise ErrorDescarga("sin_archivos", f"el torrent está al 100 % pero {staging} está vacía "
                                             "(revisa el mapeo de rutas del contenedor)")
@@ -341,43 +419,71 @@ def _mover_contenido(staging, destino):
         shutil.move(str(staging), str(destino))
 
 
+def _quitar(qbit, hash_):
+    """Quita el torrent del cliente (sin sus archivos). None si salió bien; si no, el `ErrorDescarga` del fallo."""
+    try:
+        qbit.quitar(hash_)
+    except ErrorDescarga as exc:
+        return exc
+    except ValueError:
+        return ErrorDescarga("qbittorrent_rechazo", "qBittorrent dio un hash de torrent que no es válido")
+    return None
+
+
 def _esperar(qbit, etiqueta, id_texto, dormir, reloj, espera_max_s, sin_avance_s):
-    """Consulta el torrent hasta que termina. Devuelve `(info, None)` al terminar o `(ultima_info, fallo)`."""
+    """Consulta el torrent hasta que termina. Devuelve `(info, None, maximo)` al terminar o
+    `(ultima_info, fallo, maximo)`; `maximo` es el mayor progreso que se vio (1.0 = bajó completo).
+
+    Los estados de error se miran antes que el progreso, y solo cuentan tras `CONSULTAS_CON_ERROR_MAX` consultas
+    seguidas: un `missingFiles` pasajero (el contenedor reiniciando antes de montar el disco) no es el final.
+    """
     inicio = ultimo_avance = reloj()
-    mejor, visto, ausente_desde, fallos, ultimo_aviso = 0.0, None, None, 0, None
+    mejor = maximo = 0.0
+    visto, ausente_desde, fallos, con_error, ultimo_aviso = None, None, 0, 0, None
     while True:
         try:
             info = qbit.info(etiqueta)
         except ErrorDescarga as exc:
             fallos += 1
             if exc.motivo != "qbittorrent_caido" or fallos >= FALLOS_DE_CONSULTA_MAX:
-                return visto, exc
+                return visto, exc, maximo
             dormir(INTERVALO_CONSULTA_S)
             continue
         fallos = 0
         ahora = reloj()
         if info is None:
+            con_error = 0
             ausente_desde = ahora if ausente_desde is None else ausente_desde
             if ahora - ausente_desde >= ESPERA_APARICION_S:
-                return visto, ErrorDescarga("torrent_perdido", "el torrent ya no está en qBittorrent")
+                return visto, ErrorDescarga("torrent_perdido", "el torrent ya no está en qBittorrent"), maximo
         else:
             ausente_desde, visto = None, info
             progreso, estado = info["progress"] or 0.0, info["state"]
-            if progreso >= 1.0 and estado not in ESTADOS_SIN_AVANCE_ESPERADO:
-                return info, None
+            maximo = max(maximo, progreso)
             if estado in ESTADOS_DE_ERROR:
-                return info, ErrorDescarga("error_qbittorrent", f"qBittorrent marcó el torrent como {estado}")
-            if progreso > mejor or estado in ESTADOS_SIN_AVANCE_ESPERADO:
-                mejor, ultimo_avance = max(mejor, progreso), ahora
-            aviso = (int(progreso * 100), estado)
-            if aviso != ultimo_aviso:
-                _decir(id_texto, f"{aviso[0]} % ({estado}, {info['num_seeds']} semillas)")
-                ultimo_aviso = aviso
-            if ahora - ultimo_avance >= sin_avance_s:
-                return info, ErrorDescarga(
-                    "sin_semillas", f"sin avance en {int(sin_avance_s // 60)} min ({info['num_seeds']} semillas)")
+                con_error += 1
+                ultimo_avance = ahora  # un error del cliente no es falta de semillas: el reloj de «sin avance» espera
+                if con_error >= CONSULTAS_CON_ERROR_MAX:
+                    return info, ErrorDescarga(
+                        "error_qbittorrent", f"qBittorrent marcó el torrent como {estado} "
+                                             f"en {con_error} consultas seguidas"), maximo
+                _decir(id_texto, f"qBittorrent marcó el torrent como {estado}; se vuelve a mirar para confirmarlo")
+            else:
+                con_error = 0
+                if progreso >= 1.0 and estado in ESTADOS_TERMINADO:
+                    return info, None, maximo
+                if progreso > mejor or estado in ESTADOS_SIN_AVANCE_ESPERADO:
+                    mejor, ultimo_avance = max(mejor, progreso), ahora
+                aviso = (int(progreso * 100), estado)
+                if aviso != ultimo_aviso:
+                    _decir(id_texto, f"{aviso[0]} % ({estado}, {info['num_seeds']} semillas)")
+                    ultimo_aviso = aviso
+                if ahora - ultimo_avance >= sin_avance_s:
+                    return info, ErrorDescarga(
+                        "sin_semillas",
+                        f"sin avance en {int(sin_avance_s // 60)} min ({info['num_seeds']} semillas)"), maximo
         if ahora - inicio >= espera_max_s:
-            return visto, ErrorDescarga("tiempo_agotado", f"no terminó en {espera_max_s / 3600:g} h")
+            return visto, ErrorDescarga("tiempo_agotado", f"no terminó en {espera_max_s / 3600:g} h"), maximo
         dormir(INTERVALO_CONSULTA_S)
 
 
@@ -396,10 +502,12 @@ def descargar(lanzamiento, raiz=config.DIR_METAL_TRACKER, qbittorrent=None, sesi
 
     `lanzamiento` trae `id`, `banda`, `album` y `anio` (como `senales.metal_tracker`). `sesion` es una
     `SesionMetalTracker` (si no viene, se arma con `credenciales()`); `qbittorrent`, un `QBittorrent`.
-    Devuelve `{"ok": True, "carpeta": ..., "id": ...}` o `{"ok": False, "motivo": ...}`; los motivos:
-    sin_credenciales_metal_tracker, lanzamiento_incompleto, login_fallido, torrent_invalido, sin_conexion
-    (metal-tracker), qbittorrent_caido, qbittorrent_rechazo, error_qbittorrent, torrent_perdido, sin_semillas,
-    tiempo_agotado, ya_existe, sin_archivos y no_se_pudo_mover. Si hay `preservado_en`, ahí quedó lo descargado.
+    Devuelve siempre un diccionario: `{"ok": True, "carpeta": ..., "id": ...}` o `{"ok": False, "motivo": ...}`;
+    los motivos: sin_credenciales_metal_tracker, lanzamiento_incompleto, configuracion_invalida (la `raiz` no
+    está bajo el disco que ve el contenedor), no_se_pudo_preparar (la carpeta de trabajo no se pudo crear),
+    login_fallido, torrent_invalido, sin_conexion (metal-tracker), qbittorrent_caido, qbittorrent_rechazo,
+    error_qbittorrent, torrent_perdido, sin_semillas, tiempo_agotado, ya_existe, sin_archivos y
+    no_se_pudo_mover. Si hay `preservado_en`, ahí quedó lo descargado (y no se borró nada).
     """
     id_lanzamiento = lanzamiento.get("id")
     id_texto = str(id_lanzamiento)
@@ -416,13 +524,25 @@ def descargar(lanzamiento, raiz=config.DIR_METAL_TRACKER, qbittorrent=None, sesi
             print("Metal-tracker: faltan METAL_TRACKER_USUARIO y METAL_TRACKER_CLAVE en el entorno.", flush=True)
             return {"ok": False, "motivo": "sin_credenciales_metal_tracker"}
         sesion = SesionMetalTracker(*datos)
+    staging = raiz / ".descargando" / id_texto
+    try:
+        ruta_contenedor(staging)  # antes de gastar un login: si el contenedor no ve esta ruta, nada se puede bajar
+    except ValueError as exc:
+        return _fallo("configuracion_invalida", id_lanzamiento, str(exc))
     destino = raiz / nombre
-    if destino.exists():
-        return _fallo("ya_existe", id_lanzamiento, f"{destino} ya existe", preservado_en=None)
+    try:
+        if destino.exists():
+            return _fallo("ya_existe", id_lanzamiento, f"{destino} ya existe", preservado_en=None)
+        staging_nuevo = not staging.exists()
+    except OSError as exc:
+        return _fallo("no_se_pudo_preparar", id_lanzamiento, f"{type(exc).__name__}: {exc.strerror or exc}")
     qbit = qbittorrent if qbittorrent is not None else QBittorrent()
     etiqueta = f"mt-{id_texto}"
-    staging = raiz / ".descargando" / id_texto
-    staging_nuevo = not staging.exists()
+
+    def fallo_al_preparar(motivo, detalle):
+        if staging_nuevo:
+            _borrar_staging(staging)  # nada se llegó a agregar: no queda nadie escribiendo ahí
+        return _fallo(motivo, id_lanzamiento, detalle)
 
     try:
         if qbit.info(etiqueta):
@@ -435,27 +555,44 @@ def descargar(lanzamiento, raiz=config.DIR_METAL_TRACKER, qbittorrent=None, sesi
             qbit.agregar(torrent, staging, etiqueta)
             _decir(id_texto, "agregado a qBittorrent")
     except ErrorDescarga as exc:
-        if staging_nuevo:
-            _borrar_staging(staging)  # nada se llegó a agregar: no queda nadie escribiendo ahí
-        return _fallo(exc.motivo, id_lanzamiento, exc.detalle)
+        return fallo_al_preparar(exc.motivo, exc.detalle)
+    except requests.RequestException as exc:  # antes que OSError y ValueError: es subclase de las dos
+        return fallo_al_preparar("sin_conexion", type(exc).__name__)
+    except ValueError as exc:  # p. ej. `ruta_contenedor` dentro de `agregar`
+        return fallo_al_preparar("configuracion_invalida", str(exc))
+    except OSError as exc:  # p. ej. `staging.mkdir`
+        return fallo_al_preparar("no_se_pudo_preparar", f"{type(exc).__name__}: {exc.strerror or exc}")
 
-    info, fallo = _esperar(qbit, etiqueta, id_texto, dormir, reloj, espera_max_s, sin_avance_s)
+    info, fallo, maximo = _esperar(qbit, etiqueta, id_texto, dormir, reloj, espera_max_s, sin_avance_s)
     if fallo is not None:
-        return _abandonar(qbit, info, staging, fallo, id_lanzamiento)
+        return _abandonar(qbit, info, staging, fallo, id_lanzamiento, completo=maximo >= 1.0)
+
+    # Antes de quitar el torrent se comprueba que lo bajado está donde se espera: si el mapeo de rutas del
+    # contenedor está mal, el torrent (con su `content_path`) es lo único que dice dónde cayeron los archivos.
+    try:
+        hay_archivos = bool(_contenido(staging))
+    except OSError as exc:
+        _decir(id_texto, f"no se pudo leer {staging}; el torrent se deja en qBittorrent")
+        return _fallo("no_se_pudo_mover", id_lanzamiento, f"{type(exc).__name__}: {exc.strerror or exc}",
+                      preservado_en=staging)
+    if not hay_archivos:
+        detalle = f"el torrent está al 100 % pero {staging} está vacía (revisa el mapeo de rutas del contenedor)"
+        if info.get("content_path"):
+            detalle += f"; qBittorrent dice que los dejó en {info['content_path']}"
+        _decir(id_texto, "completa pero sin archivos en la carpeta de trabajo; el torrent se queda en qBittorrent")
+        return _fallo("sin_archivos", id_lanzamiento, detalle, preservado_en=staging)
 
     _decir(id_texto, "descarga completa; se quita el torrent de qBittorrent (los archivos se quedan)")
-    try:
-        qbit.quitar(info["hash"])
-    except ErrorDescarga as exc:
-        return _fallo(exc.motivo, id_lanzamiento, exc.detalle, preservado_en=staging)
+    error_quitar = _quitar(qbit, info["hash"])
+    if error_quitar is not None:
+        return _fallo(error_quitar.motivo, id_lanzamiento, error_quitar.detalle, preservado_en=staging)
     if destino.exists():
         _decir(id_texto, f"{destino} ya existe; lo descargado queda en {staging}")
         return _fallo("ya_existe", id_lanzamiento, f"{destino} apareció mientras se bajaba", preservado_en=staging)
     try:
         _mover_contenido(staging, destino)
-    except ErrorDescarga as exc:
-        _borrar_staging(staging)
-        return _fallo(exc.motivo, id_lanzamiento, exc.detalle)
+    except ErrorDescarga as exc:  # la carpeta se vació entre la comprobación y el movimiento
+        return _fallo(exc.motivo, id_lanzamiento, exc.detalle, preservado_en=staging)
     except OSError as exc:
         _decir(id_texto, f"no se pudo mover a {destino}; lo descargado queda en {staging}")
         return _fallo("no_se_pudo_mover", id_lanzamiento, f"{type(exc).__name__}: {exc.strerror or exc}",
@@ -465,20 +602,30 @@ def descargar(lanzamiento, raiz=config.DIR_METAL_TRACKER, qbittorrent=None, sesi
     return {"ok": True, "carpeta": str(destino), "id": id_lanzamiento}
 
 
-def _abandonar(qbit, info, staging, fallo, id_lanzamiento):
-    """Cierra una descarga que no terminó: quita el torrent y borra su carpeta de trabajo.
+def _abandonar(qbit, info, staging, fallo, id_lanzamiento, completo=False):
+    """Cierra una descarga que no terminó: quita el torrent (sin sus archivos) y, salvo que haya motivo para
+    conservarla, borra su carpeta de trabajo.
 
-    Si qBittorrent no responde, el torrent puede seguir vivo y escribiendo ahí: no se toca la carpeta.
+    La carpeta se conserva (y el resultado trae `preservado_en`) cuando: qBittorrent no dejó quitar el torrent (puede
+    seguir vivo y escribiendo ahí), el torrent nunca se vio (sin hash no se puede quitar, y puede aparecer),
+    el fallo es `error_qbittorrent` (puede ser pasajero o de un mapeo de rutas) o el torrent llegó al 100 %
+    (`completo`): ahí hay una descarga entera que no se debe tirar por un estado raro o por el tiempo.
     """
     id_texto = str(id_lanzamiento)
     _decir(id_texto, f"se da por fallida: {fallo.motivo}")
     if fallo.motivo not in MOTIVOS_DE_ABANDONO:
         return _fallo(fallo.motivo, id_lanzamiento, fallo.detalle, preservado_en=staging)
     if fallo.motivo != "torrent_perdido":  # si ya no está en el cliente, no hay nada que quitar
-        try:
-            qbit.quitar(info["hash"])
-        except ErrorDescarga as exc:
-            _decir(id_texto, f"no se pudo quitar el torrent ({exc.motivo}); se deja la carpeta de trabajo")
+        hash_ = (info or {}).get("hash")
+        if not hash_:
+            _decir(id_texto, "el torrent no llegó a verse en qBittorrent; se deja la carpeta de trabajo")
             return _fallo(fallo.motivo, id_lanzamiento, fallo.detalle, preservado_en=staging)
+        error_quitar = _quitar(qbit, hash_)
+        if error_quitar is not None:
+            _decir(id_texto, f"no se pudo quitar el torrent ({error_quitar.motivo}); se deja la carpeta de trabajo")
+            return _fallo(fallo.motivo, id_lanzamiento, fallo.detalle, preservado_en=staging)
+    if completo or fallo.motivo in MOTIVOS_QUE_CONSERVAN:
+        _decir(id_texto, f"lo descargado queda en {staging}")
+        return _fallo(fallo.motivo, id_lanzamiento, fallo.detalle, preservado_en=staging)
     _borrar_staging(staging)
     return _fallo(fallo.motivo, id_lanzamiento, fallo.detalle)

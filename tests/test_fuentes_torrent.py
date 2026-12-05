@@ -497,8 +497,10 @@ class QbitEnMemoria:
     """qBittorrent de mentira: `guion` son los `(progreso, estado, semillas)` que irá viendo `info`."""
 
     def __init__(self, guion=GUION_NORMAL, contenido=CONTENIDO_CARPETA, parcial=False, caido_en=None,
-                 cortes=(), ruta_previa=None, al_completar=None):
+                 cortes=(), ruta_previa=None, al_completar=None, quitar_falla=None, content_path="/data/x"):
         self.guion = list(guion)
+        self.quitar_falla = quitar_falla  # excepción que lanza `quitar` (el cliente no deja quitar el torrent)
+        self.content_path = content_path
         self.contenido = contenido
         self.parcial = parcial
         self.caido_en = caido_en
@@ -540,10 +542,12 @@ class QbitEnMemoria:
             if self.al_completar:
                 self.al_completar()
         return {"hash": "abc123", "progress": progreso, "state": estado, "num_seeds": semillas,
-                "content_path": "/data/x"}
+                "content_path": self.content_path}
 
     def quitar(self, hash_):
         self.llamadas.append("quitar")
+        if self.quitar_falla is not None:
+            raise self.quitar_falla
         self.quitados.append(hash_)
         self.contenido_al_quitar = sorted(p.name for p in self.ruta.iterdir()) if self.ruta.exists() else None
 
@@ -641,13 +645,16 @@ def test_torrent_en_cola_no_cuenta_como_sin_semillas(raiz_temporal):
     assert resultado["ok"] is True
 
 
-def test_qbittorrent_en_error_limpia_y_avisa(raiz_temporal):
-    # Defecto que atrapa: esperar hasta agotar el tiempo un torrent que qBittorrent ya marcó como fallido
-    # (disco lleno, archivos que faltan).
-    qbit = QbitEnMemoria(guion=[(0.2, "error", 0)])
+def test_qbittorrent_en_error_quita_el_torrent_pero_conserva_lo_bajado(raiz_temporal):
+    # Defecto que atrapa: R4-missingfiles-destroys-staging. Un `missingFiles` o `error` (el contenedor reinició
+    # antes de montar el disco, un fallo de E/S) no prueba que lo bajado esté mal: borrar la carpeta de trabajo
+    # tira horas de descarga que qBittorrent podría recuperar con una re-verificación.
+    qbit = QbitEnMemoria(guion=[(0.2, "error", 0)], parcial=True)
     resultado = correr(raiz_temporal, qbit)
-    assert resultado["motivo"] == "error_qbittorrent" and qbit.quitados == ["abc123"]
-    assert not _staging(raiz_temporal).exists()
+    assert resultado["ok"] is False and resultado["motivo"] == "error_qbittorrent"
+    assert resultado["preservado_en"] == str(_staging(raiz_temporal))
+    assert qbit.quitados == ["abc123"]                 # el torrent sale del cliente (sin sus archivos)
+    assert (_staging(raiz_temporal) / "Eleine - The Water Taste Of Blood [320]" / "01 - Intro.mp3.part").exists()
 
 
 def test_torrent_que_desaparece_del_cliente_es_torrent_perdido(raiz_temporal):
@@ -754,12 +761,18 @@ def test_tres_cortes_seguidos_de_qbittorrent_se_rinde_sin_tocar_la_carpeta(raiz_
 
 
 def test_completo_sin_archivos_en_staging_no_es_exito(raiz_temporal):
-    # Defecto que atrapa: crear una carpeta vacía y dar la descarga por buena cuando el torrent dice 100 % pero los
-    # archivos no están donde se esperan (mapeo de rutas mal puesto).
-    qbit = QbitEnMemoria(contenido=None)
+    # Defecto que atrapa: R3-001 / R4-quitar-before-verify. Crear una carpeta vacía y dar la descarga por buena
+    # cuando el torrent dice 100 % pero los archivos no están donde se esperan (mapeo de rutas mal puesto); y
+    # quitar el torrent del cliente ANTES de comprobarlo, que deja la descarga completa huérfana, sin registro
+    # en el cliente y sin decir dónde (`content_path`) quedó.
+    qbit = QbitEnMemoria(contenido=None, content_path="/data/otro-lugar/Eleine")
     resultado = correr(raiz_temporal, qbit)
     assert resultado["ok"] is False and resultado["motivo"] == "sin_archivos"
     assert not (raiz_temporal / NOMBRE).exists()
+    assert resultado["preservado_en"] == str(_staging(raiz_temporal))
+    assert "/data/otro-lugar/Eleine" in resultado["detalle"]    # el único rastro de dónde cayeron los archivos
+    assert qbit.llamadas.count("quitar") == 0 and qbit.quitados == []   # el torrent sigue en qBittorrent
+    assert _staging(raiz_temporal).is_dir()                             # y no se borró nada
 
 
 def test_error_al_mover_deja_lo_descargado_donde_esta(raiz_temporal, monkeypatch):
@@ -785,3 +798,373 @@ def test_lanzamiento_incompleto(raiz_temporal, lanzamiento):
     resultado = correr(raiz_temporal, qbit, sesion, lanzamiento=lanzamiento)
     assert resultado["ok"] is False and resultado["motivo"] == "lanzamiento_incompleto"
     assert qbit.llamadas == [] and sesion.llamadas == []
+
+
+# --- correcciones de la revisión: estados de la espera -----------------------------------------------------------
+
+
+def test_error_con_el_torrent_al_100_no_cuenta_como_terminado(raiz_temporal):
+    # Defecto que atrapa: R3-001. Mirar «¿terminó?» antes que «¿hay error?»: un torrent al 100 % en `missingFiles`
+    # se movería como si estuviera bien (o se declararía `sin_archivos` y se borraría la carpeta).
+    qbit = QbitEnMemoria(guion=[(1.0, "missingFiles", 0)])
+    resultado = correr(raiz_temporal, qbit)
+    assert resultado["ok"] is False and resultado["motivo"] == "error_qbittorrent"
+    assert resultado["preservado_en"] == str(_staging(raiz_temporal))
+    assert not (raiz_temporal / NOMBRE).exists()
+    assert (_staging(raiz_temporal) / "Eleine - The Water Taste Of Blood [320]" / "01 - Intro.mp3").exists()
+
+
+@pytest.mark.parametrize("estado", ["error", "missingFiles"])
+def test_error_se_confirma_con_tres_consultas_seguidas(raiz_temporal, estado):
+    # Defecto que atrapa: R4-missingfiles-destroys-staging. Rendirse a la primera consulta con error, sin darle
+    # tiempo a qBittorrent de recuperarse (el contenedor reiniciando, el disco aún sin montar).
+    qbit = QbitEnMemoria(guion=[(0.4, estado, 0)], parcial=True)
+    reloj = Reloj()
+    resultado = correr(raiz_temporal, qbit, reloj=reloj)
+    assert resultado["motivo"] == "error_qbittorrent"
+    assert qbit.llamadas.count("info") == 1 + tr.CONSULTAS_CON_ERROR_MAX   # la de «¿ya estaba?» y tres de espera
+    assert reloj.t == tr.INTERVALO_CONSULTA_S * (tr.CONSULTAS_CON_ERROR_MAX - 1)
+
+
+def test_error_pasajero_no_corta_la_descarga(raiz_temporal):
+    # Defecto que atrapa: R4-missingfiles-destroys-staging. Contar errores sin exigir que sean seguidos (o no
+    # reiniciar la cuenta): dos fallos sueltos dentro de horas de descarga la abandonarían.
+    guion = [(0.4, "error", 0), (0.4, "error", 0), (0.5, "downloading", 3), (0.5, "missingFiles", 0),
+             (0.6, "error", 0), (0.7, "downloading", 3), (1.0, "stalledUP", 0)]
+    assert correr(raiz_temporal, QbitEnMemoria(guion=guion))["ok"] is True
+
+
+def test_error_no_dispara_sin_semillas_antes_de_confirmarse(raiz_temporal):
+    # Defecto que atrapa: R4-missingfiles-destroys-staging. Que el reloj de «sin avance» corra durante las
+    # consultas de confirmación y diagnostique `sin_semillas` (que borra la carpeta) en vez de `error_qbittorrent`.
+    guion = [(0.5, "downloading", 3)] * 60 + [(0.5, "error", 0)]  # el aviso de 30 min cae en la 1.ª consulta con error
+    qbit = QbitEnMemoria(guion=guion, parcial=True)
+    resultado = correr(raiz_temporal, qbit, sin_avance_s=1800)
+    assert resultado["motivo"] == "error_qbittorrent" and resultado["preservado_en"] == str(_staging(raiz_temporal))
+
+
+def test_error_qbittorrent_con_quitar_caido_conserva_la_carpeta(raiz_temporal):
+    # Defecto que atrapa: R4-missingfiles-destroys-staging. Si además no se puede quitar el torrent, borrar la
+    # carpeta donde el torrent (todavía vivo) puede seguir escribiendo.
+    qbit = QbitEnMemoria(guion=[(0.4, "error", 0)], parcial=True,
+                         quitar_falla=tr.ErrorDescarga("qbittorrent_caido", "no responde"))
+    resultado = correr(raiz_temporal, qbit)
+    assert resultado["motivo"] == "error_qbittorrent" and resultado["preservado_en"] == str(_staging(raiz_temporal))
+    assert any(_staging(raiz_temporal).rglob("*.part"))
+
+
+@pytest.mark.parametrize("estado", ["stoppedDL", "pausedDL"])
+def test_torrent_pausado_por_el_usuario_no_es_sin_semillas(raiz_temporal, estado):
+    # Defecto que atrapa: R4-user-pause-misdiagnosed-as-no-seeds. Un torrent pausado no tiene pares (0 semillas) y
+    # se leería como «sin semillas», con lo que se quitaría y se borraría la descarga que el usuario pausó a propósito.
+    qbit = QbitEnMemoria(guion=[(0.3, estado, 0)], parcial=True)
+    reloj = Reloj()
+    resultado = correr(raiz_temporal, qbit, reloj=reloj, sin_avance_s=1800, espera_max_s=3 * 3600)
+    assert resultado["motivo"] == "tiempo_agotado"
+    assert reloj.t >= 3 * 3600
+
+
+@pytest.mark.parametrize("estado", ["stoppedDL", "pausedDL"])
+def test_torrent_pausado_y_reanudado_termina_bien(raiz_temporal, estado):
+    # Defecto que atrapa: R4-user-pause-misdiagnosed-as-no-seeds. Rendirse a la media hora de una pausa que el
+    # usuario levanta después.
+    guion = [(0.3, estado, 0)] * 100 + [(0.6, "downloading", 4), (1.0, "stalledUP", 0)]
+    assert correr(raiz_temporal, QbitEnMemoria(guion=guion), sin_avance_s=1800)["ok"] is True
+
+
+@pytest.mark.parametrize("estado", ["queuedUP", "checkingUP", "moving", "stoppedUP", "pausedUP", "uploading",
+                                    "stalledUP", "forcedUP"])
+def test_al_100_cualquier_estado_de_subida_cuenta_como_terminado(raiz_temporal, estado):
+    # Defecto que atrapa: R3-004. Excluir `queuedUP`, `checkingUP` y `moving` de «terminó» (y tratarlos como una
+    # espera normal) deja un torrent completo esperando hasta `tiempo_agotado`, que antes borraba la descarga entera.
+    qbit = QbitEnMemoria(guion=[(1.0, estado, 0)])
+    resultado = correr(raiz_temporal, qbit)
+    assert resultado["ok"] is True and (raiz_temporal / NOMBRE / "02 - Tema.mp3").exists()
+    assert qbit.quitados == ["abc123"]
+
+
+@pytest.mark.parametrize("opciones, motivo", [
+    ({"sin_avance_s": 10 ** 6, "espera_max_s": 3600}, "tiempo_agotado"),
+    ({"sin_avance_s": 1800, "espera_max_s": 6 * 3600}, "sin_semillas"),
+], ids=["tiempo_agotado", "sin_semillas"])
+def test_abandono_con_el_torrent_al_100_no_borra_lo_descargado(raiz_temporal, opciones, motivo):
+    # Defecto que atrapa: R3-004. Dar por fallido y borrar la carpeta de trabajo de un torrent que ya llegó al
+    # 100 % (aquí en un estado raro que no cuenta como terminado): la descarga completa se perdería.
+    qbit = QbitEnMemoria(guion=[(1.0, "forcedDL", 0)])
+    resultado = correr(raiz_temporal, qbit, **opciones)
+    assert resultado["motivo"] == motivo
+    assert resultado["preservado_en"] == str(_staging(raiz_temporal))
+    assert (_staging(raiz_temporal) / "Eleine - The Water Taste Of Blood [320]" / "02 - Tema.mp3").exists()
+
+
+def test_abandono_sin_haber_visto_el_torrent_devuelve_el_fallo(raiz_temporal):
+    # Defecto que atrapa: R3-005. Con `espera_max_s` menor que la espera de aparición, el torrent nunca llega a
+    # verse (sin hash); indexar `info["hash"]` sobre None escapaba como TypeError en vez de un resultado.
+    qbit = QbitEnMemoria(guion=[None])
+    resultado = correr(raiz_temporal, qbit, espera_max_s=60)
+    assert resultado["ok"] is False and resultado["motivo"] == "tiempo_agotado"
+    assert qbit.quitados == []                          # no hay hash que quitar
+    assert resultado["preservado_en"] == str(_staging(raiz_temporal))   # puede aparecer y escribir ahí
+
+
+# --- correcciones de la revisión: lo que se conserva cuando `quitar` falla ---------------------------------------
+
+
+def test_abandono_conserva_la_carpeta_si_no_se_pudo_quitar_el_torrent(raiz_temporal):
+    # Defecto que atrapa: R3-003. Si qBittorrent no deja quitar el torrent, sigue vivo y puede estar escribiendo en
+    # la carpeta de trabajo; borrarla destruiría la descarga en curso.
+    qbit = QbitEnMemoria(guion=[(0.0, "stalledDL", 0)], parcial=True,
+                         quitar_falla=tr.ErrorDescarga("qbittorrent_caido", "no responde"))
+    resultado = correr(raiz_temporal, qbit, sin_avance_s=1800, espera_max_s=6 * 3600)
+    assert resultado["motivo"] == "sin_semillas"
+    assert resultado["preservado_en"] == str(_staging(raiz_temporal))
+    assert any(_staging(raiz_temporal).rglob("*.part"))
+    assert qbit.llamadas.count("quitar") == 1
+
+
+def test_exito_con_quitar_caido_devuelve_preservado_en_y_no_mueve(raiz_temporal):
+    # Defecto que atrapa: R3-003. Mover o borrar lo descargado cuando el torrent no se pudo quitar (sigue
+    # sembrando/escribiendo ahí), o no decir dónde quedó.
+    qbit = QbitEnMemoria(quitar_falla=tr.ErrorDescarga("qbittorrent_caido", "no responde"))
+    resultado = correr(raiz_temporal, qbit)
+    assert resultado["ok"] is False and resultado["motivo"] == "qbittorrent_caido"
+    assert resultado["preservado_en"] == str(_staging(raiz_temporal))
+    assert (_staging(raiz_temporal) / "Eleine - The Water Taste Of Blood [320]" / "02 - Tema.mp3").exists()
+    assert not (raiz_temporal / NOMBRE).exists()
+
+
+def test_carpeta_de_trabajo_previa_sobrevive_a_un_fallo_del_login(raiz_temporal):
+    # Defecto que atrapa: R3-003. Borrar una carpeta de trabajo que ya existía (una descarga anterior) porque
+    # esta vez el login falló: solo se borra la que este intento creó.
+    staging = _staging(raiz_temporal)
+    staging.mkdir(parents=True)
+    (staging / "previo.mp3").write_bytes(b"x")
+    sesion = SesionFalsa(iniciar_falla=tr.ErrorDescarga("login_fallido", "no aceptó la clave"))
+    resultado = correr(raiz_temporal, QbitEnMemoria(), sesion)
+    assert resultado["motivo"] == "login_fallido"
+    assert (staging / "previo.mp3").read_bytes() == b"x"
+
+
+# --- correcciones de la revisión: fallos de preparación dentro del contrato -------------------------------------
+
+
+def test_raiz_fuera_del_disco_compartido_es_configuracion_invalida_sin_login(raiz_temporal, tmp_path):
+    # Defecto que atrapa: R4-uncaught-exceptions / R3-002. El ValueError de `ruta_contenedor` escapaba crudo de
+    # `descargar` (rompe el contrato de siempre devolver un dict) y solo después de gastar un login en la cuenta.
+    qbit, sesion = QbitEnMemoria(), SesionFalsa()
+    resultado = correr(tmp_path / "fuera-del-disco", qbit, sesion)
+    assert resultado["ok"] is False and resultado["motivo"] == "configuracion_invalida"
+    assert resultado["id"] == 370492 and resultado["detalle"]
+    assert sesion.llamadas == [] and qbit.agregados == []
+    assert not (tmp_path / "fuera-del-disco").exists()
+
+
+def test_value_error_al_agregar_es_configuracion_invalida_y_limpia(raiz_temporal):
+    # Defecto que atrapa: R3-002. Un ValueError del cliente al agregar que escapa de `descargar` y deja la carpeta
+    # de trabajo recién creada.
+    class QbitQueRechazaLaRuta(QbitEnMemoria):
+        def agregar(self, torrent_bytes, ruta_host, etiqueta):
+            raise ValueError("la ruta no es absoluta")
+
+    resultado = correr(raiz_temporal, QbitQueRechazaLaRuta())
+    assert resultado["motivo"] == "configuracion_invalida"
+    assert not _staging(raiz_temporal).exists()
+
+
+def test_no_poder_crear_la_carpeta_de_trabajo_es_no_se_pudo_preparar(raiz_temporal):
+    # Defecto que atrapa: R3-002. Un OSError de `mkdir` (permisos, disco lleno) que escapa crudo de `descargar`.
+    (raiz_temporal / ".descargando").write_text("soy un archivo, no una carpeta")
+    qbit = QbitEnMemoria()
+    resultado = correr(raiz_temporal, qbit)
+    assert resultado["ok"] is False and resultado["motivo"] == "no_se_pudo_preparar"
+    assert qbit.agregados == []
+
+
+@pytest.mark.parametrize("excepcion", [requests.exceptions.TooManyRedirects("bucle"),
+                                       requests.exceptions.ContentDecodingError("cuerpo roto"),
+                                       requests.exceptions.InvalidURL("mala")])
+@pytest.mark.parametrize("donde", ["iniciar_falla", "bajar_falla"])
+def test_error_de_requests_no_previsto_es_sin_conexion(raiz_temporal, excepcion, donde):
+    # Defecto que atrapa: R4-uncaught-exceptions / R3-002. Solo ConnectionError, Timeout y ChunkedEncodingError
+    # estaban mapeados; cualquier otro error de `requests` (p. ej. TooManyRedirects del login) escapaba crudo.
+    sesion = SesionFalsa(**{donde: excepcion})
+    qbit = QbitEnMemoria()
+    resultado = correr(raiz_temporal, qbit, sesion)
+    assert resultado["ok"] is False and resultado["motivo"] == "sin_conexion"
+    assert qbit.agregados == [] and not _staging(raiz_temporal).exists()
+
+
+def test_error_de_requests_no_previsto_en_metal_tracker_sale_como_sin_conexion():
+    # Defecto que atrapa: R4-uncaught-exceptions. La sesión real dejaba salir `TooManyRedirects` del login.
+    http, _ = http_falso(lambda request: requests.exceptions.TooManyRedirects("bucle"))
+    sesion = tr.SesionMetalTracker(USUARIO, CLAVE, sesion=http, dormir=lambda s: None)
+    with pytest.raises(tr.ErrorDescarga) as exc:
+        sesion.iniciar()
+    assert exc.value.motivo == "sin_conexion"
+
+
+def test_error_de_requests_no_previsto_en_qbittorrent_es_qbittorrent_caido():
+    # Defecto que atrapa: R4-uncaught-exceptions. Un error de `requests` fuera de la lista de red (cuerpo mal
+    # codificado) escapaba de `descargar` en medio de la espera, sin resultado y con el torrent vivo.
+    qbit, _ = qbit_falso(lambda request: requests.exceptions.ContentDecodingError("cuerpo roto"))
+    with pytest.raises(tr.ErrorDescarga) as exc:
+        qbit.info("mt-1")
+    assert exc.value.motivo == "qbittorrent_caido"
+
+
+# --- correcciones de la revisión: nombre de la carpeta -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("anio, esperado", [
+    (2025, "Banda - Album (2025)"),
+    ("2025", "Banda - Album (2025)"),
+    ("../../etc", "Banda - Album"),          # barras y saltos de directorio
+    ("2025/../..", "Banda - Album"),
+    ("20x5", "Banda - Album"),
+    ("202", "Banda - Album"),
+    ("20256", "Banda - Album"),
+    ("2025\n", "Banda - Album (2025)"),      # el espacio sobrante no es parte del año
+    ("٢٠٢٥", "Banda - Album"),                # dígitos que no son ASCII
+    (2025.0, "Banda - Album"),
+    (True, "Banda - Album"),
+    (0, "Banda - Album"),
+    (-5, "Banda - Album"),
+    (12345, "Banda - Album"),                # no es un año de cuatro cifras
+    (10 ** 300, "Banda - Album"),            # no debe estirar el nombre ni romper el tope de bytes
+    (None, "Banda - Album"),
+    ("", "Banda - Album"),
+])
+def test_nombre_carpeta_solo_usa_un_anio_valido(anio, esperado):
+    # Defecto que atrapa: R1-unsanitized-year-in-folder-name / R3-006. El año se interpolaba sin revisar: una
+    # cadena con `/` y `..` sacaba el destino de la raíz configurada, y la mudanza final crearía esa ruta.
+    assert tr.nombre_carpeta({"banda": "Banda", "album": "Album", "anio": anio}) == esperado
+
+
+def test_nombre_carpeta_con_anio_malicioso_no_sale_de_la_raiz(raiz_temporal):
+    # Defecto que atrapa: R1-unsanitized-year-in-folder-name. Que el destino calculado por `descargar` quede fuera
+    # de `raiz` aunque el año traiga `../`.
+    lanzamiento = {"id": 5, "banda": "X", "album": "Y", "anio": "../../fuera"}
+    resultado = correr(raiz_temporal, QbitEnMemoria(), lanzamiento=lanzamiento)
+    assert resultado["ok"] is True
+    assert Path(resultado["carpeta"]).parent == raiz_temporal and Path(resultado["carpeta"]).name == "X - Y"
+
+
+@pytest.mark.parametrize("banda, album", [("A" * 150, "B" * 150), ("é" * 150, "ñ" * 150), ("日本語" * 40, "音楽" * 40)],
+                         ids=["ascii", "dos_bytes", "tres_bytes"])
+def test_nombre_carpeta_largo_se_corta_a_200_bytes_sin_partir_un_caracter(banda, album):
+    # Defecto que atrapa: R3-006. Un nombre de más de 255 bytes no se puede crear en el disco y el fallo aparecía
+    # recién tras bajarlo todo (`no_se_pudo_mover`); cortar por bytes a mitad de un carácter UTF-8 dejaría un
+    # nombre inválido.
+    nombre = tr.nombre_carpeta({"banda": banda, "album": album, "anio": 2025})
+    crudo = nombre.encode("utf-8")
+    assert len(crudo) <= 200 and crudo.decode("utf-8") == nombre
+    assert "�" not in nombre and nombre.startswith(banda[0]) and nombre.endswith(" (2025)")
+
+
+def test_nombre_carpeta_corto_no_se_toca():
+    # Defecto que atrapa: R3-006. Que el tope de largo recorte también los nombres normales.
+    nombre = tr.nombre_carpeta({"banda": "A" * 90, "album": "B" * 90, "anio": 2025})
+    assert nombre == f"{'A' * 90} - {'B' * 90} (2025)"
+
+
+# --- correcciones de la revisión: qBittorrent responde 200 pero rechaza el alta ----------------------------------
+
+
+@pytest.mark.parametrize("estado, cuerpo", [
+    (200, "Fails."),
+    (200, "fails."),
+    (200, '{"success_count":0,"failure_count":1,"pending_count":0}'),
+    (202, "Fails."),
+])
+def test_agregar_con_200_pero_cuerpo_de_fallo_es_rechazo(raiz_temporal, estado, cuerpo):
+    # Defecto que atrapa: R3-007. Mirar solo el código HTTP: qBittorrent contesta 200 con «Fails.» (o
+    # `failure_count` mayor que 0) cuando no agregó el torrent, y el fallo recién salía dos minutos después
+    # como `torrent_perdido`.
+    qbit, _ = qbit_falso(lambda request: (estado, cuerpo))
+    with pytest.raises(tr.ErrorDescarga) as exc:
+        qbit.agregar(TORRENT, raiz_temporal / "x", "mt-1")
+    assert exc.value.motivo == "qbittorrent_rechazo"
+
+
+@pytest.mark.parametrize("cuerpo", ["Ok.", "", '{"success_count":1,"failure_count":0,"pending_count":0}',
+                                    '{"success_count":0,"failure_count":0,"pending_count":1}'])
+def test_agregar_con_cuerpo_de_exito_no_es_rechazo(raiz_temporal, cuerpo):
+    # Defecto que atrapa: R3-007. Una lectura del cuerpo tan estricta que rechaza el «Ok.» de las versiones 4.x o
+    # el JSON de éxito de las 5.x.
+    qbit, _ = qbit_falso(lambda request: (200, cuerpo))
+    qbit.agregar(TORRENT, raiz_temporal / "x", "mt-1")
+
+
+def test_descargar_devuelve_qbittorrent_rechazo_si_el_alta_falla_con_200(raiz_temporal):
+    # Defecto que atrapa: R3-007, de punta a punta: el fallo del alta debe salir ya, sin pasar por la espera.
+    qbit, adaptador = qbit_falso(lambda request: (200, "Fails.") if request.url.endswith("/torrents/add")
+                                 else (200, "[]"))
+    resultado = correr(raiz_temporal, qbit)
+    assert resultado["ok"] is False and resultado["motivo"] == "qbittorrent_rechazo"
+    assert not _staging(raiz_temporal).exists()
+
+
+# --- correcciones de la revisión: el login no sigue redirecciones a ciegas --------------------------------------
+
+
+def _sesion_con_login(respuesta_post, extra=None):
+    """Sitio con la página de login real; el POST del login contesta `respuesta_post`."""
+
+    def responder(request):
+        if request.url == f"{HOST}/user/login.html" and request.method == "GET":
+            return 200, PAGINA_LOGIN
+        if request.url == f"{HOST}/user/login.html" and request.method == "POST":
+            return respuesta_post
+        if request.url == f"{HOST}/":
+            return 200, PAGINA_INICIO
+        return extra(request) if extra else (404, "no existe")
+
+    http, adaptador = http_falso(responder)
+    return tr.SesionMetalTracker(USUARIO, CLAVE, sesion=http, dormir=lambda s: None), adaptador
+
+
+@pytest.mark.parametrize("estado", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("destino", ["https://evil.example/robar", "http://en.metal-tracker.com/",
+                                     "https://en.metal-tracker.com.evil.example/", "//evil.example/robar"])
+def test_login_no_sigue_una_redireccion_fuera_de_metal_tracker(estado, destino):
+    # Defecto que atrapa: R1-login-post-follows-redirects. `requests` sigue las redirecciones por defecto y, con un
+    # 307 o 308, reenvía el cuerpo del POST (la clave del usuario) al host que diga `Location`.
+    sesion, adaptador = _sesion_con_login((estado, "", {"Location": destino}))
+    with pytest.raises(tr.ErrorDescarga) as exc:
+        sesion.iniciar()
+    assert exc.value.motivo == "login_fallido"
+    assert [(p.method, p.url) for p in adaptador.peticiones] == [
+        ("GET", f"{HOST}/user/login.html"), ("POST", f"{HOST}/user/login.html")]
+
+
+@pytest.mark.parametrize("estado", [301, 302, 303, 307, 308])
+def test_login_sigue_la_redireccion_del_sitio_solo_con_get_sin_cuerpo(estado):
+    # Defecto que atrapa: R1-login-post-follows-redirects. Seguir la redirección del propio sitio re-enviando el
+    # POST (307/308 conservan método y cuerpo) en vez de un GET sin la clave.
+    sesion, adaptador = _sesion_con_login((estado, "", {"Location": "/"}))
+    sesion.iniciar()
+    ultima = adaptador.peticiones[-1]
+    assert (ultima.method, ultima.url) == ("GET", f"{HOST}/")
+    assert not ultima.body
+    assert [p.method for p in adaptador.peticiones].count("POST") == 1
+    assert CLAVE not in str(ultima.url) + str(ultima.headers)
+
+
+def test_login_con_redirecciones_sin_fin_se_corta():
+    # Defecto que atrapa: R1-login-post-follows-redirects. Un bucle de redirecciones del propio sitio que consume
+    # peticiones (y cortesía) sin límite, ahora que el seguimiento lo hace el código y no `requests`.
+    sesion, adaptador = _sesion_con_login((302, "", {"Location": "/vuelta"}),
+                                          extra=lambda request: (302, "", {"Location": "/vuelta"}))
+    with pytest.raises(tr.ErrorDescarga) as exc:
+        sesion.iniciar()
+    assert exc.value.motivo == "login_fallido"
+    assert len(adaptador.peticiones) <= 2 + tr.REDIRECCIONES_MAX + 1
+
+
+def test_login_mal_tras_la_redireccion_sigue_siendo_login_fallido():
+    # Defecto que atrapa: R1-login-post-follows-redirects. Dar por buena una redirección que termina otra vez en el
+    # formulario de login (clave mala) por no mirar la página a la que se llegó.
+    sesion, _ = _sesion_con_login((302, "", {"Location": "/user/login.html"}))
+    with pytest.raises(tr.ErrorDescarga) as exc:
+        sesion.iniciar()
+    assert exc.value.motivo == "login_fallido"
