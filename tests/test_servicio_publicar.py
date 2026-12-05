@@ -4752,9 +4752,10 @@ class TestMetalTracker(BaseServicio):
         for palabra in ("METAL_TRACKER_USUARIO", "METAL_TRACKER_CLAVE", ".env"):
             self.assertIn(palabra, texto)
 
-    def test_ya_existe_y_no_se_pudo_mover_dicen_donde_quedo_lo_descargado(self):
-        # Defecto: la descarga ya hecha queda en una carpeta que el usuario no sabe dónde buscar.
-        for motivo in ("ya_existe", "no_se_pudo_mover"):
+    def test_todo_fallo_que_guardo_lo_descargado_dice_donde_quedo(self):
+        # Defecto: la descarga ya hecha (o el 100 % que qBittorrent no pudo entregar) queda en una
+        # carpeta que el usuario no sabe dónde buscar.
+        for motivo in ("ya_existe", "no_se_pudo_mover", "sin_archivos", "error_qbittorrent", "tiempo_agotado"):
             with self.subTest(motivo):
                 self.setUp()
                 self.descargar()
@@ -4769,6 +4770,22 @@ class TestMetalTracker(BaseServicio):
                 self.assertIn("/mnt/Entretenimiento/metal-tracker/Banda - Disco (2026)", texto)
                 self.assertEqual(len(texto.splitlines()), 1)
                 self.assertEqual(len(self.lanzador.lanzados("buscar")), 2)
+
+    def test_la_configuracion_y_la_carpeta_de_staging_se_explican_en_palabras(self):
+        # Defecto: el aviso muestra el código crudo ("configuracion_invalida") y el usuario no sabe
+        # que el problema es la ruta de qBittorrent en config.py o el disco.
+        for motivo, palabra in (("configuracion_invalida", "QBITTORRENT_RUTA_HOST"), ("no_se_pudo_preparar", "carpeta")):
+            with self.subTest(motivo):
+                self.setUp()
+                self.descargar()
+                self.lanzador.terminar(
+                    "descargar_metal_tracker", {"ok": False, "motivo": motivo, "id": self.ID, "album": self.ALBUM}
+                )
+                self.servicio.paso()
+
+                texto = next(m["texto"] for m in self.telegram.mensajes if m["texto"].startswith("❌"))
+                self.assertNotIn(motivo, texto)
+                self.assertIn(palabra, texto)
 
     def test_un_motivo_nuevo_o_sin_respuesta_muestra_el_detalle_o_el_motivo(self):
         # Defecto: un motivo que el servicio no conoce rompe el aviso (KeyError) y frena todo.

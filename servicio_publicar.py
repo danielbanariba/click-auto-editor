@@ -93,6 +93,8 @@ MOTIVOS_DESCARGA_METAL_TRACKER = {
     "lanzamiento_no_existe": "el lanzamiento ya no existe en metal-tracker",
     "pagina_ilegible": "no pude leer la página del lanzamiento",
     "lanzamiento_incompleto": "a la página del lanzamiento le faltan datos",
+    "configuracion_invalida": "la carpeta de metal-tracker no está dentro de QBITTORRENT_RUTA_HOST (config.py)",
+    "no_se_pudo_preparar": "no pude crear la carpeta donde baja qBittorrent (¿disco lleno o sin permiso?)",
 }
 # Por qué `papelera_original` no apartó un video propio, cuando el código solo no se entiende.
 MOTIVOS_PAPELERA_ORIGINAL = {
@@ -1235,7 +1237,7 @@ class Servicio:
             MOTIVOS_DESCARGA_METAL_TRACKER.get(motivo) or resultado.get("detalle") or motivo
         )
         texto = f"❌ No bajé {album} de metal-tracker: {explicacion}."
-        if motivo in ("ya_existe", "no_se_pudo_mover") and resultado.get("preservado_en"):
+        if resultado.get("preservado_en"):
             texto += f" Lo descargado quedó en {resultado['preservado_en']}."
         self.avisar(f"{texto} Sigo con el próximo.")
 

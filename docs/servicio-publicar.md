@@ -213,8 +213,14 @@ albums still come from DeathGrind as always; metal-tracker only ranks the queue 
     5. when it completes, removes the torrent (keeping the files) and moves `metal-tracker/Banda - Álbum (año)`
        to the first render source, because `renderizar` only takes albums from `DIRS_ORIGEN_RENDER`;
     6. then the album renders and uploads like an approved queue album.
-  - With no progress for 30 min (no seeds) or after 6 h, it gives up, removes the torrent and cleans up. A
-    failure is told in one line and the next offer comes; the id stays recorded, so it is not offered again.
+  - With no progress for 30 min (no seeds) or after 6 h, it gives up, removes the torrent and cleans up a partial
+    download. Paused or stopped torrents never count as stalled. Nothing that may hold the album is deleted:
+    - a torrent at 100 % whose files are not in the host folder (`sin_archivos`, a wrong container path) stays in
+      qBittorrent;
+    - an `error` or `missingFiles` state seen 3 polls in a row keeps the folder;
+    - a timeout at 100 % keeps the folder.
+    A failure is told in one line, with the folder where the download stayed when there is one, and the next offer
+    comes. The id stays recorded, so it is not offered again.
   - The question sends the YouTube capture first, then the cover with the release data (callback data
     `descargar:<qid>` and `saltar:<qid>`). It is kept in `servicio.json` like the other questions. If the
     service restarts while a download runs, it says so and does not launch it again. The torrent may still be in
