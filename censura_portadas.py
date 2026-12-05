@@ -586,22 +586,29 @@ def zona_cubierta(categoria, caja, ancho, alto):
 
 
 def candidatas_de(cajas, foto, ancho, alto):
-    """Las cajas detectadas que se confirman: [(etiqueta, categoria, (x1, y1, x2, y2))].
+    """Las cajas detectadas que se confirman: [(etiqueta, categoria, (x1, y1, x2, y2), absorbidas)].
 
     La sangre, las heridas y el gore sin nombre no. El cadáver solo en una foto: en arte nunca se
     tapa el cuerpo entero. Una caja que ya cubre una anterior de su categoría no se confirma aparte.
     Lo sexual se tapa con lo que se ajusta en el recorte, así que alcanza con caer dentro del recorte
     de la anterior: esa confirmación ya miró toda su zona. Las vísceras y el cadáver tapan además la
-    caja detectada, así que tienen que caer dentro de la caja detectada anterior.
+    caja detectada, así que tienen que caer dentro de la caja detectada anterior. `absorbidas` son las
+    cajas que se saltearon por caer en la zona de esa candidata: si su confirmación no se puede leer,
+    se tapan con ella.
     """
     candidatas = []
     for etiqueta, *caja in cajas:
         categoria = categoria_de(etiqueta)
         if categoria is None or (categoria == "cadaver" and not foto):
             continue
-        if any(c == categoria and dentro(caja, zona_cubierta(c, k, ancho, alto)) for _, c, k in candidatas):
+        cubre = next(
+            (c for c in candidatas if c[1] == categoria and dentro(caja, zona_cubierta(categoria, c[2], ancho, alto))),
+            None,
+        )
+        if cubre is not None:
+            cubre[3].append(tuple(caja))
             continue
-        candidatas.append((etiqueta, categoria, tuple(caja)))
+        candidatas.append((etiqueta, categoria, tuple(caja), []))
     return candidatas
 
 
@@ -610,7 +617,8 @@ def analizar(imagen, intento, cliente, reloj=time.monotonic, presupuesto_s=PRESU
 
     Lo sexual se tapa con las cajas ajustadas del recorte (ninguna: la caja era falsa). Las vísceras
     y el cadáver, con la caja detectada más las ajustadas, si el recorte las confirma. Si la
-    confirmación no se puede leer, queda la caja detectada y se cuenta en `sin_confirmar`. Una caja
+    confirmación no se puede leer, quedan la caja detectada y las que absorbió, y cada una se cuenta
+    en `sin_confirmar`. Una caja
     final que queda dentro de otra ya aceptada de su categoría se descarta; una que se sale, no.
     Todas las preguntas salen del mismo presupuesto de tiempo.
     """
@@ -618,11 +626,12 @@ def analizar(imagen, intento, cliente, reloj=time.monotonic, presupuesto_s=PRESU
     foto = es_foto(imagen, cliente, plazo)
     busqueda = buscar_cajas(imagen, intento, cliente, plazo=plazo)
     finales, sin_confirmar = [], 0
-    for etiqueta, categoria, caja in candidatas_de(busqueda.cajas, foto, *imagen.size):
+    for etiqueta, categoria, caja, absorbidas in candidatas_de(busqueda.cajas, foto, *imagen.size):
         ajustadas = confirmar_caja(imagen, cliente, categoria, caja, plazo)
         if ajustadas is None:
-            sin_confirmar += 1
-            ajustadas = [caja]
+            # Ante la duda se tapa: la caja y las que se saltearon por caer en su zona.
+            ajustadas = [caja, *absorbidas]
+            sin_confirmar += len(ajustadas)
         elif categoria != "sexual":
             # Vísceras y cadáver: la confirmación solo dice sí o no; se tapa lo detectado y lo ajustado.
             ajustadas = [caja, *ajustadas] if ajustadas else []

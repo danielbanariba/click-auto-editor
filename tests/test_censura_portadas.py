@@ -573,6 +573,21 @@ class TestAnalizar(unittest.TestCase):
 
         self.assertIn(("corpse", 100.0, 100.0, 400.0, 500.0, "cadaver"), self.analizar(ollama).cajas)
 
+    def test_si_la_confirmacion_no_se_lee_tambien_se_tapan_las_cajas_que_absorbio(self):
+        # Defecto (revisión del 2026-12-04): B, (500, 400)-(570, 500), cae en el recorte de A y no se
+        # confirma aparte. Si la confirmación de A no se podía leer, se tapaba solo A y la franja
+        # 515-570 de B quedaba a la vista. Ante la duda se tapa.
+        dos = respuesta_con(("penis", (400, 400, 500, 500)), ("penis", (500, 400, 570, 500)))
+        ollama = OllamaFalso(entera=[dos], confirmar={"sexual": ["no puedo"]})
+
+        analisis = self.analizar(ollama)
+
+        self.assertEqual(
+            analisis.cajas,
+            [("penis", 400.0, 400.0, 500.0, 500.0, "sexual"), ("penis", 500.0, 400.0, 570.0, 500.0, "sexual")],
+        )
+        self.assertEqual(analisis.sin_confirmar, 2)
+
     def test_una_caja_sexual_que_sale_del_recorte_de_la_anterior_se_confirma_aparte(self):
         # Defecto: saltear una caja por solaparse con otra dejaba sin mirar la parte que el recorte
         # de la anterior no mostró. El recorte de (400, 400)-(500, 500) llega hasta x = 575.
