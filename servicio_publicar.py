@@ -57,6 +57,9 @@ REINTENTO_S = 30 * 60
 # Sin espera, el servicio lo relanzaría en cada vuelta: con VRAM justa cargaría y descargaría el
 # modelo sin parar.
 ESPERA_GPU_CENSURA_S = 5 * 60
+# Entre dos avisos de «el modelo sigue cargado en la GPU». Si la descarga falla en cada reintento por
+# GPU ocupada, avisaría cada 5 minutos; con una marca sin fecha, una falla de días después no avisaría.
+AVISO_MODELO_CARGADO_S = 3600
 # YouTube cuenta las subidas del canal de las últimas 24 horas. Con el límite, el primer
 # reintento es cuando la subida más vieja de esas 24 h las cumple (más un margen); los que
 # siguen, cada hora hasta que entre.
@@ -671,6 +674,8 @@ class Servicio:
         self.original_pausado_hasta = 0.0
         # Hora de pared hasta la que no se lanza otro análisis de portada: el último no entró en la GPU.
         self.censura_en_espera_hasta = 0.0
+        # Hora de pared del último aviso de que el modelo quedó cargado en la GPU.
+        self.modelo_cargado_avisado = None
         # Álbum cuyo render se lanzó durante una subida: al terminar no se verifica enseguida.
         self.render_adelantado = None
         self.avisos = set()
@@ -1510,15 +1515,14 @@ class Servicio:
         carpeta = valor(argumentos, "--carpeta")
         album = Path(carpeta).name
         # Antes que todo: un modelo que quedó cargado se avisa aunque el álbum ya no esté o el análisis
-        # siga en cola. Una vez por racha: con la GPU ocupada se reintenta cada pocos minutos.
-        if resultado.get("descargado") is False:
-            self.avisar_una_vez(
-                "modelo_cargado",
+        # siga en cola. A lo sumo una vez por hora: con la GPU ocupada se reintenta cada pocos minutos.
+        ultimo = self.modelo_cargado_avisado
+        if resultado.get("descargado") is False and (ultimo is None or self.ahora() - ultimo >= AVISO_MODELO_CARGADO_S):
+            self.modelo_cargado_avisado = self.ahora()
+            self.avisar(
                 f"⚠️ El modelo que analizó la portada de {album} sigue cargado en la GPU. Un render "
-                "ahora puede fallar por falta de memoria: revisá `ollama ps`.",
+                "ahora puede fallar por falta de memoria: revisá `ollama ps`."
             )
-        elif resultado.get("descargado") is True:
-            self.avisos.discard("modelo_cargado")
         entrada = self.estado["censura"].get(album)
         if entrada is None:
             log.warning("Terminó el análisis de %s, que ya no está en el estado", album)
