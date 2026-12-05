@@ -102,9 +102,12 @@ PROMPT_CONFIRMAR = (
 )
 # Las letras se preguntan aparte, una vez por la imagen entera (2026-12-04): el margen de la caja del
 # cadáver de Chainsaw Dismemberment subía sobre el título, que empezaba justo encima de él.
+# Lo del logo estilizado se agregó el 2026-12-05: sin esa frase el modelo no vio el logo de 3 de 8
+# portadas reales (Blastocystia, Implied, Filleted Whore); con ella lo vio en las 8.
 PROMPT_TEXTO = (
     "This is album cover art. Find all lettering in the image: the band logo, the album title "
-    "and any other text. Answer ONLY with JSON: "
+    "and any other text. Band logos on metal covers are often stylized, spiky, dripping or hard to "
+    "read: still give the whole logo as one box. Answer ONLY with JSON: "
     '[{"label": "...", "bbox_2d": [x1, y1, x2, y2]}] with coordinates normalized 0-1000. '
     "Answer [] if there is none."
 )
@@ -151,6 +154,10 @@ VISCERAS = ("vísceras",)
 CADAVER = ("cadáver", "restos desmembrados")
 # Una caja que se sale de otra por menos de esto (en píxeles) cuenta como dentro de ella.
 TOLERANCIA_DENTRO_PX = 1.0
+# La parte de una caja de cadáver o vísceras que, dentro del logo o el título, la hace las letras
+# mismas y no un cuerpo (2026-12-05, Detrimento: las dos cajas del logo caían 97 % y 100 % dentro; en
+# los demás análisis guardados ninguna caja pasaba del 50 %).
+FRACCION_EN_LAS_LETRAS = 0.9
 
 
 def etiqueta_legible(etiqueta):
@@ -248,6 +255,28 @@ def dentro(caja, otra):
     )
 
 
+def fraccion_dentro(caja, otra):
+    """Qué parte del área de `caja` cae dentro de `otra`, de 0 a 1."""
+    ancho = min(caja[2], otra[2]) - max(caja[0], otra[0])
+    alto = min(caja[3], otra[3]) - max(caja[1], otra[1])
+    area = (caja[2] - caja[0]) * (caja[3] - caja[1])
+    if ancho <= 0 or alto <= 0 or area <= 0:
+        return 0.0
+    return ancho * alto / area
+
+
+def son_letras(caja, texto):
+    """Si una caja confirmada (etiqueta, x1, y1, x2, y2, categoría) es el logo o el título y no un cuerpo.
+
+    Pasa con un cadáver o unas vísceras que caen casi enteros dentro de una zona de `texto`: el modelo
+    tomó por restos un logo puntiagudo (2026-12-05, Detrimento: «Aqui esta censurando el logo»). Lo
+    sexual nunca: un pezón que se escapa cuesta un strike, una caja de más sobre una letra no.
+    """
+    if caja[5] not in ("cadaver", "visceras"):
+        return False
+    return any(fraccion_dentro(caja[1:5], zona) >= FRACCION_EN_LAS_LETRAS for zona in texto)
+
+
 def recorte_de(caja, ancho, alto):
     """El recorte para confirmar una caja: centrado en ella, del doble de su tamaño por lado y de al
     menos un cuarto del lado corto de la imagen, acotado a la imagen: (x1, y1, x2, y2) enteros."""
@@ -276,6 +305,25 @@ def pedazos(ancho, alto, intento):
         for fx in salidas
     ]
     return [*trozos, entera]
+
+
+def tapar(imagen, cajas, texto=()):
+    """La portada con las cajas confirmadas (etiqueta, x1, y1, x2, y2, categoría) en negro, y las zonas.
+
+    Un cadáver o unas vísceras casi enteros dentro de las letras son las letras y no se pintan. Lo
+    sexual y las vísceras crecen con el margen; el cadáver no. Las letras (el logo, el título) solo
+    quedan bajo negro donde hay una caja sexual que marcó el modelo: ni el margen, ni un cadáver, ni
+    unas vísceras las tapan (2026-12-05, Blastocystia: «Mejoralo», el cadáver tapaba el título). Sin
+    nada que pintar devuelve (None, []).
+    """
+    tapadas = [caja for caja in cajas if not son_letras(caja, texto)]
+    cadaveres = [caja[1:5] for caja in tapadas if caja[5] == "cadaver"]
+    resto = [caja[1:5] for caja in tapadas if caja[5] != "cadaver"]
+    zonas = [*ampliar_cajas(resto, *imagen.size), *cadaveres]
+    if not zonas:
+        return None, []
+    sexuales = [caja[1:5] for caja in tapadas if caja[5] == "sexual"]
+    return pintar_cajas(imagen, zonas, texto, sexuales), zonas
 
 
 def pintar_cajas(imagen, cajas, texto=(), marcadas=()):
