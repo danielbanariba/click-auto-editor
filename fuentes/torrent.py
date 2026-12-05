@@ -434,15 +434,21 @@ def _contenido(staging):
 
 def _mover_contenido(staging, destino):
     """Lleva lo descargado a `destino`: la carpeta única del torrent se renombra, los archivos sueltos van con
-    toda la carpeta de trabajo. Ambos son renombres dentro del mismo disco: no queda un destino a medias."""
+    toda la carpeta de trabajo. Ambos son renombres dentro del mismo disco: no queda un destino a medias.
+
+    Se baja por cada carpeta que es lo único de la anterior: metal-tracker arma sus torrents como
+    «Banda (País)/Año - Álbum/temas», y el render solo busca audio en el primer nivel (2026-12-05). Las
+    carpetas que quedan vacías arriba se van con la carpeta de trabajo.
+    """
     entradas = _contenido(staging)
     if not entradas:
         raise ErrorDescarga("sin_archivos", f"el torrent está al 100 % pero {staging} está vacía "
                                             "(revisa el mapeo de rutas del contenedor)")
-    if len(entradas) == 1 and entradas[0].is_dir():
-        shutil.move(str(entradas[0]), str(destino))
-    else:
-        shutil.move(str(staging), str(destino))
+    origen = staging
+    while len(entradas) == 1 and entradas[0].is_dir() and _contenido(entradas[0]):
+        origen = entradas[0]
+        entradas = _contenido(origen)
+    shutil.move(str(origen), str(destino))
 
 
 def _quitar(qbit, hash_):
