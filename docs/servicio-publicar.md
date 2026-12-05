@@ -137,6 +137,27 @@ queue album, like when metal-tracker has nothing to offer. The service sends one
 YouTube layout, an error) the offer goes out as before: screenshot only, nothing discarded. It is a title match,
 not proof: a reissue or a namesake is moved too, and the notice is the way to see it.
 
+Prefetching the next offer (added on 2026-12-05). User: "tener como una especie de cache, que ya haya hecho la
+busqueda de anticipacion para yo no perder el flujo". `buscar` takes about 4 s and sometimes 45 s, and it used to start
+only after an answer. Now, while an offer question is open (`renderizar`, `lista` or `metal_tracker`) and no album
+step runs, the service launches the next `buscar` at once (`adelantar_busqueda`). Its `--excluir=` has the folder of
+the album on screen plus the list; `--aleatorio` is kept. It runs only behind an offer, never behind `subir`,
+`reintentar` or `fin_lista`, and under the same guards as a normal `buscar`: no `limite_canal`, no album pause, no
+render, ollama analysis or country-video narration running (a running analysis also leaves the next offer without a
+prefetch). It is tried once per open offer, and a restart tries once more. The result is not asked while the offer is
+on screen: it is kept in `servicio.json` (`oferta_adelantada`, the `buscar` result without the moved-aside lists,
+which are announced as soon as it arrives) and survives a restart. `avanzar_album` asks it, with the same functions
+`tras_buscar` uses, as soon as no question is open and the answer step (`eliminar`, `a_censura`, a render...) ended;
+if the prefetch is still running when the user answers, the service waits for it (it is an album step) and asks when
+it arrives. It is never thrown away: `buscar` already spent the rotation turn and marked the metal-tracker release as
+offered, so a held offer is asked even if `/aleatorio` or `/crear_lista` changed meanwhile (the question type
+follows the mode at that moment). Before asking, it is checked: a queue album must still be in its folder and not
+approved meanwhile (`lista`, `aceptados`); a release must not be downloading (`descargando_metal_tracker`), already
+in the queue or in `aceptados`. An offer that no longer holds is dropped and a normal `buscar` follows. With ▶️ the
+album that was on screen is asked first (`despues_de_lista`), then the held one. A failed prefetch (`sin_albumes`,
+timeout...) holds nothing and, behind an offer, sends no "no albums" question (`fin_lista`), no "Reintento en 30 min"
+and no pause: the normal `buscar` that follows the answer repeats it and reports as always.
+
 Genre block (added on 2026-12-02): `subir` never uploads an album whose genre contains "porn". On
 2026-12-02 the channel got its first Community Guidelines strike, under "Nudity and sexual content":
 "En YouTube, se prohíben los audios con contenido sexual explícito". The video was a porngrind album,

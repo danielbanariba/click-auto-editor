@@ -227,6 +227,11 @@ COMANDOS = [
 # "reprogramar" no frena: el video ya está subido y no depende del render.
 # La del estreno de metal-tracker también: con una oferta sin contestar no se pregunta por otra.
 PREGUNTAS_QUE_FRENAN = ("renderizar", "subir", "reintentar", "lista", "fin_lista", "metal_tracker")
+# Las ofertas de un álbum o de un estreno de metal-tracker: detrás de una de estas ya se busca la
+# siguiente (`adelantar_busqueda`). Las demás preguntas que frenan lo hacen por su cuenta.
+PREGUNTAS_DE_OFERTA = ("renderizar", "lista", "metal_tracker")
+# Lo que `tras_buscar` ya avisó al llegar el resultado: no hace falta guardarlo con la oferta adelantada.
+AVISOS_DE_BUSCAR = ("ya_publicados", "lista_negra_bandas", "ya_en_youtube")
 # `a_censura` y `aceptar_censura` mueven el álbum entre su carpeta de origen y Censura/: mientras
 # corren, `buscar` podría volver a elegirlo. `censurar` no está: el análisis no frena las preguntas.
 # `descargar_metal_tracker` ocupa el lugar del álbum mientras baja: al terminar sigue como un álbum
@@ -656,12 +661,16 @@ class Servicio:
         # paso es subir, programar (espera el procesado de YouTube) o papelera. Hay uno solo a la vez.
         # descargando_metal_tracker: el estreno de metal-tracker que se está bajando: {"id", "album"}.
         # El paso muere con el servicio; al reiniciar solo se avisa (ver `iniciar`).
+        # oferta_adelantada: el resultado de un `buscar` lanzado con una oferta en pantalla (el mismo
+        # diccionario que devuelve el paso, sin lo que ya se avisó). `buscar` ya gastó el turno de la
+        # cola y anotó el estreno como ofrecido: no se tira, se pregunta apenas se contesta la oferta
+        # anterior y nada frene la cola (ver `avanzar_album`). Sobrevive a un reinicio.
         self.estado = {
             "offset": 0, "preguntas": {}, "rechazados": [], "subidos": [], "aceptados": [],
             "aleatorio": False, "modo_lista": False, "lista": [], "despues_de_lista": None,
             "lote_impugnar": None, "avisos_pendientes": [], "ventanas_en_curso": [], "censura": {},
             "limite_canal": None, "originales_descartados": [], "original": None,
-            "descargando_metal_tracker": None,
+            "descargando_metal_tracker": None, "oferta_adelantada": None,
         }
         self.tareas = []
         self.inicios = {}  # proceso -> momento en que se lanzó
@@ -681,6 +690,11 @@ class Servicio:
         self.modelo_cargado_avisado = None
         # Álbum cuyo render se lanzó durante una subida: al terminar no se verifica enseguida.
         self.render_adelantado = None
+        # El `buscar` que corre se lanzó con una oferta en pantalla: su resultado se guarda, no se pregunta.
+        self.buscando_adelantado = False
+        # Las preguntas de oferta (sus ids) detrás de las que ya se lanzó la búsqueda: no se repite en cada
+        # vuelta si no trajo nada. Se pierde al reiniciar, y entonces se prueba una vez más.
+        self.adelanto_para = None
         self.avisos = set()
         # Álbumes publicados que no se pudieron mover: se avisan una vez (avisos se vacía en cada render).
         self.no_apartados = set()
@@ -897,6 +911,8 @@ class Servicio:
         # Un chequeo que falló en un álbum aceptado pregunta sin frenar al resto de la lista.
         sigue_la_lista = self.estado["aceptados"]
         if any(p["tipo"] != "subir" or not p.get("aceptado") or not sigue_la_lista for p in abiertas):
+            # Con una oferta sin contestar, la búsqueda de la siguiente ya corre.
+            self.adelantar_busqueda()
             return
         if self.reloj() < self.album_pausado_hasta:
             return
@@ -927,19 +943,106 @@ class Servicio:
         # La lista terminó: lo nuevo espera a que se conteste la pregunta que quedó abierta.
         if abiertas:
             return
-        if self.preguntar_despues_de_lista():
+        # Primero la que estaba en pantalla al tocar ▶️, después la que ya se buscó por adelantado.
+        if self.preguntar_despues_de_lista() or self.mostrar_oferta_adelantada():
+            # Ya hay una oferta en pantalla: la siguiente se busca en este mismo ciclo, no en el próximo
+            # (sin pasos corriendo, el ciclo espera hasta 20 s a Telegram).
+            self.adelantar_busqueda()
             return
         if pa.siguiente_album() is not None:
             self.avisos.discard("sin_albumes")
-            argumentos = ["--aleatorio"] if self.estado["aleatorio"] else []
-            # Con "=": un nombre que empieza con "-" no se lee como otra opción.
-            argumentos += [f"--excluir={nombre}" for nombre in self.estado["lista"]]
-            self.lanzar_paso("buscar", *argumentos)
+            self.lanzar_paso("buscar", *self.argumentos_de_buscar())
         else:
             self.avisar_una_vez(
                 "sin_albumes",
                 f"📭 No quedan álbumes en {carpetas_de_origen()}. Sigo solo cuando aparezca uno.",
             )
+
+    def argumentos_de_buscar(self, en_pantalla=()):
+        """Los argumentos de `buscar`: el aleatorio, y los álbumes que se saltan (la lista y los que están en pantalla)."""
+        argumentos = ["--aleatorio"] if self.estado["aleatorio"] else []
+        # Con "=": un nombre que empieza con "-" no se lee como otra opción.
+        saltar = dict.fromkeys([*self.estado["lista"], *en_pantalla])
+        return argumentos + [f"--excluir={nombre}" for nombre in saltar]
+
+    def adelantar_busqueda(self):
+        """Con una oferta sin contestar, lanza ya el `buscar` de la siguiente para no hacer esperar al responder.
+
+        Excluye el álbum en pantalla además de la lista (si no, devolvería ese mismo). Solo detrás de una
+        oferta (las demás preguntas que frenan no tienen una siguiente que adelantar), con la cola libre
+        y con las mismas guardas que el `buscar` normal, más las de la GPU: ningún render, análisis de
+        portada ni narración en marcha. Una sola vez por oferta y una sola oferta guardada a la vez.
+        """
+        preguntas = self.estado["preguntas"]
+        ofertas = {qid for qid, p in preguntas.items() if p["tipo"] in PREGUNTAS_DE_OFERTA}
+        frenan = [p for p in preguntas.values() if p["tipo"] in PREGUNTAS_QUE_FRENAN]
+        if not ofertas or len(ofertas) != len(frenan):
+            return
+        if any(argumentos[0] in PASOS_DEL_ALBUM for argumentos, _ in self.tareas):
+            return
+        if self.estado["oferta_adelantada"]:
+            return
+        if frozenset(ofertas) == self.adelanto_para or self.reloj() < self.album_pausado_hasta:
+            return
+        if pa.render_en_curso() or self.gpu_ocupada() or pa.siguiente_album() is None:
+            return
+        self.adelanto_para = frozenset(ofertas)
+        self.buscando_adelantado = True
+        en_pantalla = [Path(preguntas[qid]["carpeta"]).name for qid in ofertas if preguntas[qid].get("carpeta")]
+        self.lanzar_paso("buscar", *self.argumentos_de_buscar(en_pantalla))
+
+    def mostrar_oferta_adelantada(self):
+        """Pregunta por la oferta que `buscar` trajo por adelantado; True si hizo una pregunta.
+
+        Se muestra con las mismas funciones que `tras_buscar` y según el modo de ahora (lista o no), aunque
+        /aleatorio o /crear_lista hayan cambiado mientras tanto: `buscar` ya gastó su turno. Si dejó de
+        valer, se tira y sigue la búsqueda normal.
+        """
+        resultado = self.estado["oferta_adelantada"]
+        if not resultado:
+            return False
+        # Sin guardar todavía: `preguntar` guarda la pregunta y el hueco vacío en la misma escritura, y
+        # un corte entre las dos no deja la oferta perdida ni repetida.
+        self.estado["oferta_adelantada"] = None
+        try:
+            vigente = self.oferta_adelantada_vigente(resultado)
+        except (KeyError, TypeError):
+            # Un estado a medio escribir o de otra versión: tirarlo y buscar de nuevo, no reiniciar en bucle.
+            vigente = False
+        if not vigente:
+            self.guardar()
+            log.info("La oferta adelantada %s ya no vale: la descarto y busco otra", resultado.get("album"))
+            return False
+        self.preguntar_por_oferta(resultado)
+        return True
+
+    def oferta_adelantada_vigente(self, resultado):
+        """Un álbum de la cola debe seguir en su carpeta y no haberse aprobado mientras tanto; un estreno, no
+        haberse bajado."""
+        if resultado.get("fuente") != "metal_tracker":
+            # Un estreno bajado mientras `buscar` recorría la cola puede haber entrado en la lista.
+            nombre = Path(resultado["carpeta"]).name
+            aprobado = nombre in self.estado["lista"] or nombre in self.estado["aceptados"]
+            return Path(resultado["carpeta"]).is_dir() and not aprobado
+        bajando = self.estado["descargando_metal_tracker"] or {}
+        if str(bajando.get("id")) == str(resultado["id_metal_tracker"]):
+            return False
+        album = resultado["album"]
+        return album not in self.estado["aceptados"] and not any(
+            (origen / album).is_dir() for origen in pa.DIRS_ORIGEN_RENDER
+        )
+
+    def guardar_oferta_adelantada(self, resultado):
+        """El resultado de un `buscar` adelantado, con la oferta anterior aún en pantalla o su respuesta en curso.
+
+        Un resultado fallido no se guarda ni avisa (ni pausa la cola, ni pregunta fin_lista) detrás de una
+        oferta: el `buscar` normal que sigue a la respuesta lo repite y, si falla de nuevo, avisa como siempre.
+        """
+        if not resultado.get("ok"):
+            log.info("La búsqueda adelantada no trajo nada (%s); la repito al contestar", resultado.get("motivo"))
+            return
+        self.estado["oferta_adelantada"] = {k: v for k, v in resultado.items() if k not in AVISOS_DE_BUSCAR}
+        self.guardar()
 
     def reintentar_tras_el_limite(self):
         if self.estado["limite_canal"].get("original"):
@@ -1225,22 +1328,31 @@ class Servicio:
         self.avisar_ya_en_youtube(resultado.get("ya_en_youtube") or [])
         return any("error" in a for a in apartados + lista_negra)
 
+    def preguntar_por_oferta(self, resultado):
+        """La pregunta de lo que trajo un `buscar` con éxito: un estreno de metal-tracker o un álbum de la cola."""
+        self.avisos.clear()
+        previas, enlace = busqueda_en_youtube(resultado)
+        if resultado.get("fuente") == "metal_tracker":
+            # Todavía no hay carpeta: se pregunta si se baja.
+            self.preguntar_por_estreno(resultado, previas, enlace)
+            return
+        # Solo el álbum del turno popular lleva sus descargas; el del orden de hoy, aunque su
+        # banda sea conocida, y el del modo aleatorio se preguntan como siempre.
+        descargas = resultado.get("descargas_metal_tracker") if resultado.get("turno") == "popular" else None
+        self.preguntar_por_album(
+            resultado["album"], resultado["carpeta"], resultado.get("portada"), previas, enlace, descargas
+        )
+
     def tras_buscar(self, resultado, argumentos):
         sin_mover = self.avisar_lo_apartado(resultado)
+        adelantada, self.buscando_adelantado = self.buscando_adelantado, False
+        if adelantada:
+            # Se pregunta cuando se conteste la oferta que lo lanzó y nada frene la cola: `avanzar_album`.
+            self.guardar_oferta_adelantada(resultado)
+            return
         motivo = resultado.get("motivo")
         if resultado.get("ok"):
-            self.avisos.clear()
-            previas, enlace = busqueda_en_youtube(resultado)
-            if resultado.get("fuente") == "metal_tracker":
-                # Todavía no hay carpeta: se pregunta si se baja.
-                self.preguntar_por_estreno(resultado, previas, enlace)
-                return
-            # Solo el álbum del turno popular lleva sus descargas; el del orden de hoy, aunque su
-            # banda sea conocida, y el del modo aleatorio se preguntan como siempre.
-            descargas = resultado.get("descargas_metal_tracker") if resultado.get("turno") == "popular" else None
-            self.preguntar_por_album(
-                resultado["album"], resultado["carpeta"], resultado.get("portada"), previas, enlace, descargas
-            )
+            self.preguntar_por_oferta(resultado)
         elif motivo == "sin_albumes":
             if sin_mover:
                 # El álbum que no se pudo mover sigue en la cola: sin pausa, se relanzaría la

@@ -156,6 +156,15 @@ class BaseServicio(unittest.TestCase):
         (carpeta / f"{nombre}.mp4").write_bytes(b"video")
         return str(carpeta)
 
+    def buscado(self, nombre, **extra):
+        """Lo que devuelve `buscar` con un álbum de la cola."""
+        return {
+            "ok": True, "album": nombre, "carpeta": str(self.cola / nombre),
+            "portada": str(self.tmp / "cover.jpg"), "captura_busqueda": str(self.tmp / "busqueda.png"),
+            "busqueda": f"{nombre} (Full Album)", "ya_publicados": [], "lista_negra_bandas": [],
+            "ya_en_youtube": [], **extra,
+        }
+
     def verificado(self, nombre, ok=True):
         return {
             "ok": ok,
@@ -174,10 +183,16 @@ class BaseServicio(unittest.TestCase):
         self.servicio.paso()
         return carpeta, self.telegram.mensajes[-1]
 
-    def preguntar_antes_de_renderizar(self, nombre="Banda - Disco", apartados=(), lista_negra=(), **extra):
+    def preguntar_antes_de_renderizar(
+        self, nombre="Banda - Disco", apartados=(), lista_negra=(), dejar_adelantada=False, **extra
+    ):
         """Lleva un álbum de la cola hasta la pregunta de antes del render.
 
         `extra` suma campos al resultado de `buscar` (por ejemplo, el turno y las descargas).
+        Con la pregunta en pantalla el servicio lanza solo la búsqueda de la siguiente oferta
+        (`adelantar_busqueda`): salvo con `dejar_adelantada`, aquí termina sin traer nada, como un
+        `buscar` que ya acabó, para que los tests que no la usan sigan como antes. Los de
+        TestOfertaAdelantada la dejan corriendo.
         """
         if not (self.cola / nombre).is_dir():
             self.album_en_cola(nombre)
@@ -197,7 +212,15 @@ class BaseServicio(unittest.TestCase):
             },
         )
         self.servicio.paso()
+        if not dejar_adelantada:
+            self.cerrar_adelantada()
         return str(self.cola / nombre), self.ultima_pregunta()
+
+    def cerrar_adelantada(self):
+        """Termina sin traer nada la búsqueda adelantada que corre detrás de una oferta, como un `buscar` ya acabado."""
+        if any(argumentos[0] == "buscar" for argumentos, _ in self.servicio.tareas):
+            self.lanzador.terminar("buscar", {"ok": False, "motivo": "sin_albumes", "ya_publicados": []})
+            self.servicio.paso()
 
     def aceptar(self, nombre="Banda - Disco"):
         """Acepta el álbum antes del render; devuelve su carpeta en la cola."""
@@ -421,7 +444,8 @@ class TestAntesDeRenderizar(BaseServicio):
             [etiqueta for etiqueta, _ in mensaje["botones"]],
             ["✅ Renderizar y subir", "🔞 Censurar", "🗑 Eliminar (ya está publicado)"],
         )
-        self.assertEqual(self.lanzador.lanzados("buscar"), [["buscar"]])
+        # La segunda es la búsqueda adelantada de la siguiente oferta, que no repite el álbum en pantalla.
+        self.assertEqual(self.lanzador.lanzados("buscar"), [["buscar"], ["buscar", "--excluir=Banda - Disco"]])
         self.assertEqual(self.lanzador.lanzados("renderizar"), [])
 
     PAPELERA = "/Papelera/20261111-180000-abc123"
@@ -444,7 +468,8 @@ class TestAntesDeRenderizar(BaseServicio):
 
         self.assertEqual(self.lanzador.lanzados("eliminar"), [["eliminar", "--carpeta", carpeta]])
         self.assertEqual(self.lanzador.lanzados("renderizar"), [])
-        self.assertEqual(self.lanzador.lanzados("buscar"), [["buscar"], ["buscar"]])
+        # La búsqueda adelantada no trajo nada (la helper la termina vacía): la normal sigue al borrar.
+        self.assertEqual(self.lanzador.lanzados("buscar"), [["buscar"], ["buscar", "--excluir=Banda - Disco"], ["buscar"]])
         self.assertIn("Borré Banda - Disco", aviso["texto"])
         self.assertEqual([etiqueta for etiqueta, _ in aviso["botones"]], ["↩️ Deshacer"])
 
@@ -529,7 +554,8 @@ class TestAntesDeRenderizar(BaseServicio):
         self.lanzador.terminar("verificar", self.verificado("Banda - Disco"))
         self.servicio.paso()
         self.servicio.paso()
-        self.assertEqual(self.lanzador.lanzados("buscar"), [["buscar"]])
+        # Solo la normal y la adelantada de cuando salió la pregunta: nada más mientras sube.
+        self.assertEqual(self.lanzador.lanzados("buscar"), [["buscar"], ["buscar", "--excluir=Banda - Disco"]])
 
         shutil.rmtree(carpeta)
         self.lanzador.terminar(
@@ -537,7 +563,7 @@ class TestAntesDeRenderizar(BaseServicio):
         )
         self.servicio.paso()
 
-        self.assertEqual(self.lanzador.lanzados("buscar"), [["buscar"], ["buscar"]])
+        self.assertEqual(self.lanzador.lanzados("buscar"), [["buscar"], ["buscar", "--excluir=Banda - Disco"], ["buscar"]])
 
     def test_un_reinicio_a_mitad_del_render_aceptado_lo_renderiza_sin_volver_a_preguntar(self):
         carpeta_cola = self.aceptar()
@@ -560,7 +586,7 @@ class TestAntesDeRenderizar(BaseServicio):
         self.servicio.paso()
 
         self.assertEqual(len(self.lanzador.lanzados("renderizar")), 1)
-        self.assertEqual(self.lanzador.lanzados("buscar"), [["buscar"], ["buscar"]])
+        self.assertEqual(self.lanzador.lanzados("buscar"), [["buscar"], ["buscar", "--excluir=Banda - Disco"], ["buscar"]])
 
 
 class TestCensurar(BaseServicio):
@@ -626,7 +652,7 @@ class TestCensurar(BaseServicio):
     def test_censurar_aparta_el_album_y_la_pregunta_siguiente_no_espera_al_analisis(self):
         # Defecto: la pregunta siguiente esperaba a que terminara el análisis, que tarda minutos.
         self.album_en_cola("Banda - Siguiente")
-        carpeta, pregunta = self.preguntar_antes_de_renderizar()
+        carpeta, pregunta = self.preguntar_antes_de_renderizar(dejar_adelantada=True)
 
         self.telegram.apretar(pregunta, self.CENSURAR)
         self.servicio.paso()
@@ -634,9 +660,12 @@ class TestCensurar(BaseServicio):
         self.assertEqual(self.lanzador.lanzados("a_censura"), [["a_censura", "--carpeta", carpeta]])
         self.assertEqual(self.lanzador.lanzados("renderizar"), [])
         self.assertEqual(self.lanzador.lanzados("eliminar"), [])
-        # Mientras el álbum no se haya movido, buscar volvería a elegirlo: espera.
+        # Mientras el álbum no se haya movido, nada se pregunta aunque la búsqueda adelantada ya trajo el
+        # siguiente (con el álbum en su sitio, `buscar` volvería a elegirlo).
+        self.lanzador.terminar("buscar", self.buscado("Banda - Siguiente"))
         self.servicio.paso()
-        self.assertEqual(len(self.lanzador.lanzados("buscar")), 1)
+        self.assertEqual(len(self.lanzador.lanzados("buscar")), 2)
+        self.assertEqual(len(self.preguntas()), 1)
 
         shutil.move(carpeta, self.tmp / "Banda - Disco")
         self.lanzador.terminar("a_censura", {"ok": True, "album": "Banda - Disco", "carpeta": self.en_censura()})
@@ -646,7 +675,9 @@ class TestCensurar(BaseServicio):
             self.lanzador.lanzados("censurar"),
             [["censurar", "--carpeta", self.en_censura(), "--intento", "1"]],
         )
-        # El análisis sigue corriendo y el próximo álbum ya se está buscando.
+        # El análisis sigue corriendo y el próximo álbum ya está en pantalla; con la GPU ocupada por el
+        # análisis no se busca otro por adelantado.
+        self.assertIn("Banda - Siguiente", self.ultima_pregunta()["texto"])
         self.assertEqual(len(self.lanzador.lanzados("buscar")), 2)
 
     def test_censurar_en_modo_lista_tampoco_suma_el_album_a_la_lista(self):
@@ -715,7 +746,8 @@ class TestCensurar(BaseServicio):
         self.analizado()
         self.servicio.paso()
 
-        self.assertEqual(len(self.lanzador.lanzados("buscar")), 2)
+        # La normal del primer álbum, la adelantada (vacía) detrás de su pregunta y la que sigue a Censurar.
+        self.assertEqual(len(self.lanzador.lanzados("buscar")), 3)
 
     def test_volver_a_analizar_cierra_la_pregunta_y_pone_en_cola_el_intento_siguiente(self):
         # Defecto: repetir el mismo intento mira igual que antes y no encuentra nada nuevo.
@@ -1387,9 +1419,13 @@ class TestCrearLista(BaseServicio):
         _, pregunta = self.preguntar_antes_de_renderizar("Banda C - Tres")
 
         self.assertEqual(self.lanzador.lanzados("renderizar"), [])
+        # La búsqueda normal salta la lista; la adelantada que sale con la pregunta, además, el álbum en pantalla.
         self.assertEqual(
-            self.lanzador.lanzados("buscar")[-1],
-            ["buscar", "--excluir=Banda A - Uno", "--excluir=Banda B - Dos"],
+            self.lanzador.lanzados("buscar")[-2:],
+            [
+                ["buscar", "--excluir=Banda A - Uno", "--excluir=Banda B - Dos"],
+                ["buscar", "--excluir=Banda A - Uno", "--excluir=Banda B - Dos", "--excluir=Banda C - Tres"],
+            ],
         )
         self.assertEqual(
             self.etiquetas(pregunta),
@@ -1575,7 +1611,8 @@ class TestCrearLista(BaseServicio):
 
         final = self.ultima_pregunta()
         self.assertEqual(self.etiquetas(final), ["▶️ Renderizar la lista (1)"])
-        self.assertEqual(len(self.lanzador.lanzados("buscar")), 2)
+        # La normal del inicio, la adelantada (vacía) detrás de Uno y la que busca tras el ➕: sin repetirse.
+        self.assertEqual(len(self.lanzador.lanzados("buscar")), 3)
         self.telegram.apretar(final, "▶️ Renderizar la lista (1)")
         self.servicio.paso()
         self.servicio.paso()
@@ -4772,19 +4809,27 @@ class TestMetalTracker(BaseServicio):
         # Defecto: la descarga dura minutos y el servicio, viendo el hueco libre, lanza `buscar`
         # y ofrece otro álbum encima.
         self.descargar()
+        preguntas_antes = len(self.con_botones())
+        # La búsqueda adelantada, lanzada con la oferta en pantalla, termina mientras baja: se guarda, no se pregunta.
+        self.lanzador.terminar("buscar", self.buscado("Otra - Cola"))
         for _ in range(3):
             self.servicio.paso()
 
-        self.assertEqual(len(self.lanzador.lanzados("buscar")), 1)
+        self.assertEqual(len(self.lanzador.lanzados("buscar")), 2)
+        self.assertEqual(len(self.con_botones()), preguntas_antes)
+        self.assertEqual(self.servicio.estado["oferta_adelantada"]["album"], "Otra - Cola")
         self.assertEqual(self.lanzador.lanzados("renderizar"), [])
 
     def test_mientras_la_pregunta_sigue_abierta_no_se_lanza_otro_buscar(self):
         # Defecto: el estreno sin responder no frena la cola y se acumulan ofertas.
         self.preguntar_metal_tracker()
+        # La búsqueda adelantada de la oferta siguiente (sin carpeta que excluir) termina con otro álbum.
+        self.lanzador.terminar("buscar", self.buscado("Otra - Cola"))
         for _ in range(3):
             self.servicio.paso()
 
-        self.assertEqual(len(self.lanzador.lanzados("buscar")), 1)
+        self.assertEqual(self.lanzador.lanzados("buscar"), [["buscar"], ["buscar"]])
+        self.assertEqual(len(self.con_botones()), 1)
 
     def test_al_terminar_la_descarga_sigue_como_un_album_aprobado_sin_otra_pregunta(self):
         # Defecto: el álbum bajado queda esperando otro «¿Ya está publicado?» (S5 pide ninguno), o se
@@ -4798,7 +4843,8 @@ class TestMetalTracker(BaseServicio):
         self.assertEqual(self.lanzador.lanzados("renderizar"), [["renderizar", "--carpeta", self.ALBUM]])
         self.assertEqual(self.servicio.estado["aceptados"], [self.ALBUM])
         self.assertEqual(len(self.con_botones()), preguntas_antes)
-        self.assertEqual(self.lanzador.lanzados("buscar").__len__(), 1)
+        # La normal y la adelantada de cuando salió la oferta: terminar la descarga no lanza otra.
+        self.assertEqual(self.lanzador.lanzados("buscar").__len__(), 2)
 
         # Y sigue hasta subir sin preguntar nada más.
         carpeta = self.album_renderizado(self.ALBUM)
@@ -4827,6 +4873,8 @@ class TestMetalTracker(BaseServicio):
         self.servicio.paso()
         self.descargar()
         self.assertIn("si sale bien, lo sumo a la lista", self.telegram.mensajes[-1]["texto"])
+        # La búsqueda adelantada de la oferta terminó (sin nada) mientras bajaba.
+        self.cerrar_adelantada()
         busquedas = len(self.lanzador.lanzados("buscar"))
 
         self.lanzador.terminar("descargar_metal_tracker", self.bajado())
@@ -4984,19 +5032,40 @@ class TestMetalTracker(BaseServicio):
 
         self.assertEqual(self.lanzador.lanzados("saltar_metal_tracker"), [["saltar_metal_tracker", f"--id={self.ID}"]])
         self.assertEqual(self.lanzador.lanzados("descargar_metal_tracker"), [])
-        # Hasta que el salto queda anotado no sale otro `buscar`.
+        # Hasta que el salto queda anotado no se pregunta por el próximo ni sale otro `buscar`: la
+        # adelantada (lanzada con la oferta en pantalla) termina y se guarda.
+        self.lanzador.terminar("buscar", self.buscado("Otra - Cola"))
         self.servicio.paso()
-        self.assertEqual(len(self.lanzador.lanzados("buscar")), 1)
+        self.assertEqual(len(self.lanzador.lanzados("buscar")), 2)
+        self.assertEqual(self.servicio.estado["preguntas"], {})
 
         self.lanzador.terminar("saltar_metal_tracker", {"ok": True, "id": self.ID})
         self.servicio.paso()
 
+        # Anotado el salto sale lo que ya estaba buscado, sin un `buscar` normal en el medio.
+        self.assertEqual([p["album"] for p in self.servicio.estado["preguntas"].values()], ["Otra - Cola"])
+        self.assertEqual(self.lanzador.lanzados("buscar")[2], ["buscar", "--excluir=Otra - Cola"])
+        self.assertEqual(len(self.lanzador.lanzados("buscar")), 3)
+
+    def test_saltar_con_la_busqueda_adelantada_vacia_sigue_con_un_buscar_normal(self):
+        # Defecto: dar por buena una búsqueda adelantada que no trajo nada y quedarse sin ofrecer más tras el salto.
+        pregunta = self.preguntar_metal_tracker()
+        self.cerrar_adelantada()
+        self.telegram.apretar(pregunta, self.SALTAR)
+        self.servicio.paso()
+        self.servicio.paso()
         self.assertEqual(len(self.lanzador.lanzados("buscar")), 2)
-        self.assertEqual(self.servicio.estado["preguntas"], {})
+
+        self.lanzador.terminar("saltar_metal_tracker", {"ok": True, "id": self.ID})
+        self.servicio.paso()
+
+        self.assertEqual(len(self.lanzador.lanzados("buscar")), 3)
+        self.assertEqual(self.lanzador.lanzados("buscar")[2], ["buscar"])
 
     def test_si_no_se_pudo_anotar_el_salto_avisa_y_sigue(self):
         # Defecto: el `saltar` que falla tira el servicio (no hay handler) o lo deja sin ofrecer nada.
         pregunta = self.preguntar_metal_tracker()
+        self.cerrar_adelantada()
         self.telegram.apretar(pregunta, self.SALTAR)
         self.servicio.paso()
         self.lanzador.terminar(
@@ -5005,7 +5074,7 @@ class TestMetalTracker(BaseServicio):
         self.servicio.paso()
 
         self.assertIn("disco lleno", self.telegram.mensajes[-1]["texto"])
-        self.assertEqual(len(self.lanzador.lanzados("buscar")), 2)
+        self.assertEqual(len(self.lanzador.lanzados("buscar")), 3)
 
     def test_la_pregunta_abierta_sobrevive_un_reinicio_y_se_puede_contestar(self):
         # Defecto: el estreno ofrecido se pierde con el reinicio (nadie lo vuelve a preguntar porque
@@ -5018,7 +5087,8 @@ class TestMetalTracker(BaseServicio):
         (guardada,) = self.servicio.estado["preguntas"].values()
         self.assertEqual(guardada["tipo"], "metal_tracker")
         self.assertEqual(len(self.telegram.mensajes), mensajes)  # no se manda dos veces
-        self.assertEqual(len(self.lanzador.lanzados("buscar")), 1)  # y sigue frenando la cola
+        # Sigue frenando la cola: lo único nuevo es la búsqueda adelantada que murió con el reinicio.
+        self.assertEqual(len(self.lanzador.lanzados("buscar")), 3)
 
         self.telegram.apretar(pregunta, self.DESCARGAR)
         self.servicio.paso()
@@ -5075,6 +5145,463 @@ class TestMetalTracker(BaseServicio):
         # que puede durar horas (qBittorrent espera hasta 6 h).
         self.assertGreaterEqual(sp.limite_del_paso("descargar_metal_tracker"), 6 * 3600)
         self.assertNotIn("descargar_metal_tracker", sp.PASOS_CORTABLES)
+
+
+class TestOfertaAdelantada(BaseServicio):
+    """Con una oferta en pantalla, la búsqueda de la siguiente ya corre: al contestar sale al instante."""
+
+    UNO, DOS, TRES = "Banda - Uno", "Banda - Dos", "Banda - Tres"
+    ID, ALBUM_MT = 123, "Estreno - Disco (2026)"
+    ELIMINAR = "🗑 Eliminar (ya está publicado)"
+
+    def estreno(self, **extra):
+        """Lo que devuelve `buscar` en el turno de metal-tracker."""
+        return {
+            "ok": True, "fuente": "metal_tracker", "id_metal_tracker": self.ID, "album": self.ALBUM_MT,
+            "carpeta": None, "portada": str(self.tmp / "portada_mt.jpg"),
+            "captura_busqueda": str(self.tmp / "busqueda.png"), "busqueda": f"{self.ALBUM_MT} (Full Album)",
+            "ya_publicados": [], "lista_negra_bandas": [], "turno": "metal_tracker",
+            "descargas_metal_tracker": 1234, "lanzamiento": {"banda": "Estreno", "album": "Disco", "anio": 2026},
+            **extra,
+        }
+
+    def en_pantalla(self, modo_lista=False):
+        """Uno en pantalla (con Dos y Tres esperando en la cola); la búsqueda adelantada queda corriendo."""
+        if modo_lista:
+            escribir_en(self.telegram, "/crear_lista")
+        for nombre in (self.DOS, self.TRES):
+            self.album_en_cola(nombre)
+        _, pregunta = self.preguntar_antes_de_renderizar(self.UNO, dejar_adelantada=True)
+        return pregunta
+
+    def adelantada(self, resultado):
+        """Termina la búsqueda adelantada con ese resultado y deja pasar un ciclo."""
+        self.lanzador.terminar("buscar", resultado)
+        self.servicio.paso()
+
+    def contestar(self, pregunta, etiqueta, ciclos=2):
+        self.telegram.apretar(pregunta, etiqueta)
+        for _ in range(ciclos):
+            self.servicio.paso()
+
+    def preguntas_abiertas(self):
+        return [(p["tipo"], p.get("album")) for p in self.servicio.estado["preguntas"].values()]
+
+    def etiquetas(self, mensaje):
+        return [etiqueta for etiqueta, _ in mensaje["botones"]]
+
+    def buscares(self):
+        return self.lanzador.lanzados("buscar")
+
+    def eliminar_lo_que_esta_en_pantalla(self, pregunta):
+        """Eliminar y esperar a que termine el borrado: el paso del usuario ya no frena nada."""
+        self.contestar(pregunta, self.ELIMINAR)
+        self.lanzador.terminar("eliminar", {"ok": True, "album": self.UNO, "papelera": "/p/x"})
+        self.servicio.paso()
+
+    # -- cuándo se lanza -------------------------------------------------------
+
+    def test_con_una_oferta_en_pantalla_ya_se_busca_la_siguiente_sin_repetir_ese_album(self):
+        # Defecto: sin lanzarla por adelantado, el usuario espera el `buscar` (4 s, a veces 45 s) después de
+        # cada respuesta; y sin excluir el álbum en pantalla, la búsqueda devolvería ese mismo.
+        self.en_pantalla()
+
+        self.assertEqual(self.buscares(), [["buscar"], ["buscar", f"--excluir={self.UNO}"]])
+
+    def test_la_busqueda_adelantada_sigue_el_aleatorio_y_la_lista_ademas_del_album_en_pantalla(self):
+        # Defecto: perder `--aleatorio` o los álbumes de la lista haría que la oferta adelantada repitiera
+        # uno ya aprobado o rompiera el orden que el usuario eligió.
+        self.servicio.estado["aleatorio"] = True
+        self.servicio.estado["lista"] = ["Banda - De la lista"]
+        self.en_pantalla()
+
+        self.assertEqual(
+            self.buscares()[1],
+            ["buscar", "--aleatorio", "--excluir=Banda - De la lista", f"--excluir={self.UNO}"],
+        )
+
+    def test_no_se_adelanta_la_busqueda_mientras_corre_un_render(self):
+        # Defecto: un `buscar` (Brave y YouTube) encima de un render que mueve el mp4 a Renderizando/.
+        self.sin_adelanto_con("render_en_curso")
+
+    def test_no_se_adelanta_la_busqueda_mientras_corre_un_analisis_de_portada(self):
+        # Defecto: un `buscar` encima del análisis de portada que ya ocupa unos 17 GB de la GPU.
+        self.sin_adelanto_con("analisis_en_curso")
+
+    def test_no_se_adelanta_la_busqueda_mientras_corre_una_narracion(self):
+        # Defecto: un `buscar` encima de la narración de los videos por país que tiene la GPU.
+        self.sin_adelanto_con("narracion_en_curso")
+
+    def sin_adelanto_con(self, guardia):
+        """Uno sale en pantalla con `guardia` activa: no se adelanta nada hasta que se libera."""
+        for nombre in (self.UNO, self.DOS):
+            self.album_en_cola(nombre)
+        self.servicio.paso()
+        with mock.patch.object(pa, guardia, return_value=True):
+            self.lanzador.terminar("buscar", self.buscado(self.UNO))
+            for _ in range(3):
+                self.servicio.paso()
+            self.assertEqual(len(self.buscares()), 1)
+        self.servicio.paso()
+        self.assertEqual(self.buscares()[1], ["buscar", f"--excluir={self.UNO}"])
+
+    def test_no_se_adelanta_la_busqueda_durante_la_pausa_de_albumes(self):
+        # Defecto: saltarse la pausa que dejó un `buscar` fallido solo porque hay una oferta en pantalla.
+        self.album_en_cola(self.UNO)
+        self.servicio.paso()
+        self.servicio.album_pausado_hasta = self.servicio.reloj() + 1000
+        self.lanzador.terminar("buscar", self.buscado(self.UNO))
+        for _ in range(3):
+            self.servicio.paso()
+        self.assertEqual(len(self.buscares()), 1)
+        self.servicio.album_pausado_hasta = 0.0
+        self.servicio.paso()
+        self.assertEqual(len(self.buscares()), 2)
+
+    def test_no_se_adelanta_la_busqueda_con_el_limite_del_canal_alcanzado(self):
+        # Defecto: buscar más álbumes con el límite diario de YouTube alcanzado: nada puede avanzar.
+        self.album_en_cola(self.UNO)
+        self.servicio.paso()
+        self.servicio.estado["limite_canal"] = {"carpeta": str(self.cola / "Otra"), "hasta": self.ahora + 1000}
+        self.lanzador.terminar("buscar", self.buscado(self.UNO))
+        for _ in range(3):
+            self.servicio.paso()
+        self.assertEqual(len(self.buscares()), 1)
+
+    def test_con_la_cola_vacia_no_se_adelanta_nada(self):
+        # Defecto: lanzar `buscar` sin álbumes que buscar detrás de un estreno (el `buscar` normal tampoco
+        # sale con la cola vacía: avisa que no quedan).
+        self.album_en_cola(self.UNO)
+        self.servicio.paso()
+        shutil.rmtree(self.cola / self.UNO)
+        self.adelantada(self.estreno())
+        for _ in range(3):
+            self.servicio.paso()
+
+        self.assertEqual(self.preguntas_abiertas(), [("metal_tracker", self.ALBUM_MT)])
+        self.assertEqual(len(self.buscares()), 1)
+
+    def test_crear_lista_con_la_busqueda_adelantada_corriendo_no_lanza_otra_encima(self):
+        # Defecto: /crear_lista vuelve a preguntar la oferta con otro id: sin mirar los pasos en curso, se
+        # lanzaría un segundo `buscar` a la vez (dos ofertas y el turno de la cola gastado dos veces).
+        self.en_pantalla()
+        escribir_en(self.telegram, "/crear_lista")
+        for _ in range(3):
+            self.servicio.paso()
+
+        self.assertEqual(self.preguntas_abiertas(), [("lista", self.UNO)])
+        self.assertEqual(len(self.buscares()), 2)
+        self.adelantada(self.buscado(self.DOS))
+        self.assertEqual(self.servicio.estado["oferta_adelantada"]["album"], self.DOS)
+
+    def test_no_se_adelanta_la_busqueda_mientras_sube_un_album(self):
+        # Defecto: un `buscar` encima de una subida en curso con una oferta abierta (el render del siguiente
+        # sí se adelanta durante la subida; la búsqueda no).
+        self.album_en_cola(self.UNO)
+        self.servicio.lanzar_paso("subir", "--carpeta", str(self.renderizando / "Otro"))
+        self.servicio.preguntar_por_album(self.UNO, str(self.cola / self.UNO), None, [], "")
+        for _ in range(3):
+            self.servicio.paso()
+
+        self.assertEqual(self.buscares(), [])
+        self.lanzador.terminar("subir", {"ok": False, "motivo": "sin_credenciales"})
+        self.servicio.paso()
+        self.assertEqual(self.buscares(), [["buscar", f"--excluir={self.UNO}"]])
+
+    def test_detras_de_la_pregunta_de_subir_no_se_adelanta_nada(self):
+        # Defecto: adelantar detrás de «¿Lo subo?», que frena la cola por otra razón y no es una oferta.
+        self.album_en_cola(self.DOS)
+        self.pedir_aprobacion()
+        for _ in range(3):
+            self.servicio.paso()
+
+        self.assertEqual(self.buscares(), [])
+
+    def test_detras_de_fin_lista_no_se_adelanta_nada(self):
+        # Defecto: adelantar detrás de la pregunta final de la lista (▶️ Renderizar la lista).
+        self.album_en_cola(self.DOS)
+        self.servicio.estado.update(modo_lista=True, lista=[self.DOS])
+        self.servicio.preguntar("fin_lista", "📭 No quedan más álbumes. En la lista hay 1 álbum.")
+        for _ in range(3):
+            self.servicio.paso()
+
+        self.assertEqual(self.buscares(), [])
+
+    # -- cuando llega -------------------------------------------------------------
+
+    def test_la_oferta_adelantada_que_llega_con_la_pregunta_abierta_no_pregunta_y_queda_guardada(self):
+        # Defecto: preguntar por la siguiente con la anterior sin contestar (dos ofertas a la vez),
+        # o perder el resultado que `buscar` ya pagó (turno gastado, ids de metal-tracker ofrecidos).
+        self.en_pantalla()
+        mensajes = len(self.telegram.mensajes)
+        self.adelantada(self.buscado(self.DOS))
+        self.servicio.paso()
+
+        self.assertEqual(self.preguntas_abiertas(), [("renderizar", self.UNO)])
+        self.assertEqual(len(self.telegram.mensajes), mensajes)
+        self.assertEqual(self.servicio.estado["oferta_adelantada"]["album"], self.DOS)
+        self.assertEqual(len(self.buscares()), 2)
+
+    def test_lo_apartado_por_la_busqueda_adelantada_se_avisa_al_llegar_y_no_otra_vez_al_mostrarla(self):
+        # Defecto: dejar el aviso de «Aparté X: ya está en YouTube» para cuando se muestre la oferta
+        # (minutos después), o repetirlo al mostrarla.
+        pregunta = self.en_pantalla()
+        self.adelantada(self.buscado(
+            self.DOS,
+            ya_en_youtube=[{"album": "Banda - Roto (2020)", "video": "Banda - Roto (Full Album)", "duracion": "40:00", "destino": "x"}],
+        ))
+
+        avisos = [m["texto"] for m in self.telegram.mensajes if "Aparté Banda - Roto" in m["texto"]]
+        self.assertEqual(len(avisos), 1)
+        self.eliminar_lo_que_esta_en_pantalla(pregunta)
+        self.assertIn(("renderizar", self.DOS), self.preguntas_abiertas())
+        self.assertEqual(len([m for m in self.telegram.mensajes if "Aparté Banda - Roto" in m["texto"]]), 1)
+
+    def test_una_busqueda_adelantada_fallida_por_falta_de_albumes_no_avisa_no_pausa_y_no_guarda_nada(self):
+        # Defecto: el «no quedan álbumes» (fin_lista) saliendo con la oferta anterior aún en pantalla:
+        # dos preguntas frenando a la vez, y la búsqueda repetida en cada vuelta.
+        pregunta = self.en_pantalla(modo_lista=True)
+        self.servicio.estado["lista"] = ["Banda - Aprobada"]
+        mensajes = len(self.telegram.mensajes)
+        self.adelantada({"ok": False, "motivo": "sin_albumes", "ya_publicados": []})
+        for _ in range(3):
+            self.servicio.paso()
+
+        self.assertEqual(self.preguntas_abiertas(), [("lista", self.UNO)])
+        self.assertEqual(len(self.telegram.mensajes), mensajes)
+        self.assertIsNone(self.servicio.estado["oferta_adelantada"])
+        self.assertEqual(self.servicio.album_pausado_hasta, 0.0)
+        self.assertEqual(len(self.buscares()), 2)
+        # Al contestar sigue como siempre: el `buscar` normal y, si no hay más, su fin_lista.
+        self.contestar(pregunta, "➕ A la lista")
+        self.assertEqual(len(self.buscares()), 3)
+        self.lanzador.terminar("buscar", {"ok": False, "motivo": "sin_albumes", "ya_publicados": []})
+        self.servicio.paso()
+        self.assertEqual([tipo for tipo, _ in self.preguntas_abiertas()], ["fin_lista"])
+
+    def test_una_busqueda_adelantada_fallida_por_otro_motivo_no_avisa_ni_pausa_la_cola(self):
+        # Defecto: «Reintento en 30 min» y la pausa de media hora por un `buscar` que ni se necesitaba
+        # todavía, con la oferta anterior en pantalla (y el render de la lista frenado por esa pausa).
+        self.en_pantalla()
+        mensajes = len(self.telegram.mensajes)
+        self.adelantada({"ok": False, "motivo": "sin_conexion", "log": "/tmp/log"})
+        for _ in range(3):
+            self.servicio.paso()
+
+        self.assertEqual(len(self.telegram.mensajes), mensajes)
+        self.assertEqual(self.servicio.album_pausado_hasta, 0.0)
+        self.assertIsNone(self.servicio.estado["oferta_adelantada"])
+        self.assertEqual(len(self.buscares()), 2)
+
+    def test_sin_oferta_abierta_la_busqueda_pregunta_al_llegar_como_siempre(self):
+        # Defecto: retener también el resultado del `buscar` normal (sin oferta en pantalla) y que la
+        # pregunta salga un ciclo tarde o nunca.
+        self.album_en_cola(self.UNO)
+        self.servicio.paso()
+        self.lanzador.terminar("buscar", self.buscado(self.UNO))
+        self.servicio.revisar_tareas()
+
+        self.assertEqual(self.preguntas_abiertas(), [("renderizar", self.UNO)])
+        self.assertIsNone(self.servicio.estado["oferta_adelantada"])
+
+    # -- cuándo se muestra -----------------------------------------------------------
+
+    def test_al_contestar_sale_la_adelantada_en_el_ciclo_siguiente_sin_otro_buscar_normal(self):
+        # Defecto: tras ➕ el servicio lanzaba su `buscar` recién entonces y el usuario esperaba 4 s o más.
+        pregunta = self.en_pantalla(modo_lista=True)
+        self.adelantada(self.buscado(self.DOS))
+        self.contestar(pregunta, "➕ A la lista")
+
+        siguiente = self.ultima_pregunta()
+        self.assertEqual(siguiente["texto"].splitlines()[0], self.DOS)
+        self.assertEqual(self.etiquetas(siguiente)[0], "➕ A la lista")
+        self.assertIsNone(self.servicio.estado["oferta_adelantada"])
+        # La normal del inicio, la adelantada detrás de Uno, y la adelantada detrás de Dos (ya excluyéndolo).
+        self.assertEqual(len(self.buscares()), 3)
+        self.assertEqual(self.buscares()[2], ["buscar", f"--excluir={self.UNO}", f"--excluir={self.DOS}"])
+
+    def test_al_eliminar_la_adelantada_sale_apenas_termina_el_borrado_y_no_antes(self):
+        # Defecto: mostrar la siguiente oferta con el `eliminar` aún moviendo carpetas, o esperar al
+        # próximo `buscar` cuando ya había una oferta lista.
+        pregunta = self.en_pantalla()
+        self.adelantada(self.buscado(self.DOS))
+        self.contestar(pregunta, self.ELIMINAR)
+
+        self.assertEqual(self.preguntas_abiertas(), [])
+        self.lanzador.terminar("eliminar", {"ok": True, "album": self.UNO, "papelera": "/p/x"})
+        self.servicio.paso()
+
+        self.assertIn(("renderizar", self.DOS), self.preguntas_abiertas())
+        self.assertEqual(len(self.buscares()), 3)
+        self.assertIn(f"--excluir={self.DOS}", self.buscares()[2])
+
+    def test_si_la_busqueda_adelantada_sigue_corriendo_al_contestar_se_espera_y_sale_al_llegar(self):
+        # Defecto: lanzar un segundo `buscar` encima del que corre (dos ofertas, turno gastado dos veces),
+        # o dejar la oferta sin mostrar cuando por fin llega.
+        pregunta = self.en_pantalla(modo_lista=True)
+        self.assertEqual(len(self.buscares()), 2)
+        self.contestar(pregunta, "➕ A la lista")
+
+        self.assertEqual(len(self.buscares()), 2)
+        self.assertEqual(self.preguntas_abiertas(), [])
+        self.adelantada(self.buscado(self.DOS))
+
+        self.assertIn(("lista", self.DOS), self.preguntas_abiertas())
+
+    def test_la_oferta_adelantada_sobrevive_a_un_reinicio_y_sale_al_contestar(self):
+        # Defecto: guardar la oferta solo en memoria: un reinicio la pierde, y el turno de la cola y los
+        # ids de metal-tracker ya quedaron gastados en `buscar`.
+        pregunta = self.en_pantalla(modo_lista=True)
+        self.adelantada(self.buscado(self.DOS))
+        self.servicio = self.nuevo_servicio()
+
+        self.assertEqual(self.servicio.estado["oferta_adelantada"]["album"], self.DOS)
+        self.contestar(pregunta, "➕ A la lista")
+
+        self.assertIn(("lista", self.DOS), self.preguntas_abiertas())
+        self.assertEqual(len(self.buscares()), 3)
+        self.assertIn(f"--excluir={self.DOS}", self.buscares()[2])
+
+    def test_una_oferta_adelantada_cuya_carpeta_desaparecio_se_descarta_y_se_busca_de_nuevo(self):
+        # Defecto: preguntar por un álbum que ya no existe (el render o el borrado fallarían sobre una
+        # carpeta fantasma) en vez de buscar otro.
+        pregunta = self.en_pantalla(modo_lista=True)
+        self.adelantada(self.buscado(self.DOS))
+        shutil.rmtree(self.cola / self.DOS)
+        self.contestar(pregunta, "➕ A la lista")
+
+        self.assertEqual(self.preguntas_abiertas(), [])
+        self.assertIsNone(self.servicio.estado["oferta_adelantada"])
+        self.assertEqual(len(self.buscares()), 3)
+        self.assertEqual(self.buscares()[2], ["buscar", f"--excluir={self.UNO}"])
+
+    def test_una_oferta_adelantada_que_mientras_tanto_entro_en_la_lista_se_descarta(self):
+        # Defecto: ofrecer otra vez un álbum que ya está aprobado en la lista (por ejemplo, un estreno que
+        # terminó de bajar mientras `buscar` recorría la cola) y renderizarlo dos veces.
+        pregunta = self.en_pantalla(modo_lista=True)
+        self.adelantada(self.buscado(self.DOS))
+        self.servicio.estado["lista"].append(self.DOS)
+        self.contestar(pregunta, "➕ A la lista")
+
+        self.assertEqual(self.preguntas_abiertas(), [])
+        self.assertIsNone(self.servicio.estado["oferta_adelantada"])
+        self.assertEqual(len(self.buscares()), 3)
+
+    def test_una_oferta_adelantada_ilegible_en_el_estado_se_descarta_y_no_tumba_el_servicio(self):
+        # Defecto: un estado a medio escribir (sin la carpeta del álbum) hace caer el servicio en cada
+        # arranque, siempre con la misma oferta guardada.
+        pregunta = self.en_pantalla(modo_lista=True)
+        self.cerrar_adelantada()
+        self.servicio.estado["oferta_adelantada"] = {"ok": True, "album": self.DOS}
+        self.contestar(pregunta, "➕ A la lista")
+
+        self.assertIsNone(self.servicio.estado["oferta_adelantada"])
+        self.assertEqual(self.preguntas_abiertas(), [])
+        self.assertEqual(len(self.buscares()), 3)
+
+    def test_el_estreno_adelantado_sale_con_descargar_y_saltar(self):
+        # Defecto: tratar la oferta adelantada como un álbum de la cola (botones de render sobre una
+        # carpeta que no existe) cuando es un estreno de metal-tracker.
+        pregunta = self.en_pantalla()
+        self.adelantada(self.estreno())
+        self.eliminar_lo_que_esta_en_pantalla(pregunta)
+
+        self.assertIn(("metal_tracker", self.ALBUM_MT), self.preguntas_abiertas())
+        self.assertEqual(self.etiquetas(self.ultima_pregunta()), ["⬇️ Descargar", "⏭️ Saltar"])
+
+    def test_un_estreno_adelantado_que_ya_se_estaba_bajando_se_descarta(self):
+        # Defecto: ofrecer ⬇️ Descargar sobre un estreno que ya baja (duplica el torrent en qBittorrent).
+        pregunta = self.en_pantalla()
+        self.adelantada(self.estreno())
+        self.servicio.estado["descargando_metal_tracker"] = {"id": self.ID, "album": self.ALBUM_MT}
+        self.eliminar_lo_que_esta_en_pantalla(pregunta)
+
+        self.assertNotIn(("metal_tracker", self.ALBUM_MT), self.preguntas_abiertas())
+        self.assertIsNone(self.servicio.estado["oferta_adelantada"])
+        self.assertEqual(len(self.buscares()), 3)
+
+    def test_un_estreno_adelantado_que_ya_esta_en_la_cola_se_descarta(self):
+        # Defecto: ofrecer descargar un estreno cuya carpeta ya está en la cola (se bajó mientras tanto).
+        pregunta = self.en_pantalla()
+        self.adelantada(self.estreno())
+        self.album_en_cola(self.ALBUM_MT)
+        self.eliminar_lo_que_esta_en_pantalla(pregunta)
+
+        self.assertNotIn(("metal_tracker", self.ALBUM_MT), self.preguntas_abiertas())
+        self.assertIsNone(self.servicio.estado["oferta_adelantada"])
+        self.assertEqual(len(self.buscares()), 3)
+
+    def test_renderizar_y_subir_no_espera_a_la_busqueda_adelantada_y_la_oferta_sale_tras_la_subida(self):
+        # Defecto: hacer esperar el render hasta 45 s al `buscar` que corre detrás, o mostrar la oferta
+        # adelantada mientras el álbum aceptado todavía se renderiza o se sube.
+        pregunta = self.en_pantalla()
+        self.contestar(pregunta, "✅ Renderizar y subir", ciclos=1)
+
+        self.assertEqual(self.lanzador.lanzados("renderizar"), [["renderizar", "--carpeta", self.UNO]])
+        self.adelantada(self.buscado(self.DOS))
+        self.assertEqual(self.preguntas_abiertas(), [])
+        carpeta = self.album_renderizado(self.UNO)
+        shutil.rmtree(self.cola / self.UNO)
+        self.lanzador.terminar("renderizar", {"ok": True, "album": self.UNO, "carpeta": carpeta})
+        self.servicio.paso()
+        self.lanzador.terminar("verificar", self.verificado(self.UNO))
+        self.servicio.paso()
+        self.assertEqual(self.preguntas_abiertas(), [])
+        self.lanzador.terminar("subir", {"ok": True, "video_id": "V1", "titulo": self.UNO, "carpeta_borrada": True})
+        self.servicio.paso()
+        self.assertIn(("renderizar", self.DOS), self.preguntas_abiertas())
+        self.assertEqual(len(self.buscares()), 3)
+        self.assertIn(f"--excluir={self.DOS}", self.buscares()[2])
+
+    def test_renderizar_la_lista_pregunta_primero_la_que_estaba_en_pantalla_y_despues_la_adelantada(self):
+        # Defecto: la adelantada pasando por delante de la que el usuario tenía en pantalla al tocar ▶️
+        # (que `despues_de_lista` guarda), o perdida mientras la lista se renderiza.
+        escribir_en(self.telegram, "/crear_lista")
+        for nombre in ("Banda A - Lista", self.UNO, self.DOS):
+            self.album_en_cola(nombre)
+        _, pregunta_a = self.preguntar_antes_de_renderizar("Banda A - Lista", dejar_adelantada=True)
+        self.adelantada(self.buscado(self.UNO))
+        self.contestar(pregunta_a, "➕ A la lista")
+        pregunta_uno = self.ultima_pregunta()
+        self.assertEqual(pregunta_uno["texto"].splitlines()[0], self.UNO)
+        self.adelantada(self.buscado(self.DOS))
+        self.contestar(pregunta_uno, "▶️ Renderizar la lista (1)")
+
+        self.assertEqual(self.lanzador.lanzados("renderizar"), [["renderizar", "--carpeta", "Banda A - Lista"]])
+        self.assertEqual(self.preguntas_abiertas(), [])
+        self.assertEqual(self.servicio.estado["oferta_adelantada"]["album"], self.DOS)
+        carpeta = self.album_renderizado("Banda A - Lista")
+        shutil.rmtree(self.cola / "Banda A - Lista")
+        self.lanzador.terminar("renderizar", {"ok": True, "album": "Banda A - Lista", "carpeta": carpeta})
+        self.servicio.paso()
+        self.lanzador.terminar("verificar", self.verificado("Banda A - Lista"))
+        self.servicio.paso()
+        self.lanzador.terminar(
+            "subir", {"ok": True, "video_id": "V1", "titulo": "Banda A - Lista", "carpeta_borrada": True}
+        )
+        self.servicio.paso()
+
+        self.assertEqual(self.preguntas_abiertas(), [("renderizar", self.UNO)])
+        self.assertEqual(self.servicio.estado["oferta_adelantada"]["album"], self.DOS)
+        self.eliminar_lo_que_esta_en_pantalla(self.ultima_pregunta())
+        self.assertIn(("renderizar", self.DOS), self.preguntas_abiertas())
+
+    def test_crear_lista_con_una_oferta_adelantada_guardada_no_la_pierde_y_sale_como_lista(self):
+        # Defecto: tirar la oferta ya pagada al prender el modo lista, o mostrarla con los botones de
+        # render cuando el modo ya es lista.
+        self.en_pantalla()
+        self.adelantada(self.buscado(self.DOS))
+        escribir_en(self.telegram, "/crear_lista")
+        self.servicio.paso()
+        self.servicio.paso()
+
+        self.assertEqual(self.servicio.estado["oferta_adelantada"]["album"], self.DOS)
+        self.assertEqual(self.preguntas_abiertas(), [("lista", self.UNO)])
+        self.assertEqual(len(self.buscares()), 2)
+        self.contestar(self.ultima_pregunta(), "➕ A la lista")
+
+        self.assertIn(("lista", self.DOS), self.preguntas_abiertas())
+        self.assertEqual(self.etiquetas(self.ultima_pregunta())[0], "➕ A la lista")
 
 
 if __name__ == "__main__":
