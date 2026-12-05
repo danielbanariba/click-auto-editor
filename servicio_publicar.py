@@ -53,6 +53,13 @@ ESPERA_TELEGRAM_S = 20
 # y las tareas terminadas se atienden recién al volver.
 PAUSA_TELEGRAM_MAX_S = 60
 REINTENTO_S = 30 * 60
+# Cada cuánto se vuelve a probar un análisis de portada que no entró en la GPU (`gpu_ocupada`).
+# Sin espera, el servicio lo relanzaría en cada vuelta: con VRAM justa cargaría y descargaría el
+# modelo sin parar.
+ESPERA_GPU_CENSURA_S = 5 * 60
+# Entre dos avisos de «el modelo sigue cargado en la GPU». Si la descarga falla en cada reintento por
+# GPU ocupada, avisaría cada 5 minutos; con una marca sin fecha, una falla de días después no avisaría.
+AVISO_MODELO_CARGADO_S = 3600
 # YouTube cuenta las subidas del canal de las últimas 24 horas. Con el límite, el primer
 # reintento es cuando la subida más vieja de esas 24 h las cumple (más un margen); los que
 # siguen, cada hora hasta que entre.
@@ -665,6 +672,10 @@ class Servicio:
         self.album_pausado_hasta = 0.0
         # Hora de pared hasta la que no se busca otro video propio para ofrecer.
         self.original_pausado_hasta = 0.0
+        # Hora de pared hasta la que no se lanza otro análisis de portada: el último no entró en la GPU.
+        self.censura_en_espera_hasta = 0.0
+        # Hora de pared del último aviso de que el modelo quedó cargado en la GPU.
+        self.modelo_cargado_avisado = None
         # Álbum cuyo render se lanzó durante una subida: al terminar no se verifica enseguida.
         self.render_adelantado = None
         self.avisos = set()
@@ -844,6 +855,8 @@ class Servicio:
         # el primero en terminar lo descargaría de la GPU con el otro a mitad. Con la narración de
         # los videos por país cargada, el modelo no entra.
         if pa.render_en_curso() or pa.analisis_en_curso() or pa.narracion_en_curso():
+            return
+        if self.ahora() < self.censura_en_espera_hasta:
             return
         self.lanzar_paso("censurar", "--carpeta", pendiente["carpeta"], "--intento", str(pendiente["intento"]))
 
@@ -1501,6 +1514,18 @@ class Servicio:
     def tras_censurar(self, resultado, argumentos):
         carpeta = valor(argumentos, "--carpeta")
         album = Path(carpeta).name
+        # Antes que todo: un modelo que quedó cargado se avisa aunque el álbum ya no esté o el análisis
+        # siga en cola. A lo sumo una vez por hora: con la GPU ocupada se reintenta cada pocos minutos.
+        # Una descarga que sale bien cierra la racha, y la próxima falla avisa enseguida.
+        ultimo = self.modelo_cargado_avisado
+        if resultado.get("descargado") is False and (ultimo is None or self.ahora() - ultimo >= AVISO_MODELO_CARGADO_S):
+            self.modelo_cargado_avisado = self.ahora()
+            self.avisar(
+                f"⚠️ El modelo que analizó la portada de {album} sigue cargado en la GPU. Un render "
+                "ahora puede fallar por falta de memoria: revisá `ollama ps`."
+            )
+        elif resultado.get("descargado") is True:
+            self.modelo_cargado_avisado = None
         entrada = self.estado["censura"].get(album)
         if entrada is None:
             log.warning("Terminó el análisis de %s, que ya no está en el estado", album)
@@ -1509,11 +1534,18 @@ class Servicio:
         if motivo in ("render_en_curso", "narracion_en_curso"):
             # Se resuelve solo cuando termine el render o la narración: el análisis sigue en cola.
             return
-        if resultado.get("descargado") is False:
-            self.avisar(
-                f"⚠️ El modelo que analizó la portada de {album} sigue cargado en la GPU. Un render "
-                "ahora puede fallar por falta de memoria: revisá `ollama ps`."
+        if motivo == "gpu_ocupada":
+            # Otro programa (un render de Blender, por ejemplo) tiene la VRAM. El análisis sigue en
+            # cola y se vuelve a probar en unos minutos; se avisa una vez, no en cada prueba.
+            self.censura_en_espera_hasta = self.ahora() + ESPERA_GPU_CENSURA_S
+            self.avisar_una_vez(
+                "gpu_ocupada",
+                f"⏳ La portada de {album} espera a que se libere la GPU ({resultado.get('detalle') or motivo}). "
+                "Otro programa la está usando, y con el modelo a medias en la CPU la computadora se traba. "
+                f"Vuelvo a probar cada {ESPERA_GPU_CENSURA_S // 60} minutos, sin avisar de nuevo.",
             )
+            return
+        self.avisos.discard("gpu_ocupada")
         intento = resultado.get("intento") or int(valor(argumentos, "--intento"))
         entrada["paso"] = "pregunta"
         if resultado.get("ok"):

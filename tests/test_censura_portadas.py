@@ -42,8 +42,10 @@ class OllamaFalso:
 
     def __init__(
         self, respuestas=(), ignora_la_descarga=False, gore=(), texto=(), entera=(), gore_entera=(),
-        foto='{"kind": "photo"}', confirmar=None,
+        foto='{"kind": "photo"}', confirmar=None, en_gpu=1.0,
     ):
+        # La parte del modelo que /api/ps dice que entró en la GPU; el resto quedó en la CPU.
+        self.en_gpu = en_gpu
         self.respuestas = list(respuestas)
         self.gore = list(gore)
         self.texto = list(texto)
@@ -102,12 +104,22 @@ class OllamaFalso:
                 return RespuestaFalsa(respuesta, {"error": "no"})
             self.cargado = True
             return RespuestaFalsa(200, {"message": {"content": respuesta}})
-        if ruta == "/api/generate" and json.get("keep_alive") == 0 and not self.ignora_la_descarga:
-            self.cargado = False
+        if ruta == "/api/generate" and json.get("keep_alive") == 0:
+            if not self.ignora_la_descarga:
+                self.cargado = False
+        elif ruta == "/api/generate" and not json.get("prompt"):
+            self.cargado = True  # sin pregunta, Ollama solo carga el modelo
         return RespuestaFalsa(200, {})
 
+    TAMANO = 16267 * 2**20  # lo que /api/ps dijo de qwen3.6:27b el 2026-12-05
+
     def get(self, url, timeout=None):
-        modelos = [{"name": cp.MODELO_CENSURA, "model": cp.MODELO_CENSURA}] if self.cargado else []
+        modelos = []
+        if self.cargado:
+            modelos = [{
+                "name": cp.MODELO_CENSURA, "model": cp.MODELO_CENSURA, "size": self.TAMANO,
+                "size_vram": round(self.TAMANO * self.en_gpu),
+            }]
         return RespuestaFalsa(200, {"models": modelos})
 
     def parchar(self, test):

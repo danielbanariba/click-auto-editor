@@ -1073,6 +1073,62 @@ class TestCensurar(BaseServicio):
 
         self.assertEqual(len(self.lanzador.lanzados("censurar")), 2)
 
+    def test_sin_vram_para_el_modelo_el_analisis_espera_en_cola_y_avisa_una_sola_vez(self):
+        # Defecto (2026-12-05): con otro programa en la GPU el modelo corría a medias en la CPU y
+        # trababa la computadora; volver a lanzarlo en cada vuelta lo cargaría y descargaría sin parar.
+        self.mandar_a_censura()
+        avisos = len(self.telegram.mensajes)
+        ocupada = {"ok": False, "motivo": "gpu_ocupada", "detalle": "15797 MiB libres", "album": "Banda - Disco"}
+
+        self.lanzador.terminar("censurar", ocupada)
+        self.servicio.paso()
+        self.servicio.paso()
+        self.assertEqual(len(self.lanzador.lanzados("censurar")), 1)
+        self.assertEqual(len(self.telegram.mensajes), avisos + 1)
+        self.assertIn("GPU", self.telegram.mensajes[-1]["texto"])
+
+        self.ahora += sp.ESPERA_GPU_CENSURA_S
+        self.servicio.paso()
+        self.assertEqual(len(self.lanzador.lanzados("censurar")), 2)
+        self.lanzador.terminar("censurar", ocupada)
+        self.servicio.paso()
+        self.assertEqual(len(self.telegram.mensajes), avisos + 1)
+
+    def test_un_modelo_que_quedo_cargado_se_avisa_aunque_el_analisis_espere_la_gpu(self):
+        # Defecto (revisión del 2026-12-05): el aviso de «sigue cargado» venía después de la salida
+        # de gpu_ocupada, y el modelo quedaba en la GPU sin que nadie se enterara.
+        self.mandar_a_censura()
+
+        cargado = {"ok": False, "motivo": "gpu_ocupada", "detalle": "entró 84 %", "descargado": False}
+        self.lanzador.terminar("censurar", cargado)
+        self.servicio.paso()
+
+        def avisos():
+            return sum("sigue cargado en la GPU" in m["texto"] for m in self.telegram.mensajes)
+
+        self.assertEqual(avisos(), 1)
+
+        def reintento():
+            self.ahora += sp.ESPERA_GPU_CENSURA_S
+            self.servicio.paso()
+            self.lanzador.terminar("censurar", cargado)
+            self.servicio.paso()
+
+        # Si la descarga sigue fallando en cada reintento, no avisa cada 5 minutos...
+        reintento()
+        self.assertEqual(avisos(), 1)
+        # ...pero pasada la hora vuelve a avisar: el modelo sigue ahí.
+        self.ahora += sp.AVISO_MODELO_CARGADO_S
+        reintento()
+        self.assertEqual(avisos(), 2)
+        # Una descarga que sale bien cierra la racha: la falla siguiente avisa sin esperar la hora.
+        self.ahora += sp.ESPERA_GPU_CENSURA_S
+        self.servicio.paso()
+        self.lanzador.terminar("censurar", {**cargado, "descargado": True})
+        self.servicio.paso()
+        reintento()
+        self.assertEqual(avisos(), 3)
+
     def test_un_reinicio_a_mitad_del_analisis_lo_vuelve_a_lanzar(self):
         # Defecto: perder el análisis y dejar el álbum en Censura/ sin que nadie lo vuelva a mirar.
         self.mandar_a_censura()

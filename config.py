@@ -100,6 +100,10 @@ DIR_LYRIC_VIDEOS = Path.home() / "lyric-videos" / "songs"
 DIR_LETRAS_VIEJAS = Path.home() / "Downloads" / "DIsco Duro de 500GB" / "Daniel Banariba"
 # El modelo de visión (Ollama, local) que dice dónde tapar la portada de un álbum.
 MODELO_CENSURA = "qwen3.6:27b"
+# La VRAM libre que necesita MODELO_CENSURA para entrar entero en la GPU. Medido el 2026-12-05, con un
+# render de Blender en la GPU: con 15 797 MiB libres, Ollama puso 13 667 de sus 16 267 MiB en la GPU
+# (84 %) y 2 600 en la CPU, y la computadora se ponía «super lenta». Con menos libre, `censurar` espera.
+VRAM_LIBRE_CENSURA_MIB = 18_400
 # Cada caja crece esta fracción de su ancho a cada lado y de su alto arriba y abajo. Las cajas ya
 # vienen ajustadas por la confirmación sobre un recorte (2026-12-04, «esta vez que sea más preciso»),
 # y con 0.5 el negro cubría media portada. El cadáver fotografiado no lleva margen.

@@ -381,6 +381,32 @@ result sends a Telegram notice. `video_pais.narrar` already refused to start dur
 analysis. Added on 2026-12-03, before re-narrating six country videos in seven languages (about
 14 hours of GPU): the service did not know the voice model existed.
 
+Other programs can hold the GPU too, such as a Blender render from another project. `censurar`
+returns `gpu_ocupada` when the model would not fit whole in the GPU, in two cases:
+
+- Before loading: `nvidia-smi` reports less than `VRAM_LIBRE_CENSURA_MIB` (18 400 MiB) free
+  (`vram_libre_mib`). If `nvidia-smi` cannot be read, the analysis goes on to the next check. VRAM
+  the model itself already holds counts as free (`vram_en_uso_mib`): after a restart in the middle
+  of an analysis, the model stays loaded for a few seconds.
+- After loading: `ClienteOllama.cargar` loads the model without a question and reads `/api/ps`. If
+  `size_vram` is below `size`, part of the model went to the CPU, and the model is unloaded. If
+  `/api/ps` cannot be read, the analysis goes on.
+
+A model left loaded after a failed unload is reported ("sigue cargado en la GPU"), even when the
+analysis stays queued waiting for the GPU. While that failure repeats, the notice goes out at most
+once an hour (`AVISO_MODELO_CARGADO_S`) instead of on every 5-minute retry. A clean unload ends the
+streak, so the next failure is reported right away.
+
+The service keeps the analysis queued and tries again every `ESPERA_GPU_CENSURA_S` (5 min). It sends
+one Telegram notice per wait, not one per try. Added on 2026-12-05, after "cuando le pongo censurar
+la computadora se empieza a poner super lenta":
+
+- With a Blender render holding the GPU, Ollama put the model 84 % in the GPU and 16 % in the CPU.
+  It used all 8 physical cores, the VRAM was almost full, and a single question took more than 300 s.
+- The 18 400 MiB were measured that day. With 15 797 MiB free, Ollama put 13 667 of the model's
+  16 267 MiB in the GPU and left 2 600 out.
+- Without Blender about 18 700 MiB are free, so the model fits with little margin.
+
 ```bash
 journalctl --user -u publicar-albumes -f         # what the service is doing
 systemctl --user restart publicar-albumes        # after changing the code
