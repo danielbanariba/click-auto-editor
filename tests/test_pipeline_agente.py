@@ -260,7 +260,7 @@ class TestEsperarMiniaturas(unittest.TestCase):
 class TestVerificar(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
-        self.busqueda = mock.Mock(return_value=(None, "Banda - Album (Full Album)"))
+        self.busqueda = mock.Mock(return_value=(None, "Banda - Album (Full Album)", []))
         self.parches = [
             mock.patch.object(pa, "DIR_CAPTURAS", self.tmp / "capturas"),
             # La búsqueda real abre un navegador y sale a internet.
@@ -288,7 +288,7 @@ class TestVerificar(unittest.TestCase):
     def test_devuelve_la_captura_de_la_busqueda_del_album(self):
         carpeta = crear_album(self.tmp / "Banda - Album", pista_s=4, video_s=5)
         captura = self.tmp / "capturas" / "busqueda.png"
-        self.busqueda.return_value = (captura, "Banda - Album (Full Album)")
+        self.busqueda.return_value = (captura, "Banda - Album (Full Album)", [])
 
         resultado = pa.verificar(carpeta, ancho=320, alto=180, intro=1.0)
 
@@ -359,6 +359,7 @@ class TestOrigenes(unittest.TestCase):
             mock.patch.object(pa, "vram_libre_mib", return_value=24_000),
             mock.patch.object(pa, "REGISTRO_PUBLICADOS", self.tmp / "ya_publicados.tsv"),
             mock.patch.object(pa, "DIR_YA_PUBLICADOS", self.tmp / "Ya publicados"),
+            mock.patch.object(pa, "DIR_YA_EN_YOUTUBE", self.tmp / "Ya en YouTube"),
             # Nunca la lista ni la carpeta reales: la lista del repo podría apartar un álbum de prueba.
             mock.patch.object(pa, "LISTA_NEGRA_BANDAS", self.tmp / "lista_negra_bandas.txt"),
             mock.patch.object(pa, "DIR_LISTA_NEGRA_BANDAS", self.tmp / "Lista negra"),
@@ -708,7 +709,7 @@ class TestPreguntarAntesDeRenderizar(unittest.TestCase):
 
         def capturar(carpeta, uploader=None):
             buscadas.append(Path(carpeta))
-            return captura, "Banda B - Viejo (2019) (Full Album)"
+            return captura, "Banda B - Viejo (2019) (Full Album)", []
 
         with mock.patch.object(pa.subprocess, "run", side_effect=AssertionError("lanzó un render")), \
                 mock.patch.object(pa, "capturar_busqueda", side_effect=capturar):
@@ -730,7 +731,7 @@ class TestPreguntarAntesDeRenderizar(unittest.TestCase):
                                 (self.ep, "Banda C - Corto (2010) [EP]"), (self.ep, "Banda D - Publicado (2001) [EP]")):
             (carpeta / nombre).mkdir()
         rp.anotar(pa.REGISTRO_PUBLICADOS, [("Banda D - Publicado (2001) [EP]", "canal", "")])
-        captura = (self.tmp / "busqueda.png", "titulo")
+        captura = (self.tmp / "busqueda.png", "titulo", [])
 
         # El azar falso da vuelta la lista: lo último de EP/ queda primero.
         with mock.patch.object(pa.random, "shuffle", side_effect=lambda lista: lista.reverse()), \
@@ -747,7 +748,7 @@ class TestPreguntarAntesDeRenderizar(unittest.TestCase):
         # Defecto: sin esto, después de "➕ A la lista" se vuelve a preguntar por el mismo álbum.
         for nombre in ("Banda A - Primero (2024)", "Banda B - Segundo (2023)"):
             (self.album / nombre).mkdir()
-        captura = (self.tmp / "busqueda.png", "titulo")
+        captura = (self.tmp / "busqueda.png", "titulo", [])
 
         with mock.patch.object(pa, "capturar_busqueda", return_value=captura):
             siguiente = pa.buscar(excluir=["Banda A - Primero (2024)"])
@@ -768,7 +769,7 @@ class TestPreguntarAntesDeRenderizar(unittest.TestCase):
 
         def capturar(carpeta, uploader=None):
             buscadas.append(Path(carpeta))
-            return None, "busqueda"
+            return None, "busqueda", []
 
         with mock.patch.object(pa.subprocess, "run", side_effect=AssertionError("lanzó un render")), \
                 mock.patch.object(pa, "capturar_busqueda", side_effect=capturar):
@@ -797,7 +798,7 @@ class TestPreguntarAntesDeRenderizar(unittest.TestCase):
         # producción cada vez que se agrega una banda.
         nombre = "Prophecy - Disco (2020)"
         (self.album / nombre).mkdir()
-        with mock.patch.object(pa, "capturar_busqueda", return_value=(None, "busqueda")):
+        with mock.patch.object(pa, "capturar_busqueda", return_value=(None, "busqueda", [])):
             antes = pa.buscar()
             self.lista_negra("Prophecy")
             despues = pa.buscar()
@@ -863,7 +864,7 @@ class TestPreguntarAntesDeRenderizar(unittest.TestCase):
         entrada = pa.eliminar(carpeta)["papelera"]
 
         resultado = pa.restaurar(entrada)
-        with mock.patch.object(pa, "capturar_busqueda", return_value=(None, "busqueda")):
+        with mock.patch.object(pa, "capturar_busqueda", return_value=(None, "busqueda", [])):
             siguiente = pa.buscar()
 
         self.assertTrue(resultado["ok"], resultado)
@@ -956,7 +957,7 @@ class TestColaAlternada(unittest.TestCase):
 
     lista_negra = TestOrigenes.lista_negra
     renderizar = TestOrigenes.renderizar
-    CAPTURA = (None, "busqueda")
+    CAPTURA = (None, "busqueda", [])
 
     def setUp(self):
         TestPreguntarAntesDeRenderizar.setUp(self)
@@ -1313,8 +1314,10 @@ class TestColaAlternada(unittest.TestCase):
         self.assertTrue(antes.replace(microsecond=0) <= datetime.fromisoformat(fila[0]) <= despues)
 
     def test_el_turno_se_guarda_dentro_del_mismo_candado_que_la_eleccion(self):
-        # Defecto: voltear el turno después de soltar el candado deja que dos `buscar` a la vez
-        # lean el mismo turno y ofrezcan dos álbumes del mismo lado.
+        # Defecto: voltear el turno después de soltar el candado de `buscar` deja que dos `buscar` a la
+        # vez lean el mismo turno y ofrezcan dos álbumes del mismo lado. Desde que un álbum que ya está en
+        # YouTube se descarta sin gastar el turno, el candado que cubre elegir y gastar es `metal_tracker`
+        # (el de `buscar`), no `origenes`, que se suelta mientras se abre YouTube.
         self.cola_con_una_banda_popular()
         self.poner_turno("popular")
         al_soltar = []
@@ -1324,7 +1327,7 @@ class TestColaAlternada(unittest.TestCase):
         def espia(nombre):
             with real(nombre):
                 yield
-                if nombre == "origenes":
+                if nombre == "metal_tracker":
                     al_soltar.append((self.turno_guardado(), len(self.filas_de_turnos())))
 
         with mock.patch.object(pa, "bloqueo", espia):
@@ -1370,6 +1373,337 @@ class TestColaAlternada(unittest.TestCase):
         self.assertEqual([a["album"] for a in primero["ya_publicados"]], ["Banda A - Nuevo (2021)"])
         self.assertEqual([primero["turno"], segundo["turno"]], ["nuevo", "nuevo"])
         self.assertEqual(pa.listar_carpetas(self.ep), ["Banda Z - Corto (2025) [EP]"])
+
+
+class TestVideoDelAlbumEnYouTube(unittest.TestCase):
+    """La regla de "ya está en YouTube" (2026-12-05): título con banda y disco, y marca de álbum
+    completo o una duración de al menos el 80 % del álbum local."""
+
+    CARPETA = "Banda - Disco Uno (2017)"
+
+    def resultado(self, titulo, duracion="54:03", canal="Canal"):
+        return {"titulo": titulo, "duracion": duracion, "canal": canal}
+
+    def con_audio(self, segundos):
+        """Una carpeta con una pista, de `segundos`; `sondear` es el falso de ffprobe."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        carpeta = tmp / self.CARPETA
+        carpeta.mkdir()
+        (carpeta / "01. pista.flac").write_bytes(b"x")
+        parche = mock.patch.object(pa, "sondear", return_value={"format": {"duration": str(segundos)}})
+        parche.start()
+        self.addCleanup(parche.stop)
+        return carpeta
+
+    def test_el_album_completo_marcado_en_el_titulo_cuenta_y_el_sencillo_no(self):
+        # Defecto: tratar cualquier video con la banda y el disco en el título como el álbum, y
+        # descartar un álbum cuando YouTube solo tiene una canción suya.
+        completo = self.resultado("Banda - Disco Uno (FULL ALBUM) 2017", "54:03")
+        sencillo = self.resultado("Banda - Disco Uno (Official Audio)", "4:24")
+        carpeta = self.con_audio(3240)
+
+        self.assertIs(pa.video_del_album(self.CARPETA, [sencillo, completo], carpeta), completo)
+        self.assertIsNone(pa.video_del_album(self.CARPETA, [sencillo], carpeta))
+
+    def test_la_marca_de_album_completo_se_lee_sin_mayusculas_ni_acentos(self):
+        # Defecto: comparar la marca tal cual y perder "ÁLBUM COMPLETO", "Full-Length" o "FULL EP".
+        titulos = (
+            "Banda - Disco Uno (Full EP)", "BANDA – DISCO UNO | ÁLBUM COMPLETO", "banda disco uno full length",
+            "Banda - Disco Uno [Full-Length]", "Banda - Disco Uno - Full Album Stream",
+        )
+        for titulo in titulos:
+            with self.subTest(titulo):
+                video = self.resultado(titulo, "4:00")
+                # Sin carpeta (un estreno de metal-tracker) solo cuenta la marca del título.
+                self.assertIs(pa.video_del_album(self.CARPETA, [video]), video)
+
+    def test_sin_marca_ni_carpeta_el_titulo_con_banda_y_disco_no_alcanza(self):
+        # Defecto: aplicar la regla de la duración a un estreno sin carpeta (no hay con qué comparar).
+        video = self.resultado("Banda - Disco Uno (Official Audio)", "54:03")
+
+        self.assertIsNone(pa.video_del_album(self.CARPETA, [video]))
+
+    def test_sin_marca_vale_un_video_de_al_menos_el_80_por_ciento_del_album(self):
+        # Defecto: exigir siempre la marca y dejar pasar un álbum subido como "Banda - Disco Uno 2017".
+        carpeta = self.con_audio(3000)
+        largo = self.resultado("Banda - Disco Uno 2017", "40:00")  # 2400 s = 80 % exacto
+        corto = self.resultado("Banda - Disco Uno 2017", "39:59")
+
+        self.assertIs(pa.video_del_album(self.CARPETA, [largo], carpeta), largo)
+        self.assertIsNone(pa.video_del_album(self.CARPETA, [corto], carpeta))
+
+    def test_la_duracion_con_horas_se_lee_como_horas(self):
+        # Defecto: leer "1:08:51" como 1 min 8 s o como 68 min, y descartar o conservar mal el álbum.
+        carpeta = self.con_audio(4000)
+        largo = self.resultado("Banda - Disco Uno 2017", "1:08:51")  # 4131 s
+
+        self.assertIs(pa.video_del_album(self.CARPETA, [largo], carpeta), largo)
+
+    def test_un_titulo_con_solo_la_banda_o_solo_el_disco_no_cuenta_aunque_diga_full_album(self):
+        # Defecto: descartar el álbum A porque la banda subió el álbum B completo (o porque otra banda
+        # tiene un disco con el mismo nombre).
+        otro_disco = self.resultado("Banda - Disco Dos (FULL ALBUM)", "50:00")
+        otra_banda = self.resultado("Otro Grupo - Disco Uno (FULL ALBUM)", "50:00")
+        carpeta = self.con_audio(3000)
+
+        self.assertIsNone(pa.video_del_album(self.CARPETA, [otro_disco, otra_banda], carpeta))
+
+    def test_una_busqueda_que_no_se_pudo_leer_no_descarta_nada(self):
+        # Defecto: tratar "sin resultados" como "ya está" (o fallar con una lista vacía).
+        self.assertIsNone(pa.video_del_album(self.CARPETA, [], self.con_audio(3000)))
+        self.assertIsNone(pa.video_del_album(self.CARPETA, [{"titulo": "", "duracion": ""}]))
+
+    def test_una_carpeta_sin_pistas_usa_solo_la_marca_del_titulo(self):
+        # Defecto: dividir por una duración local de cero, o descartar con la regla del 80 % sin saber cuánto dura.
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        carpeta = tmp / self.CARPETA
+        carpeta.mkdir()
+        sin_marca = self.resultado("Banda - Disco Uno 2017", "54:03")
+        con_marca = self.resultado("Banda - Disco Uno (Full Album)", "54:03")
+
+        self.assertIsNone(pa.video_del_album(self.CARPETA, [sin_marca], carpeta))
+        self.assertIs(pa.video_del_album(self.CARPETA, [sin_marca, con_marca], carpeta), con_marca)
+
+
+DOM_DE_BUSQUEDA = """
+<ytd-video-renderer>
+  <ytd-thumbnail><ytd-thumbnail-overlay-time-status-renderer hide-time-status="">
+    <div class="thumbnail-overlay-badge-shape"><badge-shape aria-label="54 minutos y 3 segundos">
+      <div id="d1" class="yt-badge-shape__text"></div></badge-shape></div>
+  </ytd-thumbnail-overlay-time-status-renderer></ytd-thumbnail>
+  <a id="video-title" title="Banda - Disco Uno (FULL ALBUM) 2017">Banda - Disco Uno (FULL ALBUM) 2017</a>
+  <ytd-channel-name><yt-formatted-string id="text"><a href="/@uno">Canal Uno</a></yt-formatted-string></ytd-channel-name>
+</ytd-video-renderer>
+<ytd-video-renderer>
+  <ytd-thumbnail><ytd-thumbnail-overlay-time-status-renderer>
+    <badge-shape aria-label="4 minutos y 24 segundos"><div id="d2">  4:24  </div></badge-shape>
+  </ytd-thumbnail-overlay-time-status-renderer></ytd-thumbnail>
+  <a id="video-title" title="Banda - Disco Uno (Official Audio)">Banda - Disco Uno (Official Audio)</a>
+  <ytd-channel-name><yt-formatted-string id="text"><a href="/@dos">Canal Dos</a></yt-formatted-string></ytd-channel-name>
+</ytd-video-renderer>
+<ytd-video-renderer>
+  <a id="video-title" title="Banda - En vivo ahora">Banda - En vivo ahora</a>
+  <ytd-channel-name><yt-formatted-string id="text"><a href="/@tres">Canal Tres</a></yt-formatted-string></ytd-channel-name>
+</ytd-video-renderer>
+<script>setTimeout(() => { document.getElementById('d1').textContent = '54:03'; }, 700);</script>
+"""
+
+
+class TestLeerLaBusquedaDeYouTube(unittest.TestCase):
+    """El navegador que ya saca la captura también lee los resultados (sin abrir otro)."""
+
+    def pagina_real(self, html):
+        try:
+            from playwright.sync_api import Error as PlaywrightError
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("sin Playwright")
+        with sync_playwright() as playwright:
+            try:
+                navegador = playwright.chromium.launch(headless=True)
+            except PlaywrightError as exc:
+                self.skipTest(f"sin Chromium: {exc}")
+            try:
+                pagina = navegador.new_page()
+                pagina.set_content(html)
+                return pa.leer_resultados(pagina, timeout_ms=3000)
+            finally:
+                navegador.close()
+
+    def test_lee_titulo_duracion_y_canal_y_espera_a_una_duracion_que_llega_tarde(self):
+        # Defecto: leer los videos antes de que YouTube ponga la duración (sale vacía y la regla del
+        # 80 % nunca se cumple), o confundir el texto accesible "54 minutos y 3 segundos" con la duración.
+        resultados = self.pagina_real(DOM_DE_BUSQUEDA)
+
+        self.assertEqual(resultados, [
+            {"titulo": "Banda - Disco Uno (FULL ALBUM) 2017", "duracion": "54:03", "canal": "Canal Uno"},
+            {"titulo": "Banda - Disco Uno (Official Audio)", "duracion": "4:24", "canal": "Canal Dos"},
+            {"titulo": "Banda - En vivo ahora", "duracion": "", "canal": "Canal Tres"},
+        ])
+
+
+class TestCapturarBusqueda(unittest.TestCase):
+    """`capturar_busqueda` devuelve la captura de siempre y, con ella, lo que dice la búsqueda."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.pagina = mock.MagicMock()
+        self.pagina.screenshot.side_effect = lambda path: Path(path).write_bytes(b"png")
+        self.navegador = mock.MagicMock()
+        self.navegador.new_page.return_value = self.pagina
+        self.playwright = mock.MagicMock()
+        self.playwright.chromium.launch.return_value = self.navegador
+        falso = mock.MagicMock()
+        falso.return_value.__enter__.return_value = self.playwright
+        for parche in (
+            mock.patch.object(playwright_api, "sync_playwright", falso),
+            mock.patch.object(pa, "DIR_CAPTURAS", self.tmp / "capturas"),
+        ):
+            parche.start()
+            self.addCleanup(parche.stop)
+        self.uploader = SimpleNamespace(
+            build_preview_title=lambda carpeta, repertorio: "Banda - Disco Uno (Full Album)",
+            cargar_repertorio=lambda: None,
+        )
+
+    def test_devuelve_la_captura_el_titulo_y_los_resultados_con_un_solo_navegador(self):
+        # Defecto: leer los resultados en un segundo navegador, o perder la captura al leerlos.
+        leidos = [{"titulo": "Banda - Disco Uno (FULL ALBUM)", "duracion": "54:03", "canal": "Canal"}]
+        self.pagina.evaluate.return_value = leidos
+
+        captura, titulo, resultados = pa.capturar_busqueda(Path("Banda - Disco Uno (2017)"), self.uploader)
+
+        self.assertEqual(titulo, "Banda - Disco Uno (Full Album)")
+        self.assertTrue(captura.is_file())
+        self.assertEqual(resultados, leidos)
+        self.assertEqual(self.playwright.chromium.launch.call_count, 1)
+
+    def test_si_no_se_pueden_leer_los_resultados_la_captura_se_devuelve_igual(self):
+        # Defecto: un fallo al leer los videos tumba la oferta entera, que hoy solo necesita la captura.
+        self.pagina.evaluate.side_effect = playwright_api.Error("la página cambió")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            captura, titulo, resultados = pa.capturar_busqueda(Path("Banda - Disco Uno (2017)"), self.uploader)
+
+        self.assertTrue(captura.is_file())
+        self.assertEqual(resultados, [])
+
+
+class TestAlbumYaEnYouTube(unittest.TestCase):
+    """`buscar` aparta a Ya en YouTube/ el álbum que ya está completo en YouTube y ofrece otro del mismo turno."""
+
+    popularidad = TestColaAlternada.popularidad
+    poner_turno = TestColaAlternada.poner_turno
+    turno_guardado = TestColaAlternada.turno_guardado
+    filas_de_turnos = TestColaAlternada.filas_de_turnos
+    A, B, C = "Banda A - Disco A (2025)", "Banda B - Disco B (2024)", "Banda C - Disco C (2023)"
+
+    def setUp(self):
+        TestPreguntarAntesDeRenderizar.setUp(self)
+        self.turno_json = pa.DIR_AGENTE / "turno_cola.json"
+        self.turnos_tsv = pa.DIR_AGENTE / "turnos_cola.tsv"
+        for nombre in (self.A, self.B, self.C):
+            (self.album / nombre).mkdir()
+        self.visitadas = []
+        self.en_youtube = set()
+
+    def video_completo(self, nombre):
+        return {"titulo": f"{nombre.split(' (')[0]} (FULL ALBUM) 2025", "duracion": "54:03", "canal": "Canal"}
+
+    def capturar(self, carpeta, uploader=None):
+        nombre = Path(carpeta).name
+        self.visitadas.append(nombre)
+        resultados = [{"titulo": "Otra Banda - Una canción (Official Audio)", "duracion": "4:24", "canal": "x"}]
+        if nombre in self.en_youtube:
+            resultados.append(self.video_completo(nombre))
+        return None, "busqueda", resultados
+
+    def buscar(self, **kwargs):
+        with mock.patch.object(pa, "capturar_busqueda", side_effect=self.capturar), \
+                mock.patch.object(pa, "sondear", return_value=None):
+            return pa.buscar(**kwargs)
+
+    def test_aparta_el_album_y_ofrece_el_siguiente_del_mismo_turno(self):
+        # Defecto: gastar el turno con el álbum descartado (el turno salta de "nuevo" a popular) o
+        # anotar en turnos_cola.tsv un álbum que nunca se ofreció.
+        self.poner_turno("nuevo")
+        self.en_youtube = {self.A}
+
+        resultado = self.buscar()
+
+        self.assertEqual(resultado["album"], self.B)
+        self.assertEqual(resultado["ya_en_youtube"], [{
+            "album": self.A, "video": self.video_completo(self.A)["titulo"], "duracion": "54:03",
+            "destino": str(pa.DIR_YA_EN_YOUTUBE / self.A),
+        }])
+        self.assertTrue((pa.DIR_YA_EN_YOUTUBE / self.A).is_dir())
+        self.assertFalse((self.album / self.A).exists())
+        self.assertEqual(self.visitadas, [self.A, self.B])
+        self.assertEqual(self.turno_guardado(), "metal_tracker")
+        (fila,) = self.filas_de_turnos()
+        self.assertEqual(fila[1:], ["nuevo", "0", self.B])
+
+    def test_en_el_turno_popular_el_apartado_no_gasta_el_turno_y_la_fila_es_la_del_ofrecido(self):
+        # Defecto: la fila del registro de turnos dice "popular" para un álbum que se descartó, y el
+        # que se ofrece después (sin descargas) queda anotado con el lado equivocado.
+        self.poner_turno("popular")
+        self.popularidad(Banda_C=500)
+        self.en_youtube = {self.C}
+
+        resultado = self.buscar()
+
+        self.assertEqual(self.visitadas, [self.C, self.A])
+        self.assertEqual((resultado["album"], resultado["turno"]), (self.A, "nuevo"))
+        self.assertEqual(self.turno_guardado(), "nuevo")
+        (fila,) = self.filas_de_turnos()
+        self.assertEqual(fila[1:], ["nuevo", "0", self.A])
+
+    def test_un_album_que_no_esta_en_youtube_se_ofrece_como_siempre_con_la_lista_vacia(self):
+        # Defecto: la clave ya_en_youtube falta cuando no hay nada que apartar y el servicio falla al leerla.
+        resultado = self.buscar()
+
+        self.assertEqual(resultado["album"], self.A)
+        self.assertEqual(resultado["ya_en_youtube"], [])
+        self.assertFalse(pa.DIR_YA_EN_YOUTUBE.exists())
+
+    def test_apartar_tiene_tope_y_al_llegar_a_el_se_ofrece_el_ultimo_encontrado(self):
+        # Defecto: sin tope, una cola llena de álbumes ya publicados deja la búsqueda minutos
+        # abriendo YouTube y el usuario sin pregunta.
+        self.poner_turno("nuevo")
+        self.en_youtube = {self.A, self.B, self.C}
+
+        with mock.patch.object(pa, "MAX_APARTADOS_YA_EN_YOUTUBE", 2):
+            resultado = self.buscar()
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(resultado["album"], self.C)
+        self.assertEqual([a["album"] for a in resultado["ya_en_youtube"]], [self.A, self.B])
+        self.assertTrue((self.album / self.C).is_dir())
+        self.assertEqual(self.visitadas, [self.A, self.B, self.C])
+        self.assertEqual(len(self.filas_de_turnos()), 1)
+
+    def test_si_se_acaban_los_albumes_devuelve_sin_albumes_con_lo_apartado_y_sin_gastar_el_turno(self):
+        # Defecto: perder el aviso de lo apartado cuando no queda nada que ofrecer, o gastar el turno sin oferta.
+        self.poner_turno("nuevo")
+        self.en_youtube = {self.A, self.B, self.C}
+
+        resultado = self.buscar()
+
+        self.assertEqual(resultado["motivo"], "sin_albumes")
+        self.assertEqual([a["album"] for a in resultado["ya_en_youtube"]], [self.A, self.B, self.C])
+        self.assertEqual(self.turno_guardado(), "nuevo")
+        self.assertEqual(self.filas_de_turnos(), [])
+
+    def test_un_album_que_no_se_pudo_mover_se_ofrece_y_se_informa_del_error(self):
+        # Defecto: dar por apartado un álbum que sigue en su carpeta (el aviso diría "Aparté" y mentiría),
+        # o volver a abrir YouTube con él en cada vuelta.
+        self.en_youtube = {self.A}
+        archivo = self.tmp / "archivo"
+        archivo.write_text("no es una carpeta", encoding="utf-8")
+
+        with mock.patch.object(pa, "DIR_YA_EN_YOUTUBE", archivo / "Ya en YouTube"):
+            resultado = self.buscar()
+
+        self.assertEqual(resultado["album"], self.A)
+        (apartado,) = resultado["ya_en_youtube"]
+        self.assertIn("error", apartado)
+        self.assertNotIn("destino", apartado)
+        self.assertTrue((self.album / self.A).is_dir())
+
+    def test_en_el_modo_aleatorio_tambien_aparta_lo_que_ya_esta_en_youtube(self):
+        # Defecto: aplicar el filtro solo a la rotación y ofrecer al azar un álbum que ya está completo.
+        self.en_youtube = {self.A, self.B}
+
+        with mock.patch.object(pa.random, "shuffle", side_effect=lambda lista: None):
+            resultado = self.buscar(aleatorio=True)
+
+        self.assertEqual(resultado["album"], self.C)
+        self.assertEqual({a["album"] for a in resultado["ya_en_youtube"]}, {self.A, self.B})
+        self.assertNotIn("turno", resultado)
+        self.assertEqual(self.filas_de_turnos(), [])
 
 
 class TestRetomar(unittest.TestCase):
@@ -1525,7 +1859,7 @@ class TestCensura(unittest.TestCase):
         self.assertFalse(primero.exists())
         self.assertEqual((self.censura / primero.name / "01. pista.flac").read_bytes(), b"audio")
         self.assertEqual(pa.origen_de_censura(primero.name), primero)
-        with mock.patch.object(pa, "capturar_busqueda", return_value=(None, "busqueda")):
+        with mock.patch.object(pa, "capturar_busqueda", return_value=(None, "busqueda", [])):
             self.assertEqual(pa.buscar()["album"], "Banda B - Segundo (2023)")
             shutil.rmtree(self.album / "Banda B - Segundo (2023)")
             self.assertEqual(pa.buscar()["motivo"], "sin_albumes")
@@ -2125,7 +2459,7 @@ class TestCensura(unittest.TestCase):
         self.assertEqual([p.read_bytes() for p in guardadas], [original])
         self.assertEqual((destino / "01. pista.flac").read_bytes(), b"audio")
         # Y `buscar` lo vuelve a ofrecer: de ahí sale el render con la portada censurada.
-        with mock.patch.object(pa, "capturar_busqueda", return_value=(None, "busqueda")):
+        with mock.patch.object(pa, "capturar_busqueda", return_value=(None, "busqueda", [])):
             ofrecido = pa.buscar()
         self.assertEqual(ofrecido["album"], destino.name)
         self.assertEqual(ofrecido["portada"], str(elegida))
@@ -2243,7 +2577,7 @@ class TestCensura(unittest.TestCase):
 
         self.assertTrue(devuelto["ok"], devuelto)
         self.assertEqual(devuelto["carpeta"], str(self.ep / carpeta.name))
-        with mock.patch.object(pa, "capturar_busqueda", return_value=(None, "busqueda")):
+        with mock.patch.object(pa, "capturar_busqueda", return_value=(None, "busqueda", [])):
             self.assertEqual(pa.buscar()["album"], carpeta.name)
 
     def test_eliminar_sigue_sin_aceptar_carpetas_que_no_son_un_album_entero(self):
@@ -4727,7 +5061,7 @@ class TestTercerTurnoMetalTracker(unittest.TestCase):
         # Ni la red, ni el navegador: lo que `buscar` pide afuera es siempre un falso.
         self.candidato = self.parchar(fuente_mt, "siguiente_candidato", return_value=candidato_metal_tracker())
         self.portada = self.parchar(fuente_mt, "bajar_portada", side_effect=TestTercerTurnoMetalTracker.bajar_portada_falsa)
-        self.busqueda = self.parchar(pa, "capturar_busqueda", return_value=(self.captura, "titulo de la busqueda"))
+        self.busqueda = self.parchar(pa, "capturar_busqueda", return_value=(self.captura, "titulo de la busqueda", []))
 
     def parchar(self, objeto, nombre, **kwargs):
         parche = mock.patch.object(objeto, nombre, **kwargs)
@@ -4834,6 +5168,7 @@ class TestTercerTurnoMetalTracker(unittest.TestCase):
                 "descargas_metal_tracker": 159,
                 "ya_publicados": [],
                 "lista_negra_bandas": [],
+                "ya_en_youtube": [],
                 "lanzamiento": {
                     "banda": "Eleine", "album": "The Water Taste Of Blood", "anio": 2026,
                     "estilo": "Sympho Metal", "pais": "Sweden", "formato": "320 mp3",
@@ -4895,6 +5230,50 @@ class TestTercerTurnoMetalTracker(unittest.TestCase):
 
         self.assertTrue(resultado["ok"], resultado)
         self.assertEqual(resultado["fuente"], "metal_tracker")
+
+    def resultados_de_youtube(self, resultados):
+        """La búsqueda falsa devuelve `resultados` solo para el estreno; para los de la cola, nada."""
+        def capturar(carpeta, uploader=None):
+            return self.captura, "titulo de la busqueda", resultados if Path(carpeta).name == NOMBRE_METAL_TRACKER else []
+
+        self.busqueda.side_effect = capturar
+
+    def test_un_estreno_que_ya_esta_en_youtube_se_marca_y_el_turno_cae_a_la_cola(self):
+        # Defecto: ofrecer por Telegram un estreno que ya está completo en YouTube, o dejarlo sin
+        # marcar (se volvería a ofrecer) o con su portada en capturas/ para siempre.
+        self.poner_turno("metal_tracker")
+        (self.album / "Banda X - Disco X (2020)").mkdir()
+        video = {"titulo": "Eleine - The Water Taste Of Blood (FULL ALBUM)", "duracion": "47:10", "canal": "Canal"}
+        self.resultados_de_youtube([{"titulo": "Eleine - Otra cosa (Official Video)", "duracion": "4:00", "canal": "x"}, video])
+
+        resultado = self.buscar()
+
+        self.assertEqual(resultado["album"], "Banda X - Disco X (2020)")
+        self.assertNotIn("fuente", resultado)
+        self.assertEqual(resultado["ya_en_youtube"], [{
+            "album": NOMBRE_METAL_TRACKER, "video": video["titulo"], "duracion": "47:10", "id_metal_tracker": 370492,
+        }])
+        self.assertIn(self.estados_ofrecidos().get("370492"), {"saltado", "ya_en_youtube"})
+        self.assertFalse((pa.DIR_CAPTURAS / "metal_tracker_370492.jpg").exists())
+        self.assertEqual(self.candidato.call_count, 1)
+        # El turno cae a la cola como cuando metal-tracker no tiene nada: una fila "nuevo" y a popular.
+        self.assertEqual(self.turno_guardado(), "popular")
+        (fila,) = self.filas_de_turnos()
+        self.assertEqual(fila[1:], ["nuevo", "0", "Banda X - Disco X (2020)"])
+
+    def test_un_estreno_con_solo_una_cancion_en_youtube_se_ofrece(self):
+        # Defecto: descartar un estreno sin carpeta por una duración o por un título sin marca (no hay
+        # con qué comparar); el usuario perdería un álbum que YouTube no tiene.
+        self.poner_turno("metal_tracker")
+        self.resultados_de_youtube([
+            {"titulo": "Eleine - The Water Taste Of Blood (Official Audio)", "duracion": "54:03", "canal": "Canal"},
+        ])
+
+        resultado = self.buscar()
+
+        self.assertEqual(resultado["fuente"], "metal_tracker")
+        self.assertEqual(resultado["ya_en_youtube"], [])
+        self.assertEqual(self.estados_ofrecidos(), {"370492": "ofrecido"})
 
     def test_una_oferta_sin_portada_sigue_adelante_con_portada_none(self):
         # Defecto: una portada que no baja (o una ficha sin portada) frena la oferta entera, y

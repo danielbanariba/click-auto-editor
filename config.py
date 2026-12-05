@@ -75,6 +75,9 @@ DIR_YA = BASE_DIR / "Ya"
 DIR_YA_SUBIDOS = BASE_DIR / "Ya subidos"
 # Álbumes que el servicio apartó sin renderizar porque ya están en el registro de publicados.
 DIR_YA_PUBLICADOS = BASE_DIR / "Ya publicados"
+# Álbumes que `buscar` apartó sin ofrecerlos porque ya están completos en YouTube (título con "Full Album" o
+# un video de casi su duración). Se apartan, no se borran.
+DIR_YA_EN_YOUTUBE = BASE_DIR / "Ya en YouTube"
 # Álbumes que el servicio apartó sin renderizar porque su banda está en lista_negra_bandas.txt.
 DIR_LISTA_NEGRA_BANDAS = BASE_DIR / "Lista negra"
 DIR_RARO = BASE_DIR / "raro"

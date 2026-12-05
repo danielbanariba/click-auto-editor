@@ -3910,6 +3910,46 @@ class TestAvisos(BaseServicio):
         self.assertIn("Banda - Roto (2020): sin permiso", no_movido)
         self.assertIn("Banda - Disco", pregunta["texto"])
 
+    def test_avisa_una_linea_por_cada_album_que_buscar_aparto_por_estar_en_youtube(self):
+        # Defecto: buscar mueve álbumes a Ya en YouTube/ en silencio, y el usuario no entiende por qué
+        # el disco que esperaba nunca llegó a su pregunta.
+        apartados = [
+            {"album": "Banda A - Disco A (2025)", "video": "Banda A - Disco A (FULL ALBUM) 2025",
+             "duracion": "54:03", "destino": "x"},
+            {"album": "Banda B - Disco B (2024)", "video": "Banda B - Disco B Full Album",
+             "duracion": "1:08:51", "destino": "y"},
+        ]
+        _, pregunta = self.preguntar_antes_de_renderizar("Banda - Disco", ya_en_youtube=apartados)
+
+        aviso, _busqueda, _pregunta = (m["texto"] for m in self.telegram.mensajes)
+        lineas = aviso.split("\n")
+        self.assertEqual(len(lineas), 2)
+        self.assertIn("Aparté Banda A - Disco A (2025): ya está en YouTube (Banda A - Disco A (FULL ALBUM) 2025)", lineas[0])
+        self.assertIn("Aparté Banda B - Disco B (2024): ya está en YouTube (Banda B - Disco B Full Album)", lineas[1])
+        self.assertIn("Banda - Disco", pregunta["texto"])
+
+    def test_sin_albumes_que_preguntar_avisa_lo_apartado_por_estar_en_youtube_y_lo_que_no_se_pudo_mover(self):
+        # Defecto: el aviso sale solo con una pregunta, y un álbum que no se pudo mover se anuncia como
+        # "Aparté" aunque sigue en su carpeta.
+        self.album_en_cola("Banda - Disco (2020)")
+        self.servicio.paso()
+        self.lanzador.terminar(
+            "buscar",
+            {"ok": False, "motivo": "sin_albumes", "ya_publicados": [], "ya_en_youtube": [
+                {"album": "Banda - Disco (2020)", "video": "Banda - Disco (Full Album)", "duracion": "40:00",
+                 "destino": "x"},
+                {"album": "Banda - Roto (2020)", "video": "Banda - Roto (Full Album)", "duracion": "40:00",
+                 "error": "sin permiso"},
+            ]},
+        )
+        self.servicio.paso()
+
+        aviso, no_movido = (m["texto"] for m in self.telegram.mensajes)
+        self.assertIn("Aparté Banda - Disco (2020): ya está en YouTube (Banda - Disco (Full Album))", aviso)
+        self.assertNotIn("Banda - Roto", aviso)
+        self.assertIn("Banda - Roto (2020): sin permiso", no_movido)
+        self.assertIn("Ya en YouTube/", no_movido)
+
     def test_sin_albumes_que_preguntar_igual_avisa_lo_que_aparto(self):
         # Defecto: el aviso sale solo cuando hay un álbum que preguntar, y cuando todo lo que
         # quedaba ya estaba publicado no se entera nadie.

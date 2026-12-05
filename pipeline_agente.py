@@ -37,6 +37,7 @@ import ssl
 import subprocess
 import sys
 import time
+import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -58,6 +59,7 @@ from config import (
     DIR_LYRIC_VIDEOS,
     DIR_RENDERIZANDO,
     DIR_UPLOAD,
+    DIR_YA_EN_YOUTUBE,
     DIR_YA_PUBLICADOS,
     DIRS_ORIGEN_RENDER,
     INTRO_DURATION,
@@ -441,7 +443,7 @@ def gastar_turno_cola(toca, lado, descargas, album):
         print(f"No se pudo anotar el turno en {ARCHIVO_TURNOS_COLA}: {exc}")
 
 
-def siguiente_por_turno(excluir=()):
+def siguiente_por_turno(excluir=(), gastar=True):
     """El álbum de la cola para `buscar` fuera del modo aleatorio: el orden popular o el de hoy.
 
     Devuelve (álbum o None, apartados, lista_negra, lado, descargas). El lado es "popular" solo si
@@ -452,6 +454,10 @@ def siguiente_por_turno(excluir=()):
 
     Si toca el turno de metal-tracker es porque `ofrecer_metal_tracker` no tenía nada que ofrecer:
     se ofrece un álbum de la cola en el orden de hoy, anotado como "nuevo", y el turno pasa a popular.
+
+    Con `gastar=False` solo elige: no pasa el turno ni anota la fila. `buscar` lo usa para poder
+    descartar un álbum que ya está en YouTube y elegir otro del mismo turno, y gasta el turno
+    (`gastar_turno_cola`) con el álbum que de verdad ofrece.
     """
     with bloqueo("origenes"):
         toca = leer_turno_cola()
@@ -463,7 +469,8 @@ def siguiente_por_turno(excluir=()):
             return None, apartados, lista_negra, None, None
         descargas = popularidad.get(registro_publicados.clave_banda(origen.name), 0)
         lado = TURNO_POPULAR if toca == TURNO_POPULAR and descargas > 0 else TURNO_NUEVO
-        gastar_turno_cola(toca, lado, descargas, origen.name)
+        if gastar:
+            gastar_turno_cola(toca, lado, descargas, origen.name)
         return origen, apartados, lista_negra, lado, descargas or None
 
 
@@ -1052,9 +1059,58 @@ def esperar_miniaturas(pagina, timeout_ms=ESPERA_MINIATURAS_MS):
     return True
 
 
+# Cuánto se espera a que YouTube ponga la duración de cada video (llega después de las miniaturas).
+ESPERA_DURACIONES_MS = 4000
+# Los primeros 10 resultados tienen ya su insignia de duración (o la de "EN VIVO"): la duración es el
+# primer "mm:ss" o "h:mm:ss" de `ytd-thumbnail-overlay-time-status-renderer`. El texto accesible
+# ("54 minutos y 3 segundos") depende del idioma y no se usa.
+DURACIONES_CARGADAS_JS = r"""() => [...document.querySelectorAll('ytd-video-renderer')].slice(0, 10).every((r) => {
+    const insignia = r.querySelector('ytd-thumbnail-overlay-time-status-renderer');
+    return insignia !== null && insignia.textContent.trim() !== '';
+})"""
+LEER_RESULTADOS_JS = r"""() => [...document.querySelectorAll('ytd-video-renderer')].map((r) => {
+    const titulo = r.querySelector('a#video-title');
+    const insignia = r.querySelector('ytd-thumbnail-overlay-time-status-renderer');
+    const hora = insignia ? /\d+(?::\d{2}){1,2}/.exec(insignia.textContent) : null;
+    const canal = r.querySelector('ytd-channel-name a, ytd-channel-name #text');
+    return {
+        titulo: ((titulo && (titulo.getAttribute('title') || titulo.textContent)) || '').trim(),
+        duracion: hora ? hora[0] : '',
+        canal: ((canal && canal.textContent) || '').trim(),
+    };
+})"""
+
+
+def leer_resultados(pagina, timeout_ms=ESPERA_DURACIONES_MS):
+    """Título, duración y canal de cada video de la búsqueda: `[{"titulo", "duracion", "canal"}]`.
+
+    La duración es el texto de la insignia ("54:03", "1:08:51") o "" si el video no tiene (un directo).
+    Si la página no se deja leer devuelve [] y la oferta sigue como antes, solo con la captura.
+    """
+    from playwright.sync_api import Error as PlaywrightError
+
+    try:
+        try:
+            pagina.wait_for_function(DURACIONES_CARGADAS_JS, timeout=timeout_ms)
+        except PlaywrightError:
+            pass  # Alguna duración no llegó: se lee lo que haya.
+        datos = pagina.evaluate(LEER_RESULTADOS_JS)
+    except PlaywrightError as exc:
+        print(f"No se pudieron leer los resultados de YouTube: {exc}")
+        return []
+    resultados = [r for r in datos if isinstance(r, dict) and r.get("titulo")] if isinstance(datos, list) else []
+    if not resultados:
+        # YouTube sirve a veces otro diseño de la búsqueda (`yt-lockup-view-model`): sin videos que leer no se descarta nada.
+        print("La búsqueda de YouTube no mostró videos `ytd-video-renderer` que leer: no se descarta nada.")
+    return resultados
+
+
 def capturar_busqueda(carpeta, uploader=None):
     """Captura la búsqueda pública del álbum en YouTube, para ver si ya está publicado.
 
+    Devuelve (captura o None, título buscado, resultados): en la misma visita lee el título, la duración
+    y el canal de cada video (`leer_resultados`), para que `buscar` descarte lo que ya está completo
+    en YouTube. Sin poder leerlos, `resultados` es [] y la captura sale igual.
     Usa el mismo título que la verificación manual de `3. subir_video_API.py`.
     Navegador propio y sin perfil: no choca con la revisión de Studio.
     """
@@ -1068,7 +1124,8 @@ def capturar_busqueda(carpeta, uploader=None):
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
         print(f"Sin Playwright, no hay captura de la búsqueda: {exc}")
-        return None, titulo
+        return None, titulo, []
+    resultados = []
     try:
         with sync_playwright() as playwright:
             navegador = playwright.chromium.launch(headless=True)
@@ -1086,12 +1143,83 @@ def capturar_busqueda(carpeta, uploader=None):
                 # Si alguna miniatura no carga, se captura igual.
                 esperar_miniaturas(pagina)
                 pagina.screenshot(path=str(destino))
+                # Después de la captura, que sale como siempre: leer no cambia la página.
+                resultados = leer_resultados(pagina)
             finally:
                 navegador.close()
     except PlaywrightError as exc:
         print(f"No se pudo capturar la búsqueda en YouTube: {exc}")
-        return None, titulo
-    return destino, titulo
+        return None, titulo, []
+    return destino, titulo, resultados
+
+
+# La regla de "ya está en YouTube" (el usuario la aprobó el 2026-12-05): el título tiene la banda y el
+# nombre del álbum, y además dice que es el álbum completo o el video dura casi lo mismo que el álbum.
+# Un video suelto de una canción tiene la banda y el disco en el título, pero no cumple lo segundo.
+FRACCION_ALBUM_COMPLETO = 0.8
+# "Full Album", "Full EP", "Full-Length" y "Álbum completo", ya sin mayúsculas ni acentos.
+MARCA_ALBUM_COMPLETO = re.compile(r"\bfull[\s_-]*(?:album|ep|length)\b|\balbum[\s_-]*completo\b")
+# Cuántos álbumes aparta `buscar` por estar en YouTube antes de ofrecer el último que encontró, aunque
+# también esté: así una cola llena de álbumes ya publicados no deja la búsqueda minutos abriendo YouTube
+# ni al usuario sin pregunta.
+MAX_APARTADOS_YA_EN_YOUTUBE = 5
+# El estado con que se anota un estreno de metal-tracker que ya está en YouTube: como todo id anotado,
+# `siguiente_candidato` lo salta, y en el registro se distingue de un ⏭️ Saltar del usuario.
+ESTADO_YA_EN_YOUTUBE = "ya_en_youtube"
+
+
+def segundos_de_duracion(texto):
+    """"54:03" o "1:08:51" en segundos; None si el texto no tiene esa forma."""
+    partes = re.fullmatch(r"(?:(\d+):)?(\d{1,2}):(\d{2})", str(texto or "").strip())
+    if partes is None:
+        return None
+    horas, minutos, segundos = (int(parte or 0) for parte in partes.groups())
+    return horas * 3600 + minutos * 60 + segundos
+
+
+def es_album_completo(titulo):
+    """True si el título dice "Full Album", "Full EP", "Full-Length" o "Álbum completo" (sin mayúsculas ni acentos)."""
+    texto = unicodedata.normalize("NFKD", str(titulo or "").casefold())
+    texto = "".join(c for c in texto if not unicodedata.combining(c))
+    return MARCA_ALBUM_COMPLETO.search(texto) is not None
+
+
+def duracion_de_audio(carpeta):
+    """Los segundos de audio del álbum local (sin la intro del video), o None si no se pueden medir."""
+    try:
+        return duracion_esperada(Path(carpeta), intro=0) or None
+    except OSError:
+        return None
+
+
+def video_del_album(nombre, resultados, carpeta=None):
+    """El primer resultado de YouTube que es el álbum completo de la carpeta `nombre`, o None.
+
+    Cuenta si el título tiene la banda y el álbum (comparados como el registro de publicados:
+    sin mayúsculas, acentos ni signos) y, además, dice "Full Album"/"Full EP"/"Álbum completo" o dura al
+    menos `FRACCION_ALBUM_COMPLETO` del audio de `carpeta`. Sin carpeta (un estreno de metal-tracker que
+    todavía no se bajó) solo vale la marca del título. La duración local se mide una sola vez y solo si
+    hace falta.
+    """
+    banda, album = registro_publicados._partes(nombre)
+    if not banda or not album:
+        return None
+    local = None
+    for video in resultados:
+        titulo = video.get("titulo") or ""
+        compacto = registro_publicados._compacto(titulo)
+        if banda not in compacto or album not in compacto:
+            continue
+        if es_album_completo(titulo):
+            return video
+        segundos = segundos_de_duracion(video.get("duracion"))
+        if segundos is None or carpeta is None:
+            continue
+        if local is None:
+            local = duracion_de_audio(carpeta) or 0
+        if local and segundos / local >= FRACCION_ALBUM_COMPLETO:
+            return video
+    return None
 
 
 def verificar(carpeta, ancho=VIDEO_WIDTH, alto=VIDEO_HEIGHT, intro=INTRO_DURATION):
@@ -1106,7 +1234,7 @@ def verificar(carpeta, ancho=VIDEO_WIDTH, alto=VIDEO_HEIGHT, intro=INTRO_DURATIO
     duracion = float((sondeo or {}).get("format", {}).get("duration", 0) or 0)
     captura = generar_captura(video, duracion, DIR_CAPTURAS / f"{slug(carpeta.name)}.jpg") if sondeo else None
     errores = [c for c in checks if not c["ok"] and c["nivel"] == "error"]
-    captura_busqueda, busqueda = capturar_busqueda(carpeta)
+    captura_busqueda, busqueda, _ = capturar_busqueda(carpeta)
     return {
         "ok": not errores,
         "album": carpeta.name,
@@ -1199,6 +1327,17 @@ def poner_miniatura(uploader, youtube, video_id, video, captura):
     return True, None
 
 
+def apartar_ya_en_youtube(origen, video):
+    """Mueve el álbum a `Ya en YouTube/` (no se borra) y arma su entrada de `ya_en_youtube`.
+
+    Con el candado de `origenes`, como el resto de los apartados. Si no se puede mover, la entrada
+    lleva `error` y el álbum queda donde estaba.
+    """
+    apartado = {"album": origen.name, "video": video["titulo"], "duracion": video.get("duracion") or None}
+    with bloqueo("origenes"):
+        return apartar_album(origen.parent, origen.name, DIR_YA_EN_YOUTUBE, apartado)
+
+
 def buscar(uploader=None, aleatorio=False, excluir=()):
     """Elige el próximo álbum sin renderizarlo y captura su búsqueda en YouTube.
 
@@ -1213,26 +1352,59 @@ def buscar(uploader=None, aleatorio=False, excluir=()):
     (`ofrecer_metal_tracker`: sin carpeta, con `fuente` = "metal_tracker"). El resultado lleva
     `turno` ("popular", "nuevo" o "metal_tracker"; no está en el modo aleatorio) y
     `descargas_metal_tracker` (las de la banda, o las del estreno, o None).
+
+    En la misma visita a YouTube que saca la captura lee los resultados (`capturar_busqueda`). Si uno es
+    el álbum completo (`video_del_album`), el álbum no se ofrece: va a `Ya en YouTube/` sin preguntar
+    y se elige otro **del mismo turno** (el turno y `turnos_cola.tsv` solo cambian con el álbum que de
+    verdad se ofrece). Se apartan hasta `MAX_APARTADOS_YA_EN_YOUTUBE` por llamada; llegado el tope se
+    ofrece el último que se encontró. Lo apartado va en `ya_en_youtube`: `album`, `video` (el título),
+    `duracion` y `destino` (o `error` si no se pudo mover: entonces se ofrece igual).
     """
+    ya_en_youtube = []
     if aleatorio:
-        origen, apartados, lista_negra = siguiente_sin_publicar(True, excluir)
-        turno, descargas = None, None
-    else:
-        # Un solo `buscar` a la vez decide el turno: mientras uno pregunta a metal-tracker (minutos, por
-        # la espera entre peticiones), el otro no puede leer el mismo turno y ofrecer otro álbum a la vez.
-        with bloqueo("metal_tracker"):
-            oferta = ofrecer_metal_tracker(uploader)
-            if oferta is not None:
-                return oferta
-            origen, apartados, lista_negra, turno, descargas = siguiente_por_turno(excluir)
-    if origen is None:
-        return {
-            "ok": False,
-            "motivo": "sin_albumes",
-            "ya_publicados": apartados,
-            "lista_negra_bandas": lista_negra,
-        }
-    captura, busqueda = capturar_busqueda(origen, uploader)
+        return elegir_y_capturar(uploader, True, excluir, ya_en_youtube)
+    # Un solo `buscar` a la vez decide el turno: mientras uno pregunta a metal-tracker (minutos, por
+    # la espera entre peticiones) o abre YouTube, el otro no puede leer el mismo turno y ofrecer otro álbum
+    # a la vez.
+    with bloqueo("metal_tracker"):
+        oferta = ofrecer_metal_tracker(uploader, ya_en_youtube)
+        if oferta is not None:
+            return oferta
+        return elegir_y_capturar(uploader, False, excluir, ya_en_youtube)
+
+
+def elegir_y_capturar(uploader, aleatorio, excluir, ya_en_youtube):
+    """El cuerpo de `buscar` para un álbum de la cola: elige, captura, aparta lo que ya está en YouTube y repite."""
+    apartados, lista_negra = [], []
+    toca = None if aleatorio else leer_turno_cola()
+    while True:
+        if aleatorio:
+            origen, nuevos, negra = siguiente_sin_publicar(True, excluir)
+            turno, descargas = None, None
+        else:
+            origen, nuevos, negra, turno, descargas = siguiente_por_turno(excluir, gastar=False)
+        apartados += nuevos
+        lista_negra += negra
+        if origen is None:
+            return {
+                "ok": False,
+                "motivo": "sin_albumes",
+                "ya_publicados": apartados,
+                "lista_negra_bandas": lista_negra,
+                "ya_en_youtube": ya_en_youtube,
+            }
+        captura, busqueda, resultados = capturar_busqueda(origen, uploader)
+        video = video_del_album(origen.name, resultados, origen)
+        if video is None or len(ya_en_youtube) >= MAX_APARTADOS_YA_EN_YOUTUBE:
+            break
+        apartado = apartar_ya_en_youtube(origen, video)
+        ya_en_youtube.append(apartado)
+        if "error" in apartado:
+            # Sigue en su carpeta: elegir de nuevo daría el mismo álbum. Se ofrece, y el aviso dice por qué.
+            break
+    if toca is not None:
+        with bloqueo("origenes"):
+            gastar_turno_cola(toca, turno, descargas or 0, origen.name)
     portada = elegir_portada(origen)
     resultado = {
         "ok": True,
@@ -1243,6 +1415,7 @@ def buscar(uploader=None, aleatorio=False, excluir=()):
         "busqueda": busqueda,
         "ya_publicados": apartados,
         "lista_negra_bandas": lista_negra,
+        "ya_en_youtube": ya_en_youtube,
     }
     if turno:
         resultado["turno"] = turno
@@ -1289,7 +1462,7 @@ def anotar_metal_tracker(id_lanzamiento, estado):
         fuente_metal_tracker.anotar(id_lanzamiento, estado)
 
 
-def ofrecer_metal_tracker(uploader=None):
+def ofrecer_metal_tracker(uploader=None, ya_en_youtube=None):
     """El estreno de metal-tracker para `buscar` cuando toca su turno, o None si no toca o no hay nada.
 
     Con candidato (`fuentes.metal_tracker.siguiente_candidato`) baja su portada a `DIR_CAPTURAS`, captura
@@ -1300,6 +1473,11 @@ def ofrecer_metal_tracker(uploader=None):
     Sin candidato, o si el sitio o la red fallan, dice el motivo en español y devuelve None sin tocar el
     turno: `siguiente_por_turno` ofrece entonces un álbum de la cola como "nuevo" y pasa a popular, y el
     usuario siempre recibe una pregunta. Un error que no es de red (un permiso, un disco) se deja subir.
+
+    Si la búsqueda muestra el álbum completo en YouTube (`video_del_album`, sin carpeta: solo vale la marca
+    "Full Album" del título), el estreno no se ofrece: su id queda anotado (`ESTADO_YA_EN_YOUTUBE`), su
+    portada se borra, la entrada va a `ya_en_youtube` (la lista de `buscar`) y devuelve None sin tocar el
+    turno, como cuando no hay nada que ofrecer.
     """
     if leer_turno_cola() != TURNO_METAL_TRACKER:
         return None
@@ -1319,7 +1497,23 @@ def ofrecer_metal_tracker(uploader=None):
         portada = fuente_metal_tracker.bajar_portada(
             candidato["portada_url"], portada_de_metal_tracker(candidato["id"])
         )
-    captura, busqueda = capturar_busqueda(Path(nombre), uploader)
+    captura, busqueda, resultados = capturar_busqueda(Path(nombre), uploader)
+    video = video_del_album(nombre, resultados)
+    if video is not None:
+        print(f"El estreno {nombre} de metal-tracker ya está en YouTube ({video['titulo']}): no se ofrece, y este turno se ofrece un álbum de la cola.")
+        try:
+            anotar_metal_tracker(candidato["id"], ESTADO_YA_EN_YOUTUBE)
+        except OSError as exc:
+            print(f"No se pudo anotar el lanzamiento {candidato['id']} de metal-tracker como ya en YouTube: {exc}")
+        borrar_portada_metal_tracker(candidato["id"])
+        if ya_en_youtube is not None:
+            ya_en_youtube.append({
+                "album": nombre,
+                "video": video["titulo"],
+                "duracion": video.get("duracion") or None,
+                "id_metal_tracker": candidato["id"],
+            })
+        return None
     # Hasta aquí no se anotó nada: si la búsqueda revienta, el estreno no se pierde sin que nadie lo vea.
     # Si el registro no se puede escribir, el estreno se ofrece igual (como el turno): lo único que se
     # arriesga es volver a verlo.
@@ -1341,6 +1535,7 @@ def ofrecer_metal_tracker(uploader=None):
         "busqueda": busqueda,
         "ya_publicados": [],
         "lista_negra_bandas": [],
+        "ya_en_youtube": [],
         "turno": TURNO_METAL_TRACKER,
         "descargas_metal_tracker": descargas,
         "lanzamiento": {campo: candidato.get(campo) for campo in CAMPOS_DEL_LANZAMIENTO},

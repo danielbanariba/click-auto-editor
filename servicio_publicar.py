@@ -1198,12 +1198,31 @@ class Servicio:
                     "ofrezco ni lo renderizo."
                 )
 
+    def avisar_ya_en_youtube(self, ya_en_youtube):
+        """Una línea por cada álbum que `buscar` apartó porque ya está completo en YouTube, y lo que no se pudo mover.
+
+        Se aparta sin preguntar (decisión del 2026-12-05), así que este aviso es la única forma de enterarse,
+        y de rescatar una carpeta de Ya en YouTube/ si el título no era el mismo álbum.
+        """
+        movidos = [a for a in ya_en_youtube if "error" not in a]
+        if movidos:
+            self.avisar(lista_con_tope(f"📺 Aparté {a['album']}: ya está en YouTube ({a['video']})" for a in movidos))
+        for a in ya_en_youtube:
+            clave = f"ya_en_youtube:{a['album']}"
+            if "error" in a and clave not in self.no_apartados:
+                self.no_apartados.add(clave)
+                self.avisar(
+                    f"⚠️ {a['album']}: {a['error']}\nYa está en YouTube ({a['video']}) y no pude moverlo a "
+                    f"{pa.DIR_YA_EN_YOUTUBE.name}/. Sigue en su carpeta y te lo pregunto igual."
+                )
+
     def avisar_lo_apartado(self, resultado):
-        """Avisa lo que el paso apartó a Ya publicados/ y a Lista negra/; True si algo no se pudo mover."""
+        """Avisa lo que el paso apartó a Ya publicados/, a Lista negra/ y a Ya en YouTube/; True si algo no se pudo mover."""
         apartados = resultado.get("ya_publicados") or []
         lista_negra = resultado.get("lista_negra_bandas") or []
         self.avisar_apartados(apartados)
         self.avisar_lista_negra(lista_negra)
+        self.avisar_ya_en_youtube(resultado.get("ya_en_youtube") or [])
         return any("error" in a for a in apartados + lista_negra)
 
     def tras_buscar(self, resultado, argumentos):

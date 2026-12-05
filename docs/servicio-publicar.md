@@ -118,6 +118,25 @@ claimants). One band per line; blank lines and `#` lines are ignored.
 - It matches by band name only: a different band with the same name is blocked too, and that is
   accepted. The notice is the way to see it; move the folder back by hand if it was a namesake.
 
+Albums already on YouTube (added on 2026-12-05). User: "ese resultado, cumple con las palabras claves que
+tenemos para descartar", then "Si, hacelo así". The Chromium that takes the search screenshot also reads, in
+the same visit, the title, duration and channel of every video result (`leer_resultados`: `a#video-title` and
+the first `m:ss`/`h:mm:ss` of the thumbnail time badge, waiting up to 4 s for the durations). A result counts as
+"already on YouTube" (`video_del_album`) when its title has the band and the album name (compared like the
+registry: no case, accents or signs) AND it says "Full Album", "Full EP", "Full-Length" or "Álbum completo", or
+it lasts at least 80 % of the local album's audio. A metal-tracker release has no folder, so only the title
+mark counts. `buscar` then moves the album to `Ya en YouTube/` (under `BASE_DIR`, `apartar_album`, nothing is
+deleted, no question) and picks another one for the same turn: a discarded album does not use up the turn and
+`turnos_cola.tsv` gets a row only for the album offered. One call discards at most
+`MAX_APARTADOS_YA_EN_YOUTUBE` (5); at that point the last album found is offered anyway. A release that
+cannot be moved is offered too. The result has a new key, `ya_en_youtube`: `album`, `video` (the title),
+`duracion` and `destino` (or `error`; a metal-tracker release adds `id_metal_tracker`). A metal-tracker release found
+on YouTube is marked as skipped (never offered again), its cover is deleted and the turn falls back to a
+queue album, like when metal-tracker has nothing to offer. The service sends one line per album, "📺 Aparté
+{album}: ya está en YouTube ({video})", before the next question. If the results cannot be read (another
+YouTube layout, an error) the offer goes out as before: screenshot only, nothing discarded. It is a title match,
+not proof: a reissue or a namesake is moved too, and the notice is the way to see it.
+
 Genre block (added on 2026-12-02): `subir` never uploads an album whose genre contains "porn". On
 2026-12-02 the channel got its first Community Guidelines strike, under "Nudity and sexual content":
 "En YouTube, se prohíben los audios con contenido sexual explícito". The video was a porngrind album,
