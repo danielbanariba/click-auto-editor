@@ -562,15 +562,26 @@ class TestAnalizar(unittest.TestCase):
             [("corpse", 100.0, 100.0, 500.0, 500.0, "cadaver"), ("corpse", 140.0, 140.0, 560.0, 560.0, "cadaver")],
         )
 
-    def test_una_caja_que_sale_del_recorte_de_la_anterior_se_confirma_aparte(self):
-        # Defecto (revisión del 2026-12-04): el cadáver entero, solapado más de la mitad con un
-        # pedazo de él detectado antes, no se confirmaba ni se tapaba. El recorte de la primera caja
-        # llega hasta x = 475 y el cadáver entero sigue hasta 500.
-        dos = respuesta_con(("corpse", (100, 100, 350, 500)), ("corpse", (100, 100, 500, 500)))
+    def test_un_cadaver_que_sobresale_del_anterior_se_tapa_aunque_quede_en_su_recorte(self):
+        # Defecto (validación de la revisión del 2026-12-04): el cadáver entero, (100, 100)-(400, 500),
+        # caía dentro del recorte de un pedazo de él detectado antes, (100, 100)-(300, 500), y no se
+        # confirmaba ni se tapaba: la franja 300-400 quedaba a la vista. El cadáver y las vísceras
+        # tapan la caja detectada, así que solo sobra la que queda dentro de una detectada.
+        dos = respuesta_con(("corpse", (100, 100, 300, 500)), ("corpse", (100, 100, 400, 500)))
         si = respuesta_con(("corpse", (400, 400, 600, 600)))
         ollama = OllamaFalso(gore_entera=[dos], confirmar={"cadaver": [si, si]})
 
-        self.assertIn(("corpse", 100.0, 100.0, 500.0, 500.0, "cadaver"), self.analizar(ollama).cajas)
+        self.assertIn(("corpse", 100.0, 100.0, 400.0, 500.0, "cadaver"), self.analizar(ollama).cajas)
+
+    def test_una_caja_sexual_que_sale_del_recorte_de_la_anterior_se_confirma_aparte(self):
+        # Defecto: saltear una caja por solaparse con otra dejaba sin mirar la parte que el recorte
+        # de la anterior no mostró. El recorte de (400, 400)-(500, 500) llega hasta x = 575.
+        dos = respuesta_con(("penis", (400, 400, 500, 500)), ("penis", (400, 400, 600, 500)))
+        ollama = OllamaFalso(entera=[dos])
+
+        self.analizar(ollama)
+
+        self.assertEqual(ollama.tipos.count("confirmar_sexual"), 2)
 
     def test_un_cadaver_en_arte_se_descarta_sin_preguntar(self):
         # Defecto (2026-12-04): en una pintura o un dibujo se tapaba el cuerpo entero («En pinturas y

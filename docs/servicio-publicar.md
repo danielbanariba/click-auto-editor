@@ -299,9 +299,11 @@ pero esta vez que sea mas preciso". Whole-body "corpse" boxes and genitals hallu
   that cannot be read counts as a photo: when in doubt, cover.
 - Each detected box is sorted by its label (`categoria_de`): sexual (penis, testicles, vulva, anus,
   nipple, genitals, and any label it does not recognize), visceras, or cadaver (corpses and severed
-  parts). Blood, wounds and "gore" are never covered. A box that lies inside the confirmation crop
-  of an earlier box of the same category is not confirmed again: that crop already showed its whole
-  zone. A box that sticks out of it is confirmed, however much they overlap.
+  parts). Blood, wounds and "gore" are never covered. A box already covered by an earlier box of
+  the same category is not confirmed again (`zona_cubierta`). For a sexual box that means lying inside
+  the earlier box's confirmation crop, since only what is tightened in that crop gets covered. Viscera
+  and corpse boxes also cover the detected box itself, so a later one is skipped only when it lies
+  inside the earlier detected box. A box that sticks out is confirmed, however much they overlap.
 - Confirmation (`confirmar_caja`, `PROMPT_CONFIRMAR`): one call per box, on a crop centered on it,
   twice its size per side and at least 25 % of the cover's short side. The model must see the thing
   clearly and gives a tight box in the crop. Sexual: only the tight boxes are covered; none means the

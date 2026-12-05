@@ -579,19 +579,27 @@ class Analisis(NamedTuple):
     sin_confirmar: int
 
 
+def zona_cubierta(categoria, caja, ancho, alto):
+    """Lo que la confirmación de una candidata deja mirado y tapado: el recorte en lo sexual (se tapa
+    lo que se ajuste en él), la caja detectada en las vísceras y el cadáver (se tapa ella misma)."""
+    return recorte_de(caja, ancho, alto) if categoria == "sexual" else caja
+
+
 def candidatas_de(cajas, foto, ancho, alto):
     """Las cajas detectadas que se confirman: [(etiqueta, categoria, (x1, y1, x2, y2))].
 
     La sangre, las heridas y el gore sin nombre no. El cadáver solo en una foto: en arte nunca se
-    tapa el cuerpo entero. Una caja que queda dentro del recorte de una anterior de su categoría no
-    se confirma aparte: esa confirmación ya miró toda su zona. Una que se sale, sí, aunque se solape.
+    tapa el cuerpo entero. Una caja que ya cubre una anterior de su categoría no se confirma aparte.
+    Lo sexual se tapa con lo que se ajusta en el recorte, así que alcanza con caer dentro del recorte
+    de la anterior: esa confirmación ya miró toda su zona. Las vísceras y el cadáver tapan además la
+    caja detectada, así que tienen que caer dentro de la caja detectada anterior.
     """
     candidatas = []
     for etiqueta, *caja in cajas:
         categoria = categoria_de(etiqueta)
         if categoria is None or (categoria == "cadaver" and not foto):
             continue
-        if any(c == categoria and dentro(caja, recorte_de(k, ancho, alto)) for _, c, k in candidatas):
+        if any(c == categoria and dentro(caja, zona_cubierta(c, k, ancho, alto)) for _, c, k in candidatas):
             continue
         candidatas.append((etiqueta, categoria, tuple(caja)))
     return candidatas
