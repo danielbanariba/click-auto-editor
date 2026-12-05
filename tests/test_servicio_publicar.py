@@ -102,6 +102,11 @@ class LanzadorFalso:
         proceso = next(
             p for p in self.procesos if p.argumentos[0] == comando and p.salida is None
         )
+        if comando == "buscar" and isinstance(resultado, dict):
+            # Como el paso real: cada álbum que apartó quedó anotado en ya_en_youtube.tsv al moverlo.
+            for entrada in resultado.get("ya_en_youtube") or []:
+                if "error" not in entrada:
+                    pa.anotar_ya_en_youtube(entrada)
         proceso.salida = resultado
 
 
@@ -119,6 +124,7 @@ class BaseServicio(unittest.TestCase):
             mock.patch.object(pa, "REGISTRO_PUBLICADOS", self.tmp / "ya_publicados.tsv"),
             mock.patch.object(pa, "PROGRAMADOS_JSONL", self.tmp / "programados.jsonl"),
             mock.patch.object(pa, "ORIGINALES_JSON", self.tmp / "originales_subidos.json"),
+            mock.patch.object(pa, "DIR_AGENTE", self.tmp / "agente"),
             # Sin la carpeta creada no hay de dónde ofrecer videos propios: la prueba que los quiere la crea.
             mock.patch.object(pa, "DIR_LYRIC_VIDEOS", self.tmp / "songs"),
             mock.patch.object(pa, "DIR_LETRAS_VIEJAS", self.tmp / "Daniel Banariba"),
@@ -3998,6 +4004,29 @@ class TestAvisos(BaseServicio):
         self.assertIn("Aparté Banda A - Disco A (2025): ya está en YouTube (Banda A - Disco A (FULL ALBUM) 2025)", lineas[0])
         self.assertIn("Aparté Banda B - Disco B (2024): ya está en YouTube (Banda B - Disco B Full Album)", lineas[1])
         self.assertIn("Banda - Disco", pregunta["texto"])
+
+    def test_lo_apartado_por_un_buscar_que_murio_a_mitad_se_avisa_con_el_buscar_siguiente(self):
+        # Defecto: un `buscar` que muere (reinicio, tiempo agotado) después de mover un álbum a Ya en YouTube/
+        # no devuelve resultado, y ese álbum queda apartado sin que el usuario se entere nunca.
+        pa.anotar_ya_en_youtube({"album": "Banda - Muerto (2020)", "video": "Banda - Muerto (Full Album)",
+                                 "duracion": "40:00", "destino": "x"})
+        self.servicio = self.nuevo_servicio()
+        self.preguntar_antes_de_renderizar("Banda - Disco")
+
+        avisos = [m["texto"] for m in self.telegram.mensajes if "Aparté Banda - Muerto (2020)" in m["texto"]]
+        self.assertEqual(len(avisos), 1)
+        self.assertIn("ya está en YouTube (Banda - Muerto (Full Album))", avisos[0])
+
+    def test_lo_anotado_antes_del_primer_arranque_no_se_vuelve_a_avisar(self):
+        # Defecto: un estado sin el contador (primer arranque, estado perdido) repite como nuevos todos los
+        # álbumes apartados de días anteriores.
+        pa.anotar_ya_en_youtube({"album": "Banda - Viejo (2019)", "video": "Banda - Viejo (Full Album)",
+                                 "duracion": "40:00", "destino": "x"})
+        (self.tmp / "servicio.json").unlink(missing_ok=True)
+        self.servicio = self.nuevo_servicio()
+        self.preguntar_antes_de_renderizar("Banda - Disco")
+
+        self.assertFalse([m for m in self.telegram.mensajes if "Banda - Viejo" in m["texto"]])
 
     def test_sin_albumes_que_preguntar_avisa_lo_apartado_por_estar_en_youtube_y_lo_que_no_se_pudo_mover(self):
         # Defecto: el aviso sale solo con una pregunta, y un álbum que no se pudo mover se anuncia como

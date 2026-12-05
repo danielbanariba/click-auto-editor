@@ -222,6 +222,8 @@ Central config for all scripts. Key settings:
 - `data/senales/metal_tracker.json`: the metal-tracker releases read so far, with their download history
 - `data/agente/turno_cola.json` / `data/agente/turnos_cola.tsv`: the side `buscar` offers next, and one row per offer
   (date, side, downloads, album)
+- `data/agente/ya_en_youtube.tsv`: one row per album `buscar` moved to `Ya en YouTube/` (or metal-tracker release it
+  marked), written at the moment of the move; the service announces new rows (`ya_en_youtube_avisados` in `servicio.json`)
 
 ## Credentials and Secrets (never commit)
 

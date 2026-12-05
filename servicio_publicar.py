@@ -719,6 +719,11 @@ class Servicio:
         if self.ruta_estado.exists():
             with open(self.ruta_estado, "r", encoding="utf-8") as archivo:
                 self.estado.update(json.load(archivo))
+        if "ya_en_youtube_avisados" not in self.estado:
+            # Primer arranque con el aviso desde ya_en_youtube.tsv (o un estado perdido): lo ya anotado no se
+            # repite como nuevo.
+            self.estado["ya_en_youtube_avisados"] = len(pa.leer_ya_en_youtube())
+            self.guardar()
         con_pregunta = {p.get("video_id") for p in self.estado["preguntas"].values()}
         for pendiente in pa.leer_pendientes():
             if pendiente["video_id"] not in con_pregunta:
@@ -1340,11 +1345,21 @@ class Servicio:
         """Una línea por cada álbum que `buscar` apartó porque ya está completo en YouTube, y lo que no se pudo mover.
 
         Se aparta sin preguntar (decisión del 2026-12-05), así que este aviso es la única forma de enterarse,
-        y de rescatar una carpeta de Ya en YouTube/ si el título no era el mismo álbum.
+        y de rescatar una carpeta de Ya en YouTube/ si el título no era el mismo álbum. Lo apartado se lee de
+        `ya_en_youtube.tsv`, que `buscar` escribe al mover cada álbum, y no del resultado del paso: un `buscar`
+        que murió a mitad (reinicio, tiempo agotado) no devuelve resultado, y lo que alcanzó a mover se avisa
+        con el `buscar` siguiente. `ya_en_youtube_avisados` cuenta las filas ya avisadas.
         """
-        movidos = [a for a in ya_en_youtube if "error" not in a]
-        if movidos:
-            self.avisar(lista_con_tope(f"📺 Aparté {a['album']}: ya está en YouTube ({a['video']})" for a in movidos))
+        filas = pa.leer_ya_en_youtube()
+        avisados = self.estado.get("ya_en_youtube_avisados", 0)
+        if avisados > len(filas):  # el archivo se vació o se reemplazó: lo que tiene ahora es nuevo
+            avisados = 0
+        nuevas = filas[avisados:]
+        if nuevas:
+            self.avisar(lista_con_tope(f"📺 Aparté {f['album']}: ya está en YouTube ({f['video']})" for f in nuevas))
+        if self.estado.get("ya_en_youtube_avisados") != len(filas):
+            self.estado["ya_en_youtube_avisados"] = len(filas)
+            self.guardar()
         for a in ya_en_youtube:
             clave = f"ya_en_youtube:{a['album']}"
             if "error" in a and clave not in self.no_apartados:
