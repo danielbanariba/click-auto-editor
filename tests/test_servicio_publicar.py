@@ -259,6 +259,40 @@ class TestEsperaDeTelegram(BaseServicio):
 
         self.assertEqual(self.telegram.esperas[-1], sp.ESPERA_TELEGRAM_S)
 
+    def test_un_paso_largo_deja_de_acortar_la_espera_pasado_su_primer_rato(self):
+        # Defecto (revisión 2026-12-05): con 1 s mientras corra cualquier paso, un render o una subida de horas
+        # hacía preguntarle a Telegram 20 veces más y repetir el ciclo entero cada segundo.
+        self.servicio.reloj = lambda: self.reloj
+        self.reloj = 1000.0
+        self.servicio.lanzar_paso("renderizar", "--carpeta", "Banda - Disco")
+
+        self.servicio.paso()
+        self.assertEqual(self.telegram.esperas[-1], sp.ESPERA_TELEGRAM_CON_PASOS_S)
+
+        self.reloj += sp.ESPERA_CORTA_DURANTE_S - 1
+        self.servicio.paso()
+        self.assertEqual(self.telegram.esperas[-1], sp.ESPERA_TELEGRAM_CON_PASOS_S)
+
+        self.reloj += 2
+        self.servicio.paso()
+        self.assertEqual(self.telegram.esperas[-1], sp.ESPERA_TELEGRAM_S)
+        self.assertEqual(len(self.servicio.tareas), 1)
+
+    def test_un_paso_corto_lanzado_junto_a_uno_largo_vuelve_a_acortar_la_espera(self):
+        # Defecto: decidir la espera por el paso más viejo (o por el hecho de haber alguno) y no por el más
+        # reciente: un ⏭️ Saltar con una subida de horas en marcha volvería a tardar los 20 s.
+        self.servicio.reloj = lambda: self.reloj
+        self.reloj = 1000.0
+        self.servicio.lanzar_paso("renderizar", "--carpeta", "Banda - Disco")
+        self.reloj += sp.ESPERA_CORTA_DURANTE_S + 500
+        self.servicio.paso()
+        self.assertEqual(self.telegram.esperas[-1], sp.ESPERA_TELEGRAM_S)
+
+        self.servicio.lanzar_paso("eliminar", "--carpeta", "Banda - Otro")
+        self.servicio.paso()
+
+        self.assertEqual(self.telegram.esperas[-1], sp.ESPERA_TELEGRAM_CON_PASOS_S)
+
 
 class TestAprobacion(BaseServicio):
     def test_album_renderizado_llega_en_un_solo_mensaje_con_foto_y_botones(self):
@@ -5403,6 +5437,154 @@ class TestOfertaAdelantada(BaseServicio):
 
         self.assertEqual(self.preguntas_abiertas(), [("renderizar", self.UNO)])
         self.assertIsNone(self.servicio.estado["oferta_adelantada"])
+
+    def test_una_adelantada_fallida_que_llega_con_la_oferta_ya_contestada_pregunta_fin_lista_sin_repetir_la_busqueda(self):
+        # Defecto (R4-002): con la oferta ya contestada y el servicio esperando solo a esta búsqueda, el
+        # fallo se tiraba en silencio y salía un segundo `buscar` completo: el usuario esperaba el doble.
+        pregunta = self.en_pantalla(modo_lista=True)
+        self.servicio.estado["lista"] = ["Banda - Aprobada"]
+        self.contestar(pregunta, "➕ A la lista")
+        self.assertEqual(self.preguntas_abiertas(), [])
+        self.assertEqual(len(self.buscares()), 2)
+
+        self.adelantada({"ok": False, "motivo": "sin_albumes", "ya_publicados": []})
+
+        self.assertEqual([tipo for tipo, _ in self.preguntas_abiertas()], ["fin_lista"])
+        self.assertIn("No quedan más álbumes", self.ultima_pregunta()["texto"])
+        for _ in range(3):
+            self.servicio.paso()
+        self.assertEqual(len(self.buscares()), 2)
+
+    def test_una_adelantada_fallida_que_llega_con_la_oferta_ya_contestada_avisa_y_pausa_como_un_buscar_normal(self):
+        # Defecto (R4-002): un timeout o un error de conexión de la búsqueda adelantada no llegaba nunca al
+        # usuario cuando ya había contestado: sin aviso, sin pausa de 30 min, y otro `buscar` encima.
+        pregunta = self.en_pantalla()
+        self.eliminar_lo_que_esta_en_pantalla(pregunta)
+        # Queda el aviso de «Deshacer», que no frena nada: ninguna pregunta de oferta abierta.
+        self.assertEqual([tipo for tipo, _ in self.preguntas_abiertas() if tipo in sp.PREGUNTAS_QUE_FRENAN], [])
+        self.assertEqual(len(self.buscares()), 2)
+
+        self.adelantada({"ok": False, "motivo": "tiempo_agotado", "log": "/tmp/log"})
+
+        self.assertIn("No pude buscar el próximo álbum (tiempo_agotado)", self.telegram.mensajes[-1]["texto"])
+        self.assertGreater(self.servicio.album_pausado_hasta, self.servicio.reloj())
+        for _ in range(3):
+            self.servicio.paso()
+        self.assertEqual(len(self.buscares()), 2)
+
+    def test_una_adelantada_fallida_que_llega_con_otro_paso_del_album_en_marcha_sigue_en_silencio(self):
+        # Defecto: avisar y pausar 30 min por una búsqueda que no hacía falta todavía mientras el álbum
+        # aceptado se renderiza: la pausa frenaría su verificación y su subida.
+        pregunta = self.en_pantalla()
+        self.contestar(pregunta, "✅ Renderizar y subir", ciclos=1)
+        mensajes = len(self.telegram.mensajes)
+
+        self.adelantada({"ok": False, "motivo": "tiempo_agotado", "log": "/tmp/log"})
+
+        self.assertEqual(len(self.telegram.mensajes), mensajes)
+        self.assertEqual(self.servicio.album_pausado_hasta, 0.0)
+        self.assertEqual(self.lanzador.lanzados("renderizar"), [["renderizar", "--carpeta", self.UNO]])
+
+    def test_una_adelantada_exitosa_que_llega_con_la_oferta_ya_contestada_se_pregunta_en_ese_mismo_ciclo(self):
+        # Defecto (R4-002, lado exitoso): retener la oferta ya pagada, o repetir el `buscar`, cuando no hay
+        # ninguna pregunta de oferta abierta y el servicio solo la esperaba.
+        pregunta = self.en_pantalla(modo_lista=True)
+        self.contestar(pregunta, "➕ A la lista")
+        self.assertEqual(self.preguntas_abiertas(), [])
+        gastadas = len(self.buscares())
+
+        self.adelantada(self.buscado(
+            self.DOS,
+            ya_en_youtube=[{"album": "Banda - Roto (2020)", "video": "Banda - Roto (Full Album)", "duracion": "40:00", "destino": "x"}],
+        ))
+
+        self.assertEqual(self.ultima_pregunta()["texto"].splitlines()[0], self.DOS)
+        self.assertIn(("lista", self.DOS), self.preguntas_abiertas())
+        self.assertIsNone(self.servicio.estado["oferta_adelantada"])
+        self.assertEqual(len([m for m in self.telegram.mensajes if "Aparté Banda - Roto" in m["texto"]]), 1)
+        # Detrás de la oferta nueva sale su propia búsqueda adelantada, y ninguna normal de más.
+        self.assertEqual(len(self.buscares()), gastadas + 1)
+        self.assertEqual(self.buscares()[-1], ["buscar", f"--excluir={self.UNO}", f"--excluir={self.DOS}"])
+
+    # -- una adelantada que termina sin pasar por tras_buscar --------------------------
+
+    def contestar_y_fallar_la_buscar_normal(self, pregunta):
+        """Contesta con ➕ y deja que la `buscar` normal que sigue falle sin álbumes: en modo lista pregunta fin_lista."""
+        self.contestar(pregunta, "➕ A la lista")
+        self.lanzador.terminar("buscar", {"ok": False, "motivo": "sin_albumes", "ya_publicados": []})
+        self.servicio.paso()
+        self.assertEqual([tipo for tipo, _ in self.preguntas_abiertas()], ["fin_lista"])
+        self.assertIn("No quedan más álbumes", self.ultima_pregunta()["texto"])
+
+    def oferta_con_la_adelantada_sin_lanzar(self):
+        """Uno en pantalla, en modo lista, y el lanzamiento de la búsqueda adelantada falla; devuelve su pregunta."""
+        escribir_en(self.telegram, "/crear_lista")
+        for nombre in (self.UNO, self.DOS):
+            self.album_en_cola(nombre)
+        self.servicio.paso()
+
+        def sin_lanzar(argumentos):
+            raise OSError("no se pudo lanzar")
+
+        self.servicio.lanzar = sin_lanzar
+        self.lanzador.terminar("buscar", self.buscado(self.UNO))
+        with self.assertRaises(OSError):
+            self.servicio.paso()
+        self.servicio.lanzar = self.lanzador
+        return self.ultima_pregunta()
+
+    def test_una_adelantada_cuyo_lanzamiento_fallo_no_convierte_en_adelantada_a_la_buscar_normal_que_falla(self):
+        # Defecto (R3-006): la marca de «adelantada» se ponía antes de lanzar y solo la borraba `tras_buscar`:
+        # el lanzamiento fallido la dejaba puesta y el fallo de la siguiente `buscar` normal se tragaba
+        # sin aviso (sin fin_lista, sin pausa).
+        pregunta = self.oferta_con_la_adelantada_sin_lanzar()
+        self.assertEqual(self.buscares(), [["buscar"]])
+
+        self.contestar_y_fallar_la_buscar_normal(pregunta)
+
+        self.assertEqual(len(self.buscares()), 2)
+
+    def test_una_adelantada_cuyo_lanzamiento_fallo_no_retiene_el_exito_de_la_buscar_normal(self):
+        # Defecto (R3-006): el resultado de la `buscar` normal se guardaba como adelantado en vez de
+        # preguntarse al llegar.
+        pregunta = self.oferta_con_la_adelantada_sin_lanzar()
+        self.contestar(pregunta, "➕ A la lista")
+
+        self.lanzador.terminar("buscar", self.buscado(self.DOS))
+        self.servicio.revisar_tareas()
+
+        self.assertIn(("lista", self.DOS), self.preguntas_abiertas())
+        self.assertIsNone(self.servicio.estado["oferta_adelantada"])
+
+    def test_una_adelantada_que_sale_de_las_tareas_sin_que_su_manejador_termine_no_marca_la_buscar_normal(self):
+        # Defecto (R3-006): un error en `tras_buscar` antes de limpiar la marca (aquí al avisar lo apartado)
+        # dejaba la tarea fuera de la lista y la marca puesta para siempre.
+        pregunta = self.en_pantalla(modo_lista=True)
+        self.lanzador.terminar("buscar", self.buscado(self.DOS))
+        with mock.patch.object(self.servicio, "avisar_lo_apartado", side_effect=KeyError("album")):
+            with self.assertRaises(KeyError):
+                self.servicio.paso()
+        self.assertEqual(self.servicio.tareas, [])
+
+        self.contestar_y_fallar_la_buscar_normal(pregunta)
+
+    def test_una_adelantada_cortada_por_el_limite_de_tiempo_no_marca_la_buscar_normal(self):
+        # Defecto (R3-006), en el camino de corte que sí existe: tras `tiempo_agotado` la siguiente
+        # `buscar` normal debe avisar sus fallos como siempre.
+        self.tiempo = 1000.0
+        self.servicio.reloj = lambda: self.tiempo
+        pregunta = self.en_pantalla(modo_lista=True)
+        adelantada = self.lanzador.procesos[-1]
+        # Cortado, el proceso ya no cuenta como corriendo para `LanzadorFalso.terminar`.
+        adelantada.cortar = lambda: setattr(adelantada, "salida", {"ok": False})
+        mensajes = len(self.telegram.mensajes)
+        self.tiempo += sp.limite_del_paso("buscar") + 1
+        self.servicio.paso()
+
+        self.assertEqual(self.servicio.tareas, [])
+        self.assertEqual(len(self.telegram.mensajes), mensajes)
+        self.assertEqual(self.servicio.album_pausado_hasta, 0.0)
+        self.contestar_y_fallar_la_buscar_normal(pregunta)
 
     # -- cuándo se muestra -----------------------------------------------------------
 
