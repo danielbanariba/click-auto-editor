@@ -1175,14 +1175,15 @@ def leer_resultados(pagina, timeout_ms=ESPERA_DURACIONES_MS):
     return resultados
 
 
-def capturar_busqueda(carpeta, uploader=None):
+def capturar_busqueda(carpeta, uploader=None, con_resultados=True):
     """Captura la búsqueda pública del álbum en YouTube, para ver si ya está publicado.
 
     Devuelve (captura o None, título buscado, resultados): en la misma visita lee el título, la duración
     y el canal de cada video (`leer_resultados`), para que `buscar` descarte lo que ya está completo
     en YouTube. Sin poder leerlos, `resultados` es [] y la captura sale igual. Después de la captura baja
     la página para cargar más resultados (`cargar_mas_resultados`) y los lee otra vez: si eso falla se
-    queda con lo primero que leyó.
+    queda con lo primero que leyó. Con `con_resultados=False` (`verificar`, que no los usa) no lee ni baja
+    la página: solo la captura, con el tiempo de antes.
     Usa el mismo título que la verificación manual de `3. subir_video_API.py`.
     Navegador propio y sin perfil: no choca con la revisión de Studio.
     """
@@ -1214,7 +1215,7 @@ def capturar_busqueda(carpeta, uploader=None):
                 esperar_miniaturas(pagina)
                 pagina.screenshot(path=str(destino))
                 # Después de la captura, que sale como siempre: leer no cambia la página, y bajarla sí.
-                resultados = leer_resultados(pagina)
+                resultados = leer_resultados(pagina) if con_resultados else []
                 if resultados:
                     cargar_mas_resultados(pagina)
                     mas_resultados = leer_resultados(pagina)
@@ -1259,20 +1260,82 @@ def es_album_completo(titulo):
     return MARCA_ALBUM_COMPLETO.search(texto) is not None
 
 
+# Lo que parte un título de YouTube en segmentos: " - ", " – ", " — " (con espacios a los dos lados), "|", "/", ":",
+# los paréntesis, corchetes y llaves, las comillas y los puntos medios ("∙", "•", "·") que ponen los canales de álbumes.
+SEPARADORES_DE_TITULO = re.compile(r"\s[-–—―－]\s|[|/:()\[\]{}\"“”«»∙•·]")
+# Un año suelto ("2017"). Solo 19xx y 20xx: "1349" puede ser el nombre de una banda.
+ANIO_SUELTO = re.compile(r"(?<!\w)(?:19|20)\d{2}(?!\w)")
+# Cuántos segmentos seguidos se juntan para armar un nombre que lleva un separador adentro ("A/B", "Parte I: Algo").
+MAX_SEGMENTOS_POR_NOMBRE = 4
+
+
+def segmentos_del_titulo(titulo):
+    """Los segmentos del título de un video, ya compactos (`registro_publicados._compacto`) y sin vacíos.
+
+    Parte el título en `SEPARADORES_DE_TITULO` y a cada segmento le quita la marca de álbum completo
+    ("Full Album", "Full EP", "Full-Length", "Álbum completo") y los años sueltos. Un segmento que es solo un
+    año se deja: puede ser el nombre de un disco ("2012").
+    """
+    texto = unicodedata.normalize("NFKC", str(titulo or ""))
+    # Marcas invisibles (U+200E antes de un guion): rompen el " - " igual que en el registro de publicados.
+    texto = "".join(c for c in texto if unicodedata.category(c) != "Cf")
+    texto = unicodedata.normalize("NFKD", texto.casefold())
+    texto = "".join(c for c in texto if not unicodedata.combining(c))
+    segmentos = []
+    for segmento in SEPARADORES_DE_TITULO.split(texto):
+        segmento = MARCA_ALBUM_COMPLETO.sub(" ", segmento)
+        sin_anios = ANIO_SUELTO.sub(" ", segmento)
+        compacto = registro_publicados._compacto(sin_anios) or registro_publicados._compacto(segmento)
+        if compacto:
+            segmentos.append(compacto)
+    return segmentos
+
+
+def titulo_con_banda_y_album(titulo, banda, album):
+    """True si un segmento del título es la banda y OTRO es el álbum, o uno solo es banda + álbum.
+
+    `banda` y `album` ya vienen compactos (`registro_publicados._partes`). Es una coincidencia de segmento
+    entero, no de texto contenido: "Disco" no está en "Disco Dos", "II" no está en "III", y un disco
+    homónimo (álbum = banda) pide el nombre dos veces, no una. Un nombre con un separador adentro ("A/B")
+    se arma juntando hasta `MAX_SEGMENTOS_POR_NOMBRE` segmentos seguidos; la banda y el álbum no se pisan.
+    """
+    segmentos = segmentos_del_titulo(titulo)
+    juntados = {}  # (primero, último) -> los segmentos de ese tramo, juntos
+    for inicio in range(len(segmentos)):
+        for fin in range(inicio, min(len(segmentos), inicio + MAX_SEGMENTOS_POR_NOMBRE)):
+            juntados[(inicio, fin)] = "".join(segmentos[inicio:fin + 1])
+    if banda + album in juntados.values():
+        return True
+    tramos_banda = [tramo for tramo, texto in juntados.items() if texto == banda]
+    tramos_album = [tramo for tramo, texto in juntados.items() if texto == album]
+    return any(
+        fin_banda < inicio_album or fin_album < inicio_banda
+        for inicio_banda, fin_banda in tramos_banda
+        for inicio_album, fin_album in tramos_album
+    )
+
+
 def duracion_de_audio(carpeta):
-    """Los segundos de audio del álbum local (sin la intro del video), o None si no se pueden medir."""
+    """Los segundos de audio del álbum local (sin la intro del video), o None si no se pueden medir.
+
+    Medir es un extra de la regla de "ya está en YouTube": si falla, la duración queda desconocida (solo cuenta
+    la marca del título), se avisa en una línea y la búsqueda sigue. Lo que puede fallar: leer la carpeta o no
+    tener ffprobe (`OSError`), que ffprobe termine mal (`subprocess.SubprocessError`), una salida que no es JSON
+    o una duración "N/A" (`ValueError`) y una duración nula o un JSON de otra forma (`TypeError`, `AttributeError`).
+    """
     try:
         return duracion_esperada(Path(carpeta), intro=0) or None
-    except OSError:
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError) as exc:
+        print(f"No se pudo medir el audio de {Path(carpeta).name} ({type(exc).__name__}: {exc}): solo cuenta la marca del título.")
         return None
 
 
 def video_del_album(nombre, resultados, carpeta=None):
     """El primer resultado de YouTube que es el álbum completo de la carpeta `nombre`, o None.
 
-    Cuenta si el título tiene la banda y el álbum (comparados como el registro de publicados:
-    sin mayúsculas, acentos ni signos) y, además, dice "Full Album"/"Full EP"/"Álbum completo" o dura al
-    menos `FRACCION_ALBUM_COMPLETO` del audio de `carpeta`. Sin carpeta (un estreno de metal-tracker que
+    Cuenta si el título tiene la banda y el álbum como segmentos enteros (`titulo_con_banda_y_album`,
+    comparados como el registro de publicados: sin mayúsculas, acentos ni signos) y, además, dice
+    "Full Album"/"Full EP"/"Álbum completo" o dura al menos `FRACCION_ALBUM_COMPLETO` del audio de `carpeta`. Sin carpeta (un estreno de metal-tracker que
     todavía no se bajó) solo vale la marca del título. La duración local se mide una sola vez y solo si
     hace falta.
     """
@@ -1282,8 +1345,7 @@ def video_del_album(nombre, resultados, carpeta=None):
     local = None
     for video in resultados:
         titulo = video.get("titulo") or ""
-        compacto = registro_publicados._compacto(titulo)
-        if banda not in compacto or album not in compacto:
+        if not titulo_con_banda_y_album(titulo, banda, album):
             continue
         if es_album_completo(titulo):
             return video
@@ -1309,7 +1371,8 @@ def verificar(carpeta, ancho=VIDEO_WIDTH, alto=VIDEO_HEIGHT, intro=INTRO_DURATIO
     duracion = float((sondeo or {}).get("format", {}).get("duration", 0) or 0)
     captura = generar_captura(video, duracion, DIR_CAPTURAS / f"{slug(carpeta.name)}.jpg") if sondeo else None
     errores = [c for c in checks if not c["ok"] and c["nivel"] == "error"]
-    captura_busqueda, busqueda, _ = capturar_busqueda(carpeta)
+    # Sin leer los resultados: aquí no se usan, y leerlos y bajar la página suma segundos a cada verificación.
+    captura_busqueda, busqueda, _ = capturar_busqueda(carpeta, con_resultados=False)
     return {
         "ok": not errores,
         "album": carpeta.name,
@@ -1402,6 +1465,54 @@ def poner_miniatura(uploader, youtube, video_id, video, captura):
     return True, None
 
 
+# El registro de lo que `buscar` descarta por estar completo en YouTube: una fila por álbum movido a `Ya en YouTube/`
+# o por estreno de metal-tracker marcado, anotada en el momento (el resultado de `buscar` solo llega al final).
+ARCHIVO_YA_EN_YOUTUBE = "ya_en_youtube.tsv"
+COLUMNAS_YA_EN_YOUTUBE = ("fecha", "album", "video", "duracion", "destino")
+
+
+def anotar_ya_en_youtube(entrada):
+    """Agrega a `ya_en_youtube.tsv` la fila: fecha ISO al segundo, álbum, título del video, duración y destino.
+
+    `entrada` es la de `ya_en_youtube` de `buscar` (`album`, `video`, `duracion` y `destino`; un estreno de
+    metal-tracker lleva `id_metal_tracker` y su destino es `metal_tracker:<id>`). Los tabuladores y saltos de
+    línea de los valores pasan a espacios. Es solo el aviso de algo ya hecho: si no se puede escribir, se dice
+    y `buscar` sigue. Devuelve True si anotó.
+    """
+    destino = entrada.get("destino")
+    if not destino and entrada.get("id_metal_tracker") is not None:
+        destino = f"metal_tracker:{entrada['id_metal_tracker']}"
+    fecha = datetime.now().astimezone().replace(microsecond=0).isoformat()
+    valores = (fecha, entrada.get("album"), entrada.get("video"), entrada.get("duracion"), destino)
+    fila = "\t".join(re.sub(r"[\t\r\n]", " ", str(valor if valor is not None else "")) for valor in valores)
+    ruta = DIR_AGENTE / ARCHIVO_YA_EN_YOUTUBE
+    try:
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        with open(ruta, "a", encoding="utf-8") as f:
+            f.write(fila + "\n")
+    except (OSError, ValueError) as exc:  # ValueError: un nombre de carpeta que no es UTF-8
+        print(f"No se pudo anotar el apartado en {ARCHIVO_YA_EN_YOUTUBE}: {exc}")
+        return False
+    return True
+
+
+def leer_ya_en_youtube():
+    """Las filas de `ya_en_youtube.tsv` como dicts (`fecha`, `album`, `video`, `duracion`, `destino`), en el
+    orden del archivo. Sin archivo, o si no se puede leer, devuelve []."""
+    try:
+        texto = (DIR_AGENTE / ARCHIVO_YA_EN_YOUTUBE).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    filas = []
+    for linea in texto.splitlines():
+        if not linea.strip():
+            continue
+        campos = linea.split("\t")[:len(COLUMNAS_YA_EN_YOUTUBE)]
+        campos += [""] * (len(COLUMNAS_YA_EN_YOUTUBE) - len(campos))
+        filas.append(dict(zip(COLUMNAS_YA_EN_YOUTUBE, campos)))
+    return filas
+
+
 def apartar_ya_en_youtube(origen, video):
     """Mueve el álbum a `Ya en YouTube/` (no se borra) y arma su entrada de `ya_en_youtube`.
 
@@ -1477,6 +1588,8 @@ def elegir_y_capturar(uploader, aleatorio, excluir, ya_en_youtube):
         if "error" in apartado:
             # Sigue en su carpeta: elegir de nuevo daría el mismo álbum. Se ofrece, y el aviso dice por qué.
             break
+        # Ya movido: se anota ahora, no al final (si `buscar` muere en la próxima visita, queda constancia).
+        anotar_ya_en_youtube(apartado)
     if toca is not None:
         with bloqueo("origenes"):
             gastar_turno_cola(toca, turno, descargas or 0, origen.name)
@@ -1581,13 +1694,16 @@ def ofrecer_metal_tracker(uploader=None, ya_en_youtube=None):
         except OSError as exc:
             print(f"No se pudo anotar el lanzamiento {candidato['id']} de metal-tracker como ya en YouTube: {exc}")
         borrar_portada_metal_tracker(candidato["id"])
+        entrada = {
+            "album": nombre,
+            "video": video["titulo"],
+            "duracion": video.get("duracion") or None,
+            "id_metal_tracker": candidato["id"],
+        }
+        # En el momento, no al final de `buscar`: la siguiente visita a YouTube puede tardar o morir.
+        anotar_ya_en_youtube(entrada)
         if ya_en_youtube is not None:
-            ya_en_youtube.append({
-                "album": nombre,
-                "video": video["titulo"],
-                "duracion": video.get("duracion") or None,
-                "id_metal_tracker": candidato["id"],
-            })
+            ya_en_youtube.append(entrada)
         return None
     # Hasta aquí no se anotó nada: si la búsqueda revienta, el estreno no se pierde sin que nadie lo vea.
     # Si el registro no se puede escribir, el estreno se ofrece igual (como el turno): lo único que se
