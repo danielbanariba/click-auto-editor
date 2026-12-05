@@ -35,9 +35,13 @@ from googleapiclient.errors import HttpError
 from PIL import Image
 
 import censura_portadas as cp
+import config
 import pipeline_agente as pa
 import registro_publicados as rp
 import subir_video.authenticate as auth
+from fuentes import metal_tracker as fuente_mt
+from fuentes import torrent as fuente_torrent
+from senales import metal_tracker as senal_mt
 from tests.test_censura_portadas import OllamaFalso, respuesta_con
 
 TZ = timezone(timedelta(hours=-6))
@@ -360,6 +364,9 @@ class TestOrigenes(unittest.TestCase):
             # escribe en cada llamada.
             mock.patch.object(pa, "DIR_AGENTE", self.tmp / "agente"),
             mock.patch.object(pa, "RUTA_POPULARIDAD_BANDAS", self.tmp / "senales" / "popularidad_bandas.json"),
+            # `buscar` pide estrenos a metal-tracker en su tercer turno: ninguna prueba sale a la red.
+            # Las que ofrecen un estreno lo reemplazan por un falso (TestTercerTurnoMetalTracker).
+            mock.patch.object(fuente_mt, "siguiente_candidato", side_effect=AssertionError("pidió metal-tracker")),
         ]
         for parche in parches:
             parche.start()
@@ -985,6 +992,12 @@ class TestColaAlternada(unittest.TestCase):
         with mock.patch.object(pa, "capturar_busqueda", return_value=self.CAPTURA):
             return pa.buscar(**kwargs)
 
+    def sin_turno_de_metal_tracker(self):
+        """Salta el tercer turno de la rotación (popular, nuevo, metal-tracker): estas pruebas miran solo los
+        dos órdenes de la cola, y el estreno de metal-tracker tiene las suyas en TestTercerTurnoMetalTracker."""
+        if self.turno_guardado() == "metal_tracker":
+            self.poner_turno("popular")
+
     def cola_con_una_banda_popular(self):
         """Una cola donde el más nuevo no es de la banda más bajada, y esta tiene un disco en EP/."""
         for carpeta, nombre in (
@@ -1007,6 +1020,7 @@ class TestColaAlternada(unittest.TestCase):
             resultado = self.buscar(excluir=excluidos)
             ofrecidos.append((resultado["turno"], resultado["album"], resultado["descargas_metal_tracker"]))
             excluidos.append(resultado["album"])
+            self.sin_turno_de_metal_tracker()
 
         self.assertEqual(
             ofrecidos,
@@ -1058,8 +1072,8 @@ class TestColaAlternada(unittest.TestCase):
         self.poner_turno("nuevo")
         primero = self.buscar()
         self.assertEqual((primero["turno"], primero["album"]), ("nuevo", "Banda N - Nueva (2025)"))
-        # La primera llamada dejó el siguiente turno en el archivo...
-        self.assertEqual(self.turno_guardado(), "popular")
+        # La primera llamada dejó el siguiente turno en el archivo (el de metal-tracker sigue al nuevo)...
+        self.assertEqual(self.turno_guardado(), "metal_tracker")
         # ...y otro proceso que lo cambia a mano manda sobre lo que quedó en memoria.
         self.poner_turno("popular")
         segundo = self.buscar()
@@ -1245,6 +1259,7 @@ class TestColaAlternada(unittest.TestCase):
 
         for _ in range(3):
             excluidos.append(self.buscar(excluir=excluidos)["album"])
+            self.sin_turno_de_metal_tracker()
 
         filas = self.filas_de_turnos()
         self.assertEqual(
@@ -4314,6 +4329,735 @@ class TestProgramarSinConexion(unittest.TestCase):
         self.assertTrue(resultado["ok"], resultado)
         self.assertEqual(youtube.cierres, 2)
         self.assertEqual(len(youtube.videos_falsos.actualizaciones), 1)
+
+
+
+# ---------------------------------------------------------------------------
+# metal-tracker: el tercer turno y la descarga
+# ---------------------------------------------------------------------------
+
+FICHA_METAL_TRACKER = (
+    Path(__file__).parent / "fixtures" / "metal_tracker" / "lanzamiento_370492.html"
+).read_text(encoding="utf-8")
+NOMBRE_METAL_TRACKER = "Eleine - The Water Taste Of Blood (2026)"
+
+
+def candidato_metal_tracker(**cambios):
+    """Lo que devuelve `siguiente_candidato`: un lanzamiento reciente que ya pasó todos los filtros."""
+    datos = {
+        "id": 370492, "banda": "Eleine", "album": "The Water Taste Of Blood", "anio": 2026,
+        "estilo": "Sympho Metal", "estilos_extra": [], "pais": "Sweden", "formato": "320 mp3",
+        "tamano": "136.31 MB", "descargas": 159, "agregado": "2026-12-03T17:33:57+03:00",
+        "url": "https://en.metal-tracker.com/torrents/370492.html",
+        "portada_url": "https://en.metal-tracker.com/torrents/images/3704920.jpg",
+    }
+    return {**datos, **cambios}
+
+
+class TestTercerTurnoMetalTracker(unittest.TestCase):
+    """La rotación de `buscar` es popular, nuevo y metal-tracker (decisión del usuario, 2026-12-04:
+    «Un turno más»): el tercer turno ofrece un estreno de metal-tracker en vez de un álbum de la cola.
+    """
+
+    popularidad = TestColaAlternada.popularidad
+    poner_turno = TestColaAlternada.poner_turno
+    turno_guardado = TestColaAlternada.turno_guardado
+    filas_de_turnos = TestColaAlternada.filas_de_turnos
+    cola_con_una_banda_popular = TestColaAlternada.cola_con_una_banda_popular
+
+    def setUp(self):
+        TestPreguntarAntesDeRenderizar.setUp(self)
+        self.turno_json = pa.DIR_AGENTE / "turno_cola.json"
+        self.turnos_tsv = pa.DIR_AGENTE / "turnos_cola.tsv"
+        self.ofrecidos = self.tmp / "metal_tracker_ofrecidos.json"
+        self.captura = self.tmp / "busqueda.png"
+        for parche in (
+            # Nunca el registro de ofrecidos real ni los candados del servicio real.
+            mock.patch.object(config, "METAL_TRACKER_OFRECIDOS", self.ofrecidos),
+            mock.patch.object(pa, "PENDIENTES_JSON", self.tmp / "bloqueos" / "pendientes.json"),
+        ):
+            parche.start()
+            self.addCleanup(parche.stop)
+        # Ni la red, ni el navegador: lo que `buscar` pide afuera es siempre un falso.
+        self.candidato = self.parchar(fuente_mt, "siguiente_candidato", return_value=candidato_metal_tracker())
+        self.portada = self.parchar(fuente_mt, "bajar_portada", side_effect=TestTercerTurnoMetalTracker.bajar_portada_falsa)
+        self.busqueda = self.parchar(pa, "capturar_busqueda", return_value=(self.captura, "titulo de la busqueda"))
+
+    def parchar(self, objeto, nombre, **kwargs):
+        parche = mock.patch.object(objeto, nombre, **kwargs)
+        falso = parche.start()
+        self.addCleanup(parche.stop)
+        return falso
+
+    @staticmethod
+    def bajar_portada_falsa(url, destino, pedir=None):
+        destino = Path(destino)
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        destino.write_bytes(b"portada")
+        return destino
+
+    def estados_ofrecidos(self):
+        try:
+            datos = json.loads(self.ofrecidos.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        return {clave: valor["estado"] for clave, valor in datos.items()}
+
+    def buscar(self, **kwargs):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return pa.buscar(**kwargs)
+
+    # --- la rotación -------------------------------------------------------------------------------
+
+    def test_la_rotacion_es_popular_nuevo_metal_tracker_popular(self):
+        # Defecto: un turno que solo voltea entre dos valores nunca llega a metal-tracker, o salta el
+        # turno nuevo, o deja el turno de metal-tracker pegado y lo repite sin pasar a popular.
+        self.cola_con_una_banda_popular()
+        excluidos, ofrecidos, guardados = [], [], []
+
+        for _ in range(5):
+            resultado = self.buscar(excluir=excluidos)
+            ofrecidos.append((resultado["turno"], resultado["album"]))
+            guardados.append(self.turno_guardado())
+            excluidos.append(resultado["album"])
+
+        self.assertEqual(
+            ofrecidos,
+            [
+                ("popular", "Banda G - Grande (2010) [EP]"),
+                ("nuevo", "Banda N - Nueva (2025)"),
+                ("metal_tracker", NOMBRE_METAL_TRACKER),
+                ("popular", "Banda P - Chica (2018)"),
+                ("nuevo", "Banda M - Media (2012)"),
+            ],
+        )
+        self.assertEqual(guardados, ["nuevo", "metal_tracker", "popular", "nuevo", "metal_tracker"])
+        self.assertEqual(self.candidato.call_count, 1)
+
+    def test_un_archivo_de_turno_de_antes_del_tercer_turno_sigue_valiendo(self):
+        # Defecto: el servicio queda con un `turno_cola.json` escrito por el código anterior (solo
+        # "popular" o "nuevo", como objeto o como texto suelto); si el código nuevo no lo entiende
+        # arranca otra vez en popular y repite el turno que ya tocó.
+        self.cola_con_una_banda_popular()
+        casos = (
+            (b'{"turno": "popular"}', "popular", "nuevo"),
+            (b'{"turno": "nuevo"}', "nuevo", "metal_tracker"),
+            (b'"nuevo"', "nuevo", "metal_tracker"),
+        )
+        for contenido, toca, sigue in casos:
+            with self.subTest(contenido=contenido):
+                self.turno_json.parent.mkdir(parents=True, exist_ok=True)
+                self.turno_json.write_bytes(contenido)
+
+                resultado = self.buscar()
+
+                self.assertEqual(resultado["turno"], toca)
+                self.assertEqual(self.turno_guardado(), sigue)
+        self.candidato.assert_not_called()
+
+    def test_el_turno_de_metal_tracker_se_lee_del_archivo(self):
+        # Defecto: la lista de turnos válidos de `leer_turno_cola` no conoce el tercero y lo trata
+        # como un archivo ilegible: vuelve a popular y metal-tracker nunca se ofrece.
+        self.poner_turno("metal_tracker")
+
+        self.assertEqual(pa.leer_turno_cola(), "metal_tracker")
+
+    # --- la oferta ---------------------------------------------------------------------------------
+
+    def test_la_oferta_de_metal_tracker_lleva_todo_lo_que_el_servicio_necesita(self):
+        # Defecto: una clave que falta o con otro nombre rompe la pregunta de Telegram (foto, datos,
+        # búsqueda, botones); una portada fuera de DIR_CAPTURAS no se limpia nunca; un id sin
+        # anotar vuelve a salir en la próxima oferta.
+        self.poner_turno("metal_tracker")
+
+        resultado = self.buscar()
+
+        portada = pa.DIR_CAPTURAS / "metal_tracker_370492.jpg"
+        self.assertEqual(
+            resultado,
+            {
+                "ok": True,
+                "fuente": "metal_tracker",
+                "id_metal_tracker": 370492,
+                "album": NOMBRE_METAL_TRACKER,
+                "carpeta": None,
+                "portada": str(portada),
+                "captura_busqueda": str(self.captura),
+                "busqueda": "titulo de la busqueda",
+                "turno": "metal_tracker",
+                "descargas_metal_tracker": 159,
+                "ya_publicados": [],
+                "lista_negra_bandas": [],
+                "lanzamiento": {
+                    "banda": "Eleine", "album": "The Water Taste Of Blood", "anio": 2026,
+                    "estilo": "Sympho Metal", "pais": "Sweden", "formato": "320 mp3",
+                    "tamano": "136.31 MB", "descargas": 159,
+                    "url": "https://en.metal-tracker.com/torrents/370492.html",
+                },
+            },
+        )
+        self.assertEqual(portada.read_bytes(), b"portada")
+        self.assertEqual(
+            self.portada.call_args.args, ("https://en.metal-tracker.com/torrents/images/3704920.jpg", portada)
+        )
+        self.assertEqual(self.estados_ofrecidos(), {"370492": "ofrecido"})
+
+    def test_la_busqueda_en_youtube_usa_el_nombre_banda_album_anio_de_una_carpeta_que_no_existe(self):
+        # Defecto: buscar con el título crudo del sitio, o exigir una carpeta que todavía no existe,
+        # da una búsqueda distinta a la de la cola y no sirve para ver si el álbum ya está publicado.
+        self.poner_turno("metal_tracker")
+        uploader = SimpleNamespace()
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            pa.buscar(uploader=uploader)
+
+        (llamada,) = self.busqueda.call_args_list
+        carpeta = llamada.args[0]
+        self.assertIsInstance(carpeta, Path)
+        self.assertEqual(carpeta.name, NOMBRE_METAL_TRACKER)
+        self.assertFalse(carpeta.exists())
+        self.assertIs(llamada.args[1] if len(llamada.args) > 1 else llamada.kwargs.get("uploader"), uploader)
+
+    def test_la_busqueda_se_nombra_sin_la_etiqueta_de_pais_ni_el_lossless(self):
+        # Defecto: la búsqueda y la carpeta que se bajará no coinciden con el nombre con que la
+        # cola, el registro de publicados y la lista negra conocen el álbum.
+        self.poner_turno("metal_tracker")
+        self.candidato.return_value = candidato_metal_tracker(banda="Suppuration(UKR)", album="Pyrozän (Lossless)")
+
+        resultado = self.buscar()
+
+        self.assertEqual(self.busqueda.call_args.args[0].name, "Suppuration - Pyrozän (2026)")
+        self.assertEqual(resultado["album"], "Suppuration - Pyrozän (2026)")
+
+    def test_ofrecer_metal_tracker_deja_el_turno_en_popular_y_lo_anota_en_el_registro_de_turnos(self):
+        # Defecto: sin voltear el turno, metal-tracker se ofrece una y otra vez; sin anotar la fila,
+        # no se puede comparar después cuánto rinde cada lado.
+        self.poner_turno("metal_tracker")
+
+        self.buscar()
+
+        self.assertEqual(self.turno_guardado(), "popular")
+        (fila,) = self.filas_de_turnos()
+        self.assertEqual(fila[1:], ["metal_tracker", "159", NOMBRE_METAL_TRACKER])
+
+    def test_el_turno_de_metal_tracker_ofrece_aunque_la_cola_este_vacia(self):
+        # Defecto: depender de que haya un álbum en la cola deja sin pregunta a un servicio cuya
+        # cola se acabó, justo cuando metal-tracker tiene algo.
+        self.poner_turno("metal_tracker")
+
+        resultado = self.buscar()
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(resultado["fuente"], "metal_tracker")
+
+    def test_una_oferta_sin_portada_sigue_adelante_con_portada_none(self):
+        # Defecto: una portada que no baja (o una ficha sin portada) frena la oferta entera, y
+        # el estreno nunca se pregunta.
+        casos = {
+            "la ficha no trae portada": ({"portada_url": None}, 0),
+            "la descarga de la portada falla": ({}, 1),
+        }
+        for descripcion, (cambios, intentos) in casos.items():
+            with self.subTest(descripcion):
+                self.poner_turno("metal_tracker")
+                self.candidato.return_value = candidato_metal_tracker(**cambios)
+                self.portada.side_effect = lambda url, destino, pedir=None: None
+                self.portada.reset_mock()
+
+                resultado = self.buscar()
+
+                self.assertTrue(resultado["ok"], resultado)
+                self.assertIsNone(resultado["portada"])
+                self.assertEqual(resultado["fuente"], "metal_tracker")
+                self.assertEqual(self.portada.call_count, intentos)
+                self.assertEqual(self.estados_ofrecidos(), {"370492": "ofrecido"})
+
+    def test_si_la_busqueda_revienta_no_se_anota_ni_se_gasta_el_turno(self):
+        # Defecto: anotar el id antes de la búsqueda pierde el estreno para siempre si el
+        # navegador se cae, sin que nadie lo haya visto.
+        self.poner_turno("metal_tracker")
+        self.busqueda.side_effect = RuntimeError("el navegador murió")
+
+        with self.assertRaises(RuntimeError):
+            self.buscar()
+
+        self.assertEqual(self.estados_ofrecidos(), {})
+        self.assertEqual(self.turno_guardado(), "metal_tracker")
+        self.assertEqual(self.filas_de_turnos(), [])
+
+    def test_un_nombre_con_barra_no_corta_la_busqueda_en_dos(self):
+        # Defecto: `Path("AC/DC - Album (2026)").name` es "DC - Album (2026)": la búsqueda en YouTube
+        # saldría sin la mitad de la banda, y la carpeta que se baja (sin la barra) no se llamaría
+        # como lo que se aprobó.
+        self.poner_turno("metal_tracker")
+        self.candidato.return_value = candidato_metal_tracker(banda="AC/DC", album="Back/In Black")
+
+        resultado = self.buscar()
+
+        nombre = self.busqueda.call_args.args[0].name
+        self.assertEqual(nombre, "ACDC - BackIn Black (2026)")
+        self.assertEqual(resultado["album"], nombre)
+        self.assertEqual(
+            nombre, fuente_torrent.nombre_carpeta({"album": nombre}), "la carpeta que se baja tiene otro nombre"
+        )
+
+    def test_si_el_registro_de_ofrecidos_no_se_puede_escribir_la_oferta_sale_igual(self):
+        # Defecto: un disco lleno o un permiso en el registro de ofrecidos deja a la cola sin
+        # pregunta en cada vuelta, con el turno de metal-tracker pegado.
+        self.poner_turno("metal_tracker")
+        self.ofrecidos.mkdir()  # un directorio donde iba el archivo: no se puede escribir
+
+        with contextlib.redirect_stdout(io.StringIO()) as salida:
+            resultado = pa.buscar()
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(resultado["fuente"], "metal_tracker")
+        self.assertEqual(self.turno_guardado(), "popular")
+        self.assertIn("como ofrecido", salida.getvalue())
+
+    def test_la_consulta_a_metal_tracker_no_retiene_el_candado_de_los_origenes(self):
+        # Defecto: preguntar a metal-tracker (minutos, por la espera entre peticiones) con el
+        # candado de `origenes` frena `renderizar`, `restaurar` y el resto de la cola; sin el candado
+        # de metal-tracker, dos `buscar` a la vez leen el mismo turno.
+        self.poner_turno("metal_tracker")
+        tomados, durante = [], []
+        real = pa.bloqueo
+
+        @contextlib.contextmanager
+        def espia(nombre):
+            with real(nombre):
+                tomados.append(nombre)
+                yield
+                tomados.remove(nombre)
+
+        def candidato(*args, **kwargs):
+            durante.append(list(tomados))
+            return candidato_metal_tracker()
+
+        self.candidato.side_effect = candidato
+        with mock.patch.object(pa, "bloqueo", espia):
+            self.buscar()
+
+        self.assertEqual(durante, [["metal_tracker"]])
+
+    # --- sin nada que ofrecer: la cola ----------------------------------------------------------------
+
+    def test_sin_candidato_o_con_el_sitio_caido_se_ofrece_un_album_de_la_cola_y_el_turno_pasa_a_popular(self):
+        # Defecto: devolver "sin_albumes" (o fallar) cuando metal-tracker no tiene nada deja al
+        # usuario sin pregunta; no avanzar el turno repite el intento fallido en cada vuelta.
+        casos = {
+            "sin candidato": dict(return_value=None),
+            "el sitio corta": dict(side_effect=senal_mt.ErrorSitio("HTTP 503 saturado")),
+            "sin red": dict(side_effect=ConnectionError("sin red")),
+            "red inalcanzable": dict(side_effect=OSError(errno.ENETUNREACH, "Network is unreachable")),
+        }
+        self.cola_con_una_banda_popular()
+        for descripcion, configuracion in casos.items():
+            with self.subTest(descripcion):
+                self.poner_turno("metal_tracker")
+                self.candidato.reset_mock(return_value=True, side_effect=True)
+                self.candidato.configure_mock(**configuracion)
+                filas_antes = len(self.filas_de_turnos())
+
+                with contextlib.redirect_stdout(io.StringIO()) as salida:
+                    resultado = pa.buscar()
+
+                self.assertTrue(resultado["ok"], resultado)
+                self.assertEqual(resultado["turno"], "nuevo")
+                self.assertEqual(resultado["album"], "Banda N - Nueva (2025)")
+                self.assertNotIn("fuente", resultado)
+                self.assertEqual(self.turno_guardado(), "popular")
+                filas = self.filas_de_turnos()
+                self.assertEqual(filas[-1][1:], ["nuevo", "0", "Banda N - Nueva (2025)"])
+                self.assertEqual(len(filas), filas_antes + 1)
+                self.assertIn("metal-tracker", salida.getvalue())
+                self.assertEqual(self.estados_ofrecidos(), {})
+                self.portada.assert_not_called()
+
+    def test_el_motivo_del_fallo_de_metal_tracker_se_dice_en_espanol(self):
+        # Defecto: tragarse el error deja al usuario sin saber por qué hoy no hubo estreno.
+        self.cola_con_una_banda_popular()
+        self.poner_turno("metal_tracker")
+        self.candidato.side_effect = senal_mt.ErrorSitio("HTTP 503 saturado")
+
+        with contextlib.redirect_stdout(io.StringIO()) as salida:
+            pa.buscar()
+
+        self.assertIn("HTTP 503 saturado", salida.getvalue())
+
+    def test_sin_candidato_y_sin_cola_responde_sin_albumes_y_no_gasta_el_turno(self):
+        # Defecto: gastar el turno de metal-tracker cuando no se ofreció nada lo salta sin que
+        # nadie lo haya visto.
+        self.poner_turno("metal_tracker")
+        self.candidato.return_value = None
+
+        resultado = self.buscar()
+
+        self.assertEqual(resultado["motivo"], "sin_albumes")
+        self.assertEqual(self.turno_guardado(), "metal_tracker")
+        self.assertEqual(self.filas_de_turnos(), [])
+
+    def test_un_error_que_no_es_de_red_no_se_traga(self):
+        # Defecto: atrapar todo OSError esconde un permiso o un disco lleno como si fuera la red.
+        self.poner_turno("metal_tracker")
+        self.candidato.side_effect = PermissionError(errno.EACCES, "denegado")
+
+        with self.assertRaises(PermissionError):
+            self.buscar()
+
+        self.assertEqual(self.turno_guardado(), "metal_tracker")
+
+    # --- lo que no cambia ---------------------------------------------------------------------------
+
+    def test_el_modo_aleatorio_nunca_usa_metal_tracker_ni_gasta_su_turno(self):
+        # Defecto: el /aleatorio del servicio bajaría estrenos de metal-tracker y se comería el turno.
+        (self.album / "Banda A - Uno (2024)").mkdir()
+        self.poner_turno("metal_tracker")
+        self.candidato.side_effect = AssertionError("pidió metal-tracker")
+
+        resultado = self.buscar(aleatorio=True)
+
+        self.assertEqual(resultado["album"], "Banda A - Uno (2024)")
+        self.assertNotIn("fuente", resultado)
+        self.assertNotIn("turno", resultado)
+        self.assertEqual(self.turno_guardado(), "metal_tracker")
+        self.assertEqual(self.estados_ofrecidos(), {})
+        self.assertEqual(self.filas_de_turnos(), [])
+
+    def test_los_turnos_de_la_cola_no_piden_nada_a_metal_tracker(self):
+        # Defecto: consultar metal-tracker en cada `buscar` (no solo en su turno) gasta peticiones
+        # del sitio y minutos de espera por una oferta que no se usa.
+        self.cola_con_una_banda_popular()
+        self.candidato.side_effect = AssertionError("pidió metal-tracker")
+
+        for turno in ("popular", "nuevo"):
+            self.poner_turno(turno)
+            self.assertEqual(self.buscar()["turno"], turno)
+
+
+class TestDescargarMetalTracker(unittest.TestCase):
+    """`descargar_metal_tracker` baja el álbum aprobado y lo deja donde `renderizar` lo encuentra;
+    `saltar_metal_tracker` anota que no se quiso."""
+
+    estados_ofrecidos = TestTercerTurnoMetalTracker.estados_ofrecidos
+    parchar = TestTercerTurnoMetalTracker.parchar
+    renderizar = TestOrigenes.renderizar
+
+    def setUp(self):
+        TestTercerTurnoMetalTracker.setUp(self)
+        self.mt_dir = self.tmp / "metal-tracker"
+        self.eventos = []
+        self.uploader = SimpleNamespace(cargar_env=lambda: self.eventos.append("cargar_env"))
+        self.cliente = ClienteDeFichas(FICHA_METAL_TRACKER)
+        self.descarga = self.parchar(fuente_torrent, "descargar", side_effect=self.descarga_falsa)
+        fuente_mt.anotar(370492, "ofrecido")  # lo que dejó `buscar` al ofrecerlo
+
+    def descarga_falsa(self, lanzamiento, **kwargs):
+        self.eventos.append("descargar")
+        print("[metal-tracker 370492] progreso de la descarga")
+        carpeta = self.mt_dir / fuente_torrent.nombre_carpeta(lanzamiento)
+        carpeta.mkdir(parents=True)
+        (carpeta / "01 pista.mp3").write_bytes(b"audio")
+        return {"ok": True, "carpeta": str(carpeta), "id": lanzamiento["id"]}
+
+    def descargar(self, id_lanzamiento=370492):
+        with contextlib.redirect_stdout(io.StringIO()) as salida:
+            resultado = pa.descargar_metal_tracker(id_lanzamiento, uploader=self.uploader, cliente=self.cliente)
+        self.salida = salida.getvalue()
+        return resultado
+
+    def test_una_descarga_terminada_queda_en_una_raiz_que_renderizar_acepta(self):
+        # Defecto: dejar el álbum en metal-tracker/ (que no es un origen de render) hace que
+        # `renderizar --carpeta` conteste album_no_encontrado y el álbum aprobado nunca se publique.
+        resultado = self.descargar()
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(resultado["id"], 370492)
+        self.assertEqual(resultado["album"], NOMBRE_METAL_TRACKER)
+        self.assertEqual(resultado["carpeta"], str(self.cola / NOMBRE_METAL_TRACKER))
+        self.assertTrue((self.cola / NOMBRE_METAL_TRACKER / "01 pista.mp3").is_file())
+        self.assertFalse((self.mt_dir / NOMBRE_METAL_TRACKER).exists())
+        render, renderizados = self.renderizar(NOMBRE_METAL_TRACKER)
+        self.assertTrue(render["ok"], render)
+        self.assertEqual([r.name for r in renderizados], [NOMBRE_METAL_TRACKER])
+
+    def test_el_exito_anota_descargado_y_deja_el_log_del_paso(self):
+        # Defecto: sin anotar "descargado" el registro dice que sigue pendiente; sin log, un
+        # álbum que no llegó no se puede investigar; los mensajes de la descarga ensuciarían la
+        # línea JSON que lee el servicio.
+        resultado = self.descargar()
+
+        self.assertEqual(self.estados_ofrecidos(), {"370492": "descargado"})
+        log = Path(resultado["log"])
+        self.assertEqual(log.parent, pa.DIR_LOGS)
+        self.assertIn("progreso de la descarga", log.read_text(encoding="utf-8"))
+        self.assertNotIn("progreso de la descarga", self.salida)
+
+    def test_las_credenciales_se_cargan_antes_de_bajar(self):
+        # Defecto: sin cargar el .env del proyecto, el paso corre sin METAL_TRACKER_USUARIO y
+        # METAL_TRACKER_CLAVE y contesta sin_credenciales_metal_tracker con la clave bien puesta.
+        self.descargar()
+
+        self.assertEqual(self.eventos, ["cargar_env", "descargar"])
+
+    def test_se_baja_la_ficha_por_id_y_se_le_pasa_a_descargar_con_el_nombre_de_la_cola(self):
+        # Defecto: pasarle a `descargar` la banda con la etiqueta de país o el álbum con "(Lossless)"
+        # crea una carpeta con otro nombre que el que se ofreció, se buscó y se aprobó.
+        html = FICHA_METAL_TRACKER.replace(
+            "Eleine - The Water Taste Of Blood", "Suppuration(UKR) - Pyrozän (Lossless)"
+        )
+        self.cliente = ClienteDeFichas(html)
+
+        resultado = self.descargar()
+
+        self.assertEqual(self.cliente.pedidas, ["https://en.metal-tracker.com/torrents/370492.html"])
+        (llamada,) = self.descarga.call_args_list
+        self.assertEqual(llamada.args[0]["id"], 370492)
+        self.assertEqual(resultado["album"], "Suppuration - Pyrozän (2026)")
+        self.assertTrue((self.cola / "Suppuration - Pyrozän (2026)").is_dir())
+
+    def test_un_fallo_de_la_descarga_devuelve_su_motivo_con_el_id_y_no_anota_nada_nuevo(self):
+        # Defecto: tragarse el motivo deja al usuario sin saber por qué no llegó el álbum; anotar
+        # "descargado" cuando falló lo da por bajado; mover una descarga a medias la manda al render.
+        fallos = (
+            {"ok": False, "motivo": "sin_credenciales_metal_tracker"},
+            {"ok": False, "motivo": "login_fallido", "id": 370492, "detalle": "clave rechazada"},
+            {"ok": False, "motivo": "sin_semillas", "id": 370492, "detalle": "sin semillas"},
+            {"ok": False, "motivo": "qbittorrent_caido", "id": 370492, "preservado_en": "/mnt/x/.descargando/1"},
+            {"ok": False, "motivo": "ya_existe", "id": 370492, "detalle": "ya existe"},
+        )
+        for fallo in fallos:
+            with self.subTest(motivo=fallo["motivo"]):
+                self.descarga.side_effect = None
+                self.descarga.return_value = dict(fallo)
+
+                resultado = self.descargar()
+
+                self.assertEqual(resultado["ok"], False)
+                self.assertEqual(resultado["id"], 370492)
+                for clave, valor in fallo.items():
+                    self.assertEqual(resultado[clave], valor)
+                self.assertEqual(resultado["album"], NOMBRE_METAL_TRACKER)
+                self.assertTrue(Path(resultado["log"]).is_file())
+                self.assertEqual(self.estados_ofrecidos(), {"370492": "ofrecido"})
+                self.assertEqual(pa.listar_carpetas(self.cola), [])
+
+    def test_no_se_mueve_sobre_una_carpeta_con_ese_nombre(self):
+        # Defecto: `rename` sobre una carpeta vacía la reemplaza sin avisar, y sobre una con
+        # contenido falla a medias; en cualquier origen, `renderizar --carpeta` tomaría la primera
+        # de las dos y renderizaría la equivocada.
+        for origen in (self.cola, self.album, self.ep):
+            with self.subTest(origen=origen.name):
+                existente = origen / NOMBRE_METAL_TRACKER
+                existente.mkdir()
+                self.descarga.side_effect = self.descarga_falsa
+
+                resultado = self.descargar()
+
+                self.assertEqual(resultado["ok"], False)
+                self.assertEqual(resultado["motivo"], "ya_existe")
+                self.assertEqual(resultado["id"], 370492)
+                self.assertEqual(resultado["album"], NOMBRE_METAL_TRACKER)
+                bajada = self.mt_dir / NOMBRE_METAL_TRACKER
+                self.assertEqual(resultado["preservado_en"], str(bajada))
+                self.assertEqual(list(existente.iterdir()), [])
+                self.assertTrue((bajada / "01 pista.mp3").is_file())
+                self.assertEqual(self.estados_ofrecidos(), {"370492": "ofrecido"})
+                existente.rmdir()
+                shutil.rmtree(bajada)
+
+    def test_el_movimiento_se_hace_con_el_candado_de_los_origenes(self):
+        # Defecto: mover el álbum sin el candado deja que `buscar` o `restaurar` listen los
+        # orígenes a mitad de la mudanza y ofrezcan o aparten un álbum a medias.
+        al_soltar = []
+        real = pa.bloqueo
+
+        @contextlib.contextmanager
+        def espia(nombre):
+            with real(nombre):
+                yield
+                if nombre == "origenes":
+                    al_soltar.append((self.cola / NOMBRE_METAL_TRACKER).is_dir())
+
+        with mock.patch.object(pa, "bloqueo", espia):
+            resultado = self.descargar()
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(al_soltar, [True])
+
+    def test_si_no_se_puede_mover_se_dice_y_lo_descargado_se_queda(self):
+        # Defecto: perder (o borrar) lo que costó horas bajar porque el movimiento falló, y dar
+        # el álbum por listo.
+        with mock.patch.object(Path, "rename", side_effect=OSError(errno.EXDEV, "Invalid cross-device link")):
+            resultado = self.descargar()
+
+        self.assertEqual(resultado["ok"], False)
+        self.assertEqual(resultado["motivo"], "no_se_pudo_mover")
+        self.assertEqual(resultado["id"], 370492)
+        self.assertEqual(resultado["preservado_en"], str(self.mt_dir / NOMBRE_METAL_TRACKER))
+        self.assertTrue((self.mt_dir / NOMBRE_METAL_TRACKER / "01 pista.mp3").is_file())
+        self.assertEqual(self.estados_ofrecidos(), {"370492": "ofrecido"})
+
+    def test_si_no_se_puede_leer_la_ficha_no_se_baja_nada(self):
+        # Defecto: bajar un torrent sin saber qué álbum es (nombre de carpeta inventado), o caerse
+        # con un traceback en vez de decir el motivo.
+        casos = {
+            "sin_conexion": ClienteDeFichas(error=senal_mt.ErrorSitio("HTTP 503")),
+            "lanzamiento_no_existe": ClienteDeFichas(estado=404),
+            "pagina_ilegible": ClienteDeFichas("<html>otra cosa</html>"),
+        }
+        for motivo, cliente in casos.items():
+            with self.subTest(motivo):
+                self.cliente = cliente
+
+                resultado = self.descargar()
+
+                self.assertEqual(resultado["ok"], False)
+                self.assertEqual(resultado["motivo"], motivo)
+                self.assertEqual(resultado["id"], 370492)
+                self.assertTrue(Path(resultado["log"]).is_file())
+                self.descarga.assert_not_called()
+                self.assertEqual(self.estados_ofrecidos(), {"370492": "ofrecido"})
+
+    def test_una_ficha_sin_banda_no_se_baja(self):
+        # Defecto: sin banda no hay "Banda - Álbum (año)": la carpeta saldría con otro nombre, o
+        # el paso se caería con un TypeError en vez de decir el motivo.
+        self.cliente = ClienteDeFichas(FICHA_METAL_TRACKER.replace("Eleine - The Water", "The Water"))
+
+        resultado = self.descargar()
+
+        self.assertEqual((resultado["ok"], resultado["motivo"]), (False, "pagina_ilegible"))
+        self.descarga.assert_not_called()
+
+    def test_anotar_usa_el_candado_entre_procesos(self):
+        # Defecto: un Saltar y el `buscar` siguiente (dos procesos) reescriben el registro a la vez
+        # y uno pierde su id, que se vuelve a ofrecer.
+        retenidos, durante = [], []
+        real = pa.bloqueo
+
+        @contextlib.contextmanager
+        def espia(nombre):
+            with real(nombre):
+                retenidos.append(nombre)
+                yield
+                retenidos.remove(nombre)
+
+        anotar_real = fuente_mt.anotar
+
+        def anotar(id_lanzamiento, estado):
+            durante.append((estado, list(retenidos)))
+            anotar_real(id_lanzamiento, estado)
+
+        with mock.patch.object(pa, "bloqueo", espia), mock.patch.object(fuente_mt, "anotar", anotar):
+            self.descargar()
+            pa.saltar_metal_tracker(5)
+
+        self.assertEqual(
+            durante,
+            [("descargado", ["metal_tracker_ofrecidos"]), ("saltado", ["metal_tracker_ofrecidos"])],
+        )
+
+    def test_saltar_dice_si_no_pudo_anotar(self):
+        # Defecto: responder ok sin haber anotado deja creer que el estreno quedó saltado.
+        self.ofrecidos.unlink()
+        self.ofrecidos.mkdir()  # un directorio donde iba el archivo: no se puede escribir
+
+        resultado = pa.saltar_metal_tracker(370492)
+
+        self.assertEqual((resultado["ok"], resultado["motivo"], resultado["id"]), (False, "no_se_pudo_anotar", 370492))
+
+    def test_el_exito_borra_la_portada_de_la_oferta_y_el_fallo_no(self):
+        # Defecto: la portada de cada estreno ofrecido se queda para siempre en capturas/; y
+        # borrarla en un fallo deja sin foto un reintento.
+        portada = pa.DIR_CAPTURAS / "metal_tracker_370492.jpg"
+        portada.parent.mkdir(parents=True, exist_ok=True)
+        portada.write_bytes(b"portada")
+        self.descarga.side_effect = None
+        self.descarga.return_value = {"ok": False, "motivo": "sin_semillas", "id": 370492}
+
+        self.descargar()
+        self.assertTrue(portada.exists())
+
+        self.descarga.side_effect = self.descarga_falsa
+        self.descargar()
+        self.assertFalse(portada.exists())
+
+    def test_saltar_anota_saltado_y_borra_la_portada(self):
+        # Defecto: un "saltado" sin anotar vuelve a ofrecerse; una portada sin borrar se acumula.
+        portada = pa.DIR_CAPTURAS / "metal_tracker_370492.jpg"
+        portada.parent.mkdir(parents=True, exist_ok=True)
+        portada.write_bytes(b"portada")
+
+        resultado = pa.saltar_metal_tracker(370492)
+
+        self.assertEqual(resultado, {"ok": True, "id": 370492})
+        self.assertEqual(self.estados_ofrecidos(), {"370492": "saltado"})
+        self.assertFalse(portada.exists())
+
+    def test_saltar_sin_portada_ni_registro_previo_tambien_funciona(self):
+        # Defecto: tropezar con una portada que ya no está (reinicio, limpieza a mano) y no anotar.
+        resultado = pa.saltar_metal_tracker(111)
+
+        self.assertEqual(resultado, {"ok": True, "id": 111})
+        self.assertEqual(self.estados_ofrecidos(), {"370492": "ofrecido", "111": "saltado"})
+
+    def test_anotar_un_estado_no_pisa_los_demas_ids(self):
+        # Defecto: reescribir el registro de ofrecidos entero con un solo id pierde los demás y los
+        # vuelve a ofrecer.
+        fuente_mt.anotar(1, "ofrecido")
+        fuente_mt.anotar(2, "saltado")
+
+        self.descargar()
+        pa.saltar_metal_tracker(3)
+
+        self.assertEqual(
+            self.estados_ofrecidos(), {"1": "ofrecido", "2": "saltado", "3": "saltado", "370492": "descargado"}
+        )
+
+    def test_los_subcomandos_reciben_el_id_y_responden_una_linea_json(self):
+        # Defecto: un subcomando sin registrar en `main` o con el id como texto rompe el servicio
+        # al primer toque de botón.
+        with mock.patch.object(pa, "descargar_metal_tracker", return_value={"ok": True, "id": 7}) as descargar, \
+                mock.patch.object(pa, "saltar_metal_tracker", return_value={"ok": False, "motivo": "x"}) as saltar, \
+                mock.patch.object(pa.os, "chdir"), contextlib.redirect_stdout(io.StringIO()) as salida:
+            codigos = [
+                pa.main(["descargar_metal_tracker", "--id", "7"]),
+                pa.main(["saltar_metal_tracker", "--id", "8"]),
+            ]
+
+        descargar.assert_called_once_with(7)
+        saltar.assert_called_once_with(8)
+        self.assertEqual(codigos, [0, 1])
+        self.assertEqual(
+            [json.loads(linea) for linea in salida.getvalue().splitlines()],
+            [{"ok": True, "id": 7}, {"ok": False, "motivo": "x"}],
+        )
+
+    def test_el_id_es_obligatorio_y_numerico(self):
+        # Defecto: un id vacío o con letras llegaría a la URL de descarga.
+        for subcomando in ("descargar_metal_tracker", "saltar_metal_tracker"):
+            self.assertEqual(pa.parse_args([subcomando, "--id", "370492"]).id, 370492)
+        for argumentos in (["descargar_metal_tracker"], ["saltar_metal_tracker"],
+                           ["descargar_metal_tracker", "--id", "abc"], ["saltar_metal_tracker", "--id", "1;2"]):
+            with self.subTest(argumentos), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    pa.parse_args(argumentos)
+
+
+class ClienteDeFichas:
+    """Un `senales.metal_tracker.Cliente` falso: devuelve la ficha, un 404 o levanta un error."""
+
+    def __init__(self, html="", estado=200, error=None):
+        self.html, self.estado, self.error = html, estado, error
+        self.pedidas = []
+
+    def obtener(self, url, datos=None, permitir_404=False):
+        self.pedidas.append(url)
+        if self.error:
+            raise self.error
+        if self.estado == 404 and permitir_404:
+            return 404, ""
+        return self.estado, self.html
 
 
 if __name__ == "__main__":

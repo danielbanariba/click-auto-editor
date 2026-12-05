@@ -4548,5 +4548,372 @@ class TestMapearCanal(BaseServicio):
         self.assertIn(sp.MOTIVOS_IMPUGNACION["sin_sesion_en_studio"], self.telegram.mensajes[-1]["texto"])
 
 
+class TestMetalTracker(BaseServicio):
+    """Un estreno de metal-tracker se pregunta con Descargar / Saltar; sin carpeta todavía, no hay nada que renderizar."""
+
+    ID = 123
+    ALBUM = "Banda - Disco (2026)"
+    URL = "https://metal-tracker.com/torrents/info/id/123.html"
+    LANZAMIENTO = {
+        "banda": "Banda", "album": "Disco", "anio": 2026, "estilo": "Death Metal", "pais": "Suecia",
+        "formato": "320 mp3", "tamano": "120.5 MB", "descargas": 1234, "url": URL,
+    }
+    DESCARGAR, SALTAR = "⬇️ Descargar", "⏭️ Saltar"
+
+    def etiquetas(self, mensaje):
+        return [etiqueta for etiqueta, _ in mensaje["botones"]]
+
+    def con_botones(self):
+        return [m for m in self.telegram.mensajes if m["botones"]]
+
+    def oferta(self, **extra):
+        """Lo que devuelve `buscar` en el turno de metal-tracker."""
+        return {
+            "ok": True, "fuente": "metal_tracker", "id_metal_tracker": self.ID, "album": self.ALBUM,
+            "carpeta": None, "portada": str(self.tmp / "portada_mt.jpg"),
+            "captura_busqueda": str(self.tmp / "busqueda.png"), "busqueda": f"{self.ALBUM} (Full Album)",
+            "ya_publicados": [], "lista_negra_bandas": [], "turno": "metal_tracker",
+            "descargas_metal_tracker": 1234, "lanzamiento": dict(self.LANZAMIENTO), **extra,
+        }
+
+    def preguntar_metal_tracker(self, **extra):
+        """Lleva el servicio hasta la pregunta del estreno (con otro álbum esperando en la cola)."""
+        self.album_en_cola("Otra - Cola")
+        self.servicio.paso()
+        self.lanzador.terminar("buscar", self.oferta(**extra))
+        self.servicio.paso()
+        return self.ultima_pregunta()
+
+    def descargar(self, **extra):
+        pregunta = self.preguntar_metal_tracker(**extra)
+        self.telegram.apretar(pregunta, self.DESCARGAR)
+        self.servicio.paso()
+        return pregunta
+
+    def bajado(self):
+        """El resultado de `descargar_metal_tracker` con éxito: la carpeta final en la cola."""
+        carpeta = self.cola / self.ALBUM
+        carpeta.mkdir()
+        return {"ok": True, "id": self.ID, "album": self.ALBUM, "carpeta": str(carpeta), "log": "/tmp/log"}
+
+    def test_la_pregunta_lleva_la_portada_los_datos_y_solo_dos_botones(self):
+        # Defecto: el estreno sale con los botones de un álbum de la cola (Renderizar, Censurar,
+        # Eliminar) que necesitan una carpeta que todavía no existe, o sin los datos del lanzamiento.
+        pregunta = self.preguntar_metal_tracker()
+
+        self.assertEqual(self.etiquetas(pregunta), [self.DESCARGAR, self.SALTAR])
+        self.assertEqual(pregunta["foto"], str(self.tmp / "portada_mt.jpg"))
+        lineas = pregunta["texto"].split("\n")
+        self.assertIn(self.ALBUM, pregunta["texto"])
+        self.assertIn("metal-tracker", pregunta["texto"])
+        for dato in ("Death Metal", "Suecia", "320 mp3", "120.5 MB", "1.234", self.URL):
+            self.assertTrue(any(dato in linea for linea in lineas), dato)
+        # La captura de la búsqueda en YouTube va antes, sin botones, como en cualquier oferta.
+        previa = self.telegram.mensajes[-2]
+        self.assertEqual((previa["foto"], previa["botones"]), (str(self.tmp / "busqueda.png"), []))
+        self.assertIn(self.ALBUM, previa["texto"])
+
+    def test_la_pregunta_no_ofrece_ninguna_accion_que_pida_carpeta(self):
+        # Defecto: un botón de la cola (renderizar, censurar, eliminar...) sobre un estreno sin carpeta
+        # llegaría a `Path(None)` y tiraría el servicio.
+        pregunta = self.preguntar_metal_tracker()
+
+        acciones = {datos.split(":")[0] for _, datos in pregunta["botones"]}
+        self.assertEqual(acciones, set(sp.acciones("metal_tracker")))
+        self.assertTrue(acciones.isdisjoint({"renderizar", "censurar", "eliminar", "a_la_lista", "subir"}))
+
+    def test_sin_captura_de_busqueda_el_enlace_va_en_la_pregunta(self):
+        # Defecto: sin la captura (YouTube sin responder) el usuario no tiene cómo mirar la búsqueda.
+        pregunta = self.preguntar_metal_tracker(captura_busqueda=None)
+
+        self.assertIn("youtube.com/results", pregunta["texto"])
+
+    def test_los_datos_que_faltan_no_dejan_lineas_vacias_ni_none(self):
+        # Defecto: un lanzamiento sin país o tamaño mostraría «País: None».
+        lanzamiento = {**self.LANZAMIENTO, "pais": None, "tamano": None, "descargas": None}
+        pregunta = self.preguntar_metal_tracker(lanzamiento=lanzamiento)
+
+        self.assertNotIn("None", pregunta["texto"])
+        self.assertNotIn("País", pregunta["texto"])
+        self.assertEqual(self.etiquetas(pregunta), [self.DESCARGAR, self.SALTAR])
+
+    def test_descargar_lanza_el_paso_con_el_id_y_lo_dice_en_una_linea(self):
+        # Defecto: el botón no hace nada, lanza otro paso, o lo hace sin avisar y el usuario espera a ciegas.
+        self.descargar()
+
+        self.assertEqual(self.lanzador.lanzados("descargar_metal_tracker"), [["descargar_metal_tracker", f"--id={self.ID}"]])
+        aviso = self.telegram.mensajes[-1]
+        self.assertEqual(aviso["botones"], [])
+        self.assertIn(self.ALBUM, aviso["texto"])
+        self.assertIn("descarg", aviso["texto"].lower())
+        self.assertEqual(len(aviso["texto"].splitlines()), 1)
+        self.assertEqual(self.telegram.respuestas[-1], sp.AVISO_BOTON["descargar"])
+
+    def test_mientras_baja_no_empieza_otra_oferta(self):
+        # Defecto: la descarga dura minutos y el servicio, viendo el hueco libre, lanza `buscar`
+        # y ofrece otro álbum encima.
+        self.descargar()
+        for _ in range(3):
+            self.servicio.paso()
+
+        self.assertEqual(len(self.lanzador.lanzados("buscar")), 1)
+        self.assertEqual(self.lanzador.lanzados("renderizar"), [])
+
+    def test_mientras_la_pregunta_sigue_abierta_no_se_lanza_otro_buscar(self):
+        # Defecto: el estreno sin responder no frena la cola y se acumulan ofertas.
+        self.preguntar_metal_tracker()
+        for _ in range(3):
+            self.servicio.paso()
+
+        self.assertEqual(len(self.lanzador.lanzados("buscar")), 1)
+
+    def test_al_terminar_la_descarga_sigue_como_un_album_aprobado_sin_otra_pregunta(self):
+        # Defecto: el álbum bajado queda esperando otro «¿Ya está publicado?» (S5 pide ninguno), o se
+        # renderiza por un camino distinto al de la aprobación y se pierde el alta en `aceptados`.
+        self.descargar()
+        preguntas_antes = len(self.con_botones())
+        resultado = self.bajado()
+        self.lanzador.terminar("descargar_metal_tracker", resultado)
+        self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("renderizar"), [["renderizar", "--carpeta", self.ALBUM]])
+        self.assertEqual(self.servicio.estado["aceptados"], [self.ALBUM])
+        self.assertEqual(len(self.con_botones()), preguntas_antes)
+        self.assertEqual(self.lanzador.lanzados("buscar").__len__(), 1)
+
+        # Y sigue hasta subir sin preguntar nada más.
+        carpeta = self.album_renderizado(self.ALBUM)
+        shutil.rmtree(self.cola / self.ALBUM)
+        self.lanzador.terminar("renderizar", {"ok": True, "album": self.ALBUM, "carpeta": carpeta})
+        self.servicio.paso()
+        self.lanzador.terminar("verificar", self.verificado(self.ALBUM))
+        self.servicio.paso()
+        self.assertEqual(self.lanzador.lanzados("subir"), [["subir", "--carpeta", carpeta]])
+        self.assertEqual(len(self.con_botones()), preguntas_antes)
+
+    def test_con_la_gpu_ocupada_el_album_bajado_espera_su_render_aceptado(self):
+        # Defecto: el camino nuevo lanza el render encima de un análisis de portada; el de la
+        # aprobación común lo deja en `aceptados` y avanzar_album lo renderiza al terminar.
+        self.descargar()
+        self.lanzador.terminar("descargar_metal_tracker", self.bajado())
+        with mock.patch.object(pa, "analisis_en_curso", return_value=True):
+            self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("renderizar"), [])
+        self.assertEqual(self.servicio.estado["aceptados"], [self.ALBUM])
+
+    def test_una_descarga_que_falla_dice_el_motivo_en_una_linea_y_sigue_con_el_proximo(self):
+        # Defecto: el fallo se traga en silencio (el usuario no sabe por qué no llegó el álbum), o
+        # el servicio queda esperando una descarga que ya terminó y no vuelve a ofrecer nada.
+        casos = {
+            "login_fallido": "no aceptó",
+            "torrent_invalido": "torrent",
+            "qbittorrent_caido": "qBittorrent",
+            "qbittorrent_rechazo": "qBittorrent",
+            "error_qbittorrent": "qBittorrent",
+            "torrent_perdido": "desapareció",
+            "sin_semillas": "semillas",
+            "tiempo_agotado": "tiempo",
+            "sin_archivos": "archivos",
+            "sin_conexion": "conexión",
+            "lanzamiento_no_existe": "no existe",
+            "pagina_ilegible": "leer",
+            "lanzamiento_incompleto": "datos",
+        }
+        for motivo, palabra in casos.items():
+            with self.subTest(motivo):
+                self.setUp()
+                self.descargar()
+                self.lanzador.terminar(
+                    "descargar_metal_tracker", {"ok": False, "motivo": motivo, "id": self.ID, "log": "/tmp/log"}
+                )
+                self.servicio.paso()
+
+                aviso = next(m for m in self.telegram.mensajes if m["texto"].startswith("❌"))
+                self.assertEqual(aviso["botones"], [])
+                self.assertEqual(len(aviso["texto"].splitlines()), 1)
+                self.assertIn(self.ALBUM, aviso["texto"])
+                self.assertIn(palabra, aviso["texto"])
+                self.assertNotIn(motivo, aviso["texto"])
+                self.assertEqual(len(self.lanzador.lanzados("buscar")), 2)
+                self.assertEqual(self.lanzador.lanzados("renderizar"), [])
+                self.assertEqual(self.servicio.estado["aceptados"], [])
+
+    def test_sin_credenciales_dice_que_faltan_las_dos_variables_del_env(self):
+        # Defecto: el usuario no sabe qué completar para que funcione la descarga.
+        self.descargar()
+        self.lanzador.terminar(
+            "descargar_metal_tracker",
+            {"ok": False, "motivo": "sin_credenciales_metal_tracker", "id": self.ID, "log": "/tmp/log"},
+        )
+        self.servicio.paso()
+
+        texto = next(m["texto"] for m in self.telegram.mensajes if m["texto"].startswith("❌"))
+        for palabra in ("METAL_TRACKER_USUARIO", "METAL_TRACKER_CLAVE", ".env"):
+            self.assertIn(palabra, texto)
+
+    def test_todo_fallo_que_guardo_lo_descargado_dice_donde_quedo(self):
+        # Defecto: la descarga ya hecha (o el 100 % que qBittorrent no pudo entregar) queda en una
+        # carpeta que el usuario no sabe dónde buscar.
+        for motivo in ("ya_existe", "no_se_pudo_mover", "sin_archivos", "error_qbittorrent", "tiempo_agotado"):
+            with self.subTest(motivo):
+                self.setUp()
+                self.descargar()
+                self.lanzador.terminar(
+                    "descargar_metal_tracker",
+                    {"ok": False, "motivo": motivo, "id": self.ID, "album": self.ALBUM,
+                     "preservado_en": "/mnt/Entretenimiento/metal-tracker/Banda - Disco (2026)", "log": "/tmp/log"},
+                )
+                self.servicio.paso()
+
+                texto = next(m["texto"] for m in self.telegram.mensajes if m["texto"].startswith("❌"))
+                self.assertIn("/mnt/Entretenimiento/metal-tracker/Banda - Disco (2026)", texto)
+                self.assertEqual(len(texto.splitlines()), 1)
+                self.assertEqual(len(self.lanzador.lanzados("buscar")), 2)
+
+    def test_la_configuracion_y_la_carpeta_de_staging_se_explican_en_palabras(self):
+        # Defecto: el aviso muestra el código crudo ("configuracion_invalida") y el usuario no sabe
+        # que el problema es la ruta de qBittorrent en config.py o el disco.
+        for motivo, palabra in (("configuracion_invalida", "QBITTORRENT_RUTA_HOST"), ("no_se_pudo_preparar", "carpeta")):
+            with self.subTest(motivo):
+                self.setUp()
+                self.descargar()
+                self.lanzador.terminar(
+                    "descargar_metal_tracker", {"ok": False, "motivo": motivo, "id": self.ID, "album": self.ALBUM}
+                )
+                self.servicio.paso()
+
+                texto = next(m["texto"] for m in self.telegram.mensajes if m["texto"].startswith("❌"))
+                self.assertNotIn(motivo, texto)
+                self.assertIn(palabra, texto)
+
+    def test_un_motivo_nuevo_o_sin_respuesta_muestra_el_detalle_o_el_motivo(self):
+        # Defecto: un motivo que el servicio no conoce rompe el aviso (KeyError) y frena todo.
+        casos = (
+            {"ok": False, "motivo": "motivo_nuevo", "detalle": "algo raro", "id": self.ID},
+            {"ok": False, "motivo": "sin_respuesta", "codigo": 1, "log": "/tmp/log"},
+        )
+        for numero, resultado in enumerate(casos):
+            with self.subTest(numero):
+                self.setUp()
+                self.descargar()
+                self.lanzador.terminar("descargar_metal_tracker", resultado)
+                self.servicio.paso()
+
+                texto = next(m["texto"] for m in self.telegram.mensajes if m["texto"].startswith("❌"))
+                self.assertIn(resultado.get("detalle") or resultado["motivo"], texto)
+                self.assertEqual(len(self.lanzador.lanzados("buscar")), 2)
+
+    def test_un_exito_sin_carpeta_no_renderiza_nada(self):
+        # Defecto: un resultado ok sin carpeta lanzaría `renderizar --carpeta None`.
+        self.descargar()
+        self.lanzador.terminar("descargar_metal_tracker", {"ok": True, "id": self.ID, "log": "/tmp/log"})
+        self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("renderizar"), [])
+        self.assertEqual(self.servicio.estado["aceptados"], [])
+        self.assertTrue(any(m["texto"].startswith("❌") for m in self.telegram.mensajes))
+
+    def test_saltar_lanza_el_paso_con_el_id_y_despues_busca_el_proximo(self):
+        # Defecto: el estreno saltado no se anota (vuelve a ofrecerse) o el servicio no sigue con el próximo.
+        pregunta = self.preguntar_metal_tracker()
+        self.telegram.apretar(pregunta, self.SALTAR)
+        self.servicio.paso()
+
+        self.assertEqual(self.lanzador.lanzados("saltar_metal_tracker"), [["saltar_metal_tracker", f"--id={self.ID}"]])
+        self.assertEqual(self.lanzador.lanzados("descargar_metal_tracker"), [])
+        # Hasta que el salto queda anotado no sale otro `buscar`.
+        self.servicio.paso()
+        self.assertEqual(len(self.lanzador.lanzados("buscar")), 1)
+
+        self.lanzador.terminar("saltar_metal_tracker", {"ok": True, "id": self.ID})
+        self.servicio.paso()
+
+        self.assertEqual(len(self.lanzador.lanzados("buscar")), 2)
+        self.assertEqual(self.servicio.estado["preguntas"], {})
+
+    def test_si_no_se_pudo_anotar_el_salto_avisa_y_sigue(self):
+        # Defecto: el `saltar` que falla tira el servicio (no hay handler) o lo deja sin ofrecer nada.
+        pregunta = self.preguntar_metal_tracker()
+        self.telegram.apretar(pregunta, self.SALTAR)
+        self.servicio.paso()
+        self.lanzador.terminar(
+            "saltar_metal_tracker", {"ok": False, "motivo": "no_se_pudo_anotar", "id": self.ID, "detalle": "disco lleno"}
+        )
+        self.servicio.paso()
+
+        self.assertIn("disco lleno", self.telegram.mensajes[-1]["texto"])
+        self.assertEqual(len(self.lanzador.lanzados("buscar")), 2)
+
+    def test_la_pregunta_abierta_sobrevive_un_reinicio_y_se_puede_contestar(self):
+        # Defecto: el estreno ofrecido se pierde con el reinicio (nadie lo vuelve a preguntar porque
+        # buscar ya lo anotó como ofrecido) o los botones viejos dejan de andar.
+        pregunta = self.preguntar_metal_tracker()
+        self.servicio = self.nuevo_servicio()
+        mensajes = len(self.telegram.mensajes)
+        self.servicio.paso()
+
+        (guardada,) = self.servicio.estado["preguntas"].values()
+        self.assertEqual(guardada["tipo"], "metal_tracker")
+        self.assertEqual(len(self.telegram.mensajes), mensajes)  # no se manda dos veces
+        self.assertEqual(len(self.lanzador.lanzados("buscar")), 1)  # y sigue frenando la cola
+
+        self.telegram.apretar(pregunta, self.DESCARGAR)
+        self.servicio.paso()
+        self.assertEqual(self.lanzador.lanzados("descargar_metal_tracker"), [["descargar_metal_tracker", f"--id={self.ID}"]])
+
+    def test_una_pregunta_sin_enviar_sale_al_reiniciar_con_los_dos_botones(self):
+        # Defecto: el estreno que no llegó a Telegram (sin red) no se manda tras el reinicio.
+        self.telegram.falla = None
+        with mock.patch.object(self.telegram, "mandar", side_effect=sp.ErrorTelegram("sin red")):
+            self.album_en_cola("Otra - Cola")
+            self.servicio.paso()
+            self.lanzador.terminar("buscar", self.oferta())
+            self.servicio.revisar_tareas()
+        self.servicio = self.nuevo_servicio()
+
+        self.assertEqual(self.etiquetas(self.ultima_pregunta()), [self.DESCARGAR, self.SALTAR])
+
+    def test_crear_lista_no_toca_la_pregunta_del_estreno(self):
+        # Defecto: /crear_lista rearma las preguntas abiertas con su carpeta; sin carpeta, tira el servicio.
+        pregunta = self.preguntar_metal_tracker()
+        escribir_en(self.telegram, "/crear_lista")
+        self.servicio.paso()
+
+        (guardada,) = self.servicio.estado["preguntas"].values()
+        self.assertEqual(guardada["tipo"], "metal_tracker")
+        self.assertEqual(self.etiquetas(self.ultima_pregunta()), [self.DESCARGAR, self.SALTAR])
+        self.assertEqual(self.ultima_pregunta()["texto"], pregunta["texto"])
+
+    def test_un_reinicio_a_mitad_de_la_descarga_avisa_y_no_la_relanza(self):
+        # Defecto: tras el reinicio el servicio olvida en silencio la descarga que el usuario aprobó
+        # (o la relanza y duplica el torrent en qBittorrent).
+        self.descargar()
+        self.servicio = self.nuevo_servicio()
+
+        self.assertIn(self.ALBUM, self.telegram.mensajes[-1]["texto"])
+        self.assertIn("reinici", self.telegram.mensajes[-1]["texto"])
+        self.assertEqual(len(self.lanzador.lanzados("descargar_metal_tracker")), 1)
+        self.assertIsNone(self.servicio.estado["descargando_metal_tracker"])
+
+    def test_una_oferta_de_la_cola_sigue_igual_junto_a_la_de_metal_tracker(self):
+        # Defecto: tocar tras_buscar para el estreno cambia la pregunta de un álbum de la cola.
+        _, pregunta = self.preguntar_antes_de_renderizar("Banda - Cola")
+
+        self.assertEqual(
+            self.etiquetas(pregunta), ["✅ Renderizar y subir", "🔞 Censurar", "🗑 Eliminar (ya está publicado)"]
+        )
+        self.telegram.apretar(pregunta, "✅ Renderizar y subir")
+        self.servicio.paso()
+        self.assertEqual(self.lanzador.lanzados("renderizar"), [["renderizar", "--carpeta", "Banda - Cola"]])
+        self.assertEqual(self.servicio.estado["aceptados"], ["Banda - Cola"])
+
+    def test_la_descarga_larga_no_se_corta_solo_se_avisa_pasadas_las_horas_del_paso(self):
+        # Defecto: el límite de 30 min de los pasos comunes avisa «lleva demasiado» a media descarga
+        # que puede durar horas (qBittorrent espera hasta 6 h).
+        self.assertGreaterEqual(sp.limite_del_paso("descargar_metal_tracker"), 6 * 3600)
+        self.assertNotIn("descargar_metal_tracker", sp.PASOS_CORTABLES)
+
+
 if __name__ == "__main__":
     unittest.main()

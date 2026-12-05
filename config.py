@@ -125,6 +125,17 @@ PROJECT_ROOT = Path(__file__).parent
 # Descargas en metal-tracker de cada banda de la cola (`python -m senales metal-tracker bandas`).
 # `buscar` las usa para alternar: un álbum de la banda más bajada, otro en el orden de siempre.
 RUTA_POPULARIDAD_BANDAS = PROJECT_ROOT / "data" / "senales" / "popularidad_bandas.json"
+
+# Estrenos de metal-tracker que el servicio ofrece en su tercer turno y descarga con el botón
+# «⬇️ Descargar» (2026-12-04: «quiero empezar ya a descargar en metal traker»). Los ids ya
+# ofrecidos, saltados o descargados quedan anotados para no volver a ofrecerlos.
+METAL_TRACKER_OFRECIDOS = PROJECT_ROOT / "data" / "agente" / "metal_tracker_ofrecidos.json"
+# El qBittorrent del usuario (contenedor `qbittorrent` de servarr): su Web API responde sin
+# login desde esta máquina. Ve `/mnt/Entretenimiento` como `/data`.
+QBITTORRENT_URL = "http://localhost:8090"
+QBITTORRENT_CATEGORIA = "metal-tracker"
+QBITTORRENT_RUTA_HOST = Path("/mnt/Entretenimiento")
+QBITTORRENT_RUTA_CONTENEDOR = "/data"
 INTRO_VIDEO = PROJECT_ROOT / "content" / "0000000000000000.mp4"
 PLAYWRIGHT_PROFILE_DIR = PROJECT_ROOT / ".playwright_profile"
 PLAYWRIGHT_SELECTORS_DIR = PROJECT_ROOT / "selectores"
