@@ -206,12 +206,18 @@ albums still come from DeathGrind as always; metal-tracker only ranks the queue 
   - Descargar runs `descargar_metal_tracker --id N`, which:
     1. loads `.env` like `subir`;
     2. reads the release page;
-    3. logs in with `METAL_TRACKER_USUARIO` and `METAL_TRACKER_CLAVE`;
+    3. logs in with `METAL_TRACKER_USUARIO` and `METAL_TRACKER_CLAVE`, and fetches the .torrent. If the site
+       answers with an HTML page that is not the login page, what the page says goes to the step log and
+       the .torrent is asked once more after a minute (`ESPERA_REINTENTO_TORRENT_S`). Added on 2026-12-05:
+       the site sent such a page once, and 15 minutes later the same request brought the .torrent;
     4. hands the .torrent to the user's qBittorrent (servarr container, Web API at `QBITTORRENT_URL`, category
        `metal-tracker`, `/mnt/Entretenimiento` seen as `/data`). The ratio and seeding-time limits are 0 with
        action Stop: sharing stops when the download completes (the tracker's rules ask for no ratio);
     5. when it completes, removes the torrent (keeping the files) and moves `metal-tracker/Banda - Álbum (año)`
-       to the first render source, because `renderizar` only takes albums from `DIRS_ORIGEN_RENDER`;
+       to the first render source, because `renderizar` only takes albums from `DIRS_ORIGEN_RENDER`. The
+       files come out of every folder that is alone in the one above it: metal-tracker packs its torrents
+       as `Banda (País)/Año - Álbum/`, and the render only looks for audio at the top of the album
+       folder (fixed on 2026-12-05, on the first download that completed);
     6. then the album renders and uploads like an approved queue album. In list mode it joins the list
        instead, like ➕, and renders with ▶️. The question and the download notice say so. The mode that
        counts is the one when the download ends, as for an accepted censorship. Added on 2026-12-05,

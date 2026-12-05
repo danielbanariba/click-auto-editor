@@ -104,7 +104,8 @@ def sitio_falso(login="ok", descarga=(200, TORRENT, {})):
         if request.url == f"{HOST}/":
             return 200, PAGINA_INICIO
         if "/torrents/download/id/" in request.url:
-            return descarga
+            # Una lista se sirve en orden, una respuesta por pedido.
+            return descarga.pop(0) if isinstance(descarga, list) else descarga
         return 404, "no existe"
 
     return http_falso(responder)
@@ -240,6 +241,53 @@ def test_respuesta_que_no_es_torrent_es_torrent_invalido(cuerpo):
     with pytest.raises(tr.ErrorDescarga) as exc:
         sesion.bajar_torrent(370492)
     assert exc.value.motivo == "torrent_invalido"
+
+
+PAGINA_PASAJERA = ("<html><head><title>Aviso</title><script>var x = 1;</script></head>"
+                   "<body><p>Servidor ocupado: probá de nuevo en un minuto</p></body></html>")
+HTML = {"Content-Type": "text/html"}
+
+
+def descargas_pedidas(adaptador):
+    return [p for p in adaptador.peticiones if "/torrents/download/id/" in p.url]
+
+
+def test_una_pagina_html_pasajera_se_vuelve_a_pedir_una_vez(capsys):
+    # Defecto que atrapa (2026-12-05): una página HTML pasajera del sitio en lugar del .torrent hacía fallar la
+    # descarga aprobada, y el estreno no se volvía a ofrecer; 15 minutos después el mismo pedido traía el torrent.
+    esperas = []
+    http, adaptador = sitio_falso(descarga=[(200, PAGINA_PASAJERA, HTML), (200, TORRENT, {})])
+    sesion = tr.SesionMetalTracker(USUARIO, CLAVE, sesion=http, dormir=esperas.append)
+    sesion.iniciar()
+
+    assert sesion.bajar_torrent(370492) == TORRENT
+
+    assert len(descargas_pedidas(adaptador)) == 2
+    assert tr.ESPERA_REINTENTO_TORRENT_S in esperas
+    # Lo que decía la página queda en el log del paso, sin el código de la página.
+    salida = capsys.readouterr().out
+    assert "Servidor ocupado: probá de nuevo en un minuto" in salida
+    assert "var x" not in salida
+
+
+def test_si_la_pagina_html_vuelve_a_salir_no_insiste_mas():
+    # Defecto que atrapa: insistir sin fin contra un sitio que pide no hacerlo.
+    sesion, adaptador = sesion_mt(descarga=(200, PAGINA_PASAJERA, HTML))
+    sesion.iniciar()
+    with pytest.raises(tr.ErrorDescarga) as exc:
+        sesion.bajar_torrent(370492)
+    assert exc.value.motivo == "torrent_invalido"
+    assert len(descargas_pedidas(adaptador)) == 2
+
+
+def test_la_pagina_de_login_no_se_reintenta():
+    # Defecto que atrapa: esperar un minuto y volver a pedir con una sesión que ya no sirve.
+    sesion, adaptador = sesion_mt(descarga=(200, PAGINA_LOGIN, HTML))
+    sesion.iniciar()
+    with pytest.raises(tr.ErrorDescarga) as exc:
+        sesion.bajar_torrent(370492)
+    assert exc.value.motivo == "login_fallido"
+    assert len(descargas_pedidas(adaptador)) == 1
 
 
 @pytest.mark.parametrize("estado, motivo", [(404, "torrent_invalido"), (403, "login_fallido"),
@@ -477,6 +525,9 @@ NOMBRE = "Eleine - The Water Taste Of Blood (2025)"
 CONTENIDO_CARPETA = {"Eleine - The Water Taste Of Blood [320]/01 - Intro.mp3": b"a",
                      "Eleine - The Water Taste Of Blood [320]/02 - Tema.mp3": b"bb"}
 CONTENIDO_SUELTO = {"01 - Intro.mp3": b"a", "02 - Tema.mp3": b"bb"}
+# Como arma metal-tracker sus torrents: «Banda (País)/Año - Álbum/temas».
+CONTENIDO_BANDA_Y_DISCO = {"Eleine (Sweden)/2025 - The Water Taste Of Blood/01 - Intro.mp3": b"a",
+                           "Eleine (Sweden)/2025 - The Water Taste Of Blood/02 - Tema.mp3": b"bb"}
 GUION_NORMAL = [(0.3, "downloading", 5), (0.7, "downloading", 5), (1.0, "stalledUP", 0)]
 
 
@@ -588,11 +639,14 @@ def test_sin_credenciales_no_toca_ni_metal_tracker_ni_qbittorrent(monkeypatch, r
     assert qbit.llamadas == []
 
 
-@pytest.mark.parametrize("contenido", [CONTENIDO_CARPETA, CONTENIDO_SUELTO], ids=["carpeta_unica", "archivos_sueltos"])
+@pytest.mark.parametrize("contenido", [CONTENIDO_CARPETA, CONTENIDO_SUELTO, CONTENIDO_BANDA_Y_DISCO],
+                         ids=["carpeta_unica", "archivos_sueltos", "banda_y_disco"])
 def test_descarga_completa_mueve_a_banda_album_anio_y_quita_el_torrent(raiz_temporal, capsys, contenido):
     # Defecto que atrapa: dejar el contenido en la carpeta temporal o con el nombre del torrent (el resto del
     # pipeline busca «Banda - Album (Año)»), mover los archivos antes de quitar el torrent, dejar la carpeta
-    # de trabajo, o imprimir la clave. Va por la guarda y el login reales con HTTP falso.
+    # de trabajo, o imprimir la clave. Va por la guarda y el login reales con HTTP falso. Con «banda_y_disco»
+    # (2026-12-05): los temas quedaban en una subcarpeta «Año - Álbum» y el render, que solo mira el primer
+    # nivel, no encontraba audio.
     http, _ = sitio_falso()
     sesion = tr.SesionMetalTracker(USUARIO, CLAVE, sesion=http, dormir=lambda s: None)
     qbit = QbitEnMemoria(contenido=contenido)
@@ -908,6 +962,18 @@ def test_abandono_sin_haber_visto_el_torrent_devuelve_el_fallo(raiz_temporal):
 
 
 # --- correcciones de la revisión: lo que se conserva cuando `quitar` falla ---------------------------------------
+
+
+def test_una_carpeta_con_algo_mas_al_lado_no_se_desarma(raiz_temporal):
+    # Defecto que atrapa: bajar a la primera subcarpeta aunque tenga otras cosas al lado y dejar esas cosas
+    # en la carpeta de trabajo, que después se borra.
+    http, _ = sitio_falso()
+    sesion = tr.SesionMetalTracker(USUARIO, CLAVE, sesion=http, dormir=lambda s: None)
+    contenido = {"Eleine (Sweden)/2025 - Disco/01 - Intro.mp3": b"a", "Eleine (Sweden)/info.nfo": b"n"}
+    resultado = correr(raiz_temporal, QbitEnMemoria(contenido=contenido), sesion)
+    destino = raiz_temporal / NOMBRE
+    assert resultado["ok"], resultado
+    assert sorted(p.name for p in destino.iterdir()) == ["2025 - Disco", "info.nfo"]
 
 
 def test_abandono_conserva_la_carpeta_si_no_se_pudo_quitar_el_torrent(raiz_temporal):
