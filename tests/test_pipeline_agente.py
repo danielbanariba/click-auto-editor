@@ -1661,6 +1661,92 @@ class TestCensura(unittest.TestCase):
         for punto in ((200, 59), (200, 140), (99, 100), (300, 100)):
             self.assertEqual(candidata.getpixel(punto), self.COLOR, punto)
 
+    def test_un_cadaver_casi_entero_dentro_del_logo_no_tapa_las_letras(self):
+        # Defecto (2026-12-05, Detrimento): «Aqui esta censurando el logo». El modelo tomó el logo
+        # puntiagudo por «restos desmembrados» y la caja, idéntica a la zona del logo, lo tapó entero.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        # Los restos en (100, 60)-(300, 140), dentro del logo (90, 50)-(310, 150). El cadáver en
+        # (280, 20)-(360, 60) solo roza el logo: su recorte (240, 0)-(400, 80) cabe entero, así que
+        # ESA_MISMA lo confirma tal cual.
+        gore = respuesta_con(("severed body parts", (250, 300, 750, 700)), ("corpse", (700, 100, 900, 300)))
+        logo = respuesta_con(("band logo", (225, 250, 775, 750)))
+
+        resultado = self.censurar(
+            carpeta, 1, gore=[gore], texto=[logo], confirmar={"cadaver": [self.ESA_MISMA, self.ESA_MISMA]},
+        )
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual((resultado["encontradas"], resultado["zonas"]), (["cadáver"], 1))
+        candidata = self.candidata(carpeta.name)
+        self.assertEqual(candidata.getpixel((200, 100)), self.COLOR)
+        # El cadáver que solo roza el logo se tapa, menos la esquina que pisa el logo.
+        self.assertEqual(candidata.getpixel((320, 40)), (0, 0, 0))
+        self.assertEqual(candidata.getpixel((300, 55)), self.COLOR)
+
+    def test_si_todas_las_cajas_son_el_logo_no_queda_candidata_ni_se_anuncia_nada(self):
+        # Lo de Detrimento sin nada más: lo único confirmado era el logo. La pregunta dice que no hay
+        # nada que tapar y Aceptar deja la portada como está.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        logo = respuesta_con(("band logo", (225, 250, 775, 750)))  # (90, 50)-(310, 150)
+
+        resultado = self.censurar(carpeta, 1, gore=[self.CADAVER], texto=[logo], confirmar={"cadaver": [self.ESA_MISMA]})
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual((resultado["encontradas"], resultado["zonas"], resultado["censurada"]), ([], 0, None))
+        self.assertFalse((self.datos / pa.slug(carpeta.name) / "candidata.png").exists())
+
+    def test_una_zona_de_letras_de_mas_de_media_portada_no_destapa_el_cadaver(self):
+        # Defecto (revisión del 2026-12-05): si el modelo marca casi toda la portada como letras, el
+        # cadáver caía «dentro del logo» y quedaba a la vista sin que la pregunta lo nombrara.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        todo = respuesta_con(("band logo", (0, 0, 1000, 1000)))
+
+        resultado = self.censurar(carpeta, 1, gore=[self.CADAVER], texto=[todo], confirmar={"cadaver": [self.ESA_MISMA]})
+
+        self.assertEqual(resultado["encontradas"], ["cadáver"])
+        self.assertEqual(self.candidata(carpeta.name).getpixel((200, 100)), (0, 0, 0))
+
+    def test_un_cadaver_con_el_titulo_encima_se_tapa_alrededor_de_las_letras(self):
+        # Defecto (2026-12-05, Blastocystia - Murder Circus: «Mejoralo»): el cadáver de toda la
+        # mitad de abajo tapaba también el título escrito encima.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        titulo = respuesta_con(("the album title", (375, 450, 625, 550)))  # (150, 90)-(250, 110)
+
+        resultado = self.censurar(
+            carpeta, 1, gore=[self.CADAVER], texto=[titulo], confirmar={"cadaver": [self.ESA_MISMA]},
+        )
+
+        self.assertEqual((resultado["encontradas"], resultado["zonas"]), (["cadáver"], 1))
+        candidata = self.candidata(carpeta.name)
+        self.assertEqual(candidata.getpixel((200, 100)), self.COLOR)
+        for punto in ((120, 70), (280, 130), (200, 80), (200, 120)):
+            self.assertEqual(candidata.getpixel(punto), (0, 0, 0), punto)
+
+    def test_el_texto_anotado_con_la_pregunta_vieja_no_se_lee_y_se_vuelve_a_preguntar(self):
+        # Defecto: la pregunta de antes del 2026-12-05 no veía los logos estilizados, y su respuesta
+        # quedaba guardada para siempre: esos álbumes nunca hacían la pregunta nueva.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        vieja = self.datos / pa.slug(carpeta.name) / "texto.json"
+        vieja.write_text(json.dumps([[0, 0, 400, 200]]), encoding="utf-8")  # toda la portada era letra
+
+        resultado = self.censurar(carpeta, 1, gore=[self.CADAVER], texto=["[]"], confirmar={"cadaver": [self.ESA_MISMA]})
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(self.candidata(carpeta.name).getpixel((200, 100)), (0, 0, 0))
+        letras = self.datos / pa.slug(carpeta.name) / "letras.json"
+        self.assertEqual(json.loads(letras.read_text(encoding="utf-8")), [])
+
+    def test_una_caja_sexual_dentro_del_titulo_se_tapa_igual(self):
+        # Lo que se mantiene: un genital que el modelo marcó se tapa aunque caiga entero dentro de las
+        # letras. Un pezón que se escapa cuesta un strike; una caja de más sobre una letra, no.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        titulo = respuesta_con(("the album title", (125, 200, 625, 1000)))  # (50, 40)-(250, 200)
+
+        resultado = self.censurar(carpeta, 1, self.PENE, texto=[titulo], confirmar=self.CONFIRMA)
+
+        self.assertEqual(resultado["encontradas"], ["pene"])
+        self.assertEqual(self.candidata(carpeta.name).getpixel((150, 120)), (0, 0, 0))
+
     def test_un_cadaver_en_arte_no_se_pinta_y_ni_siquiera_se_pregunta(self):
         # Defecto (2026-12-04): «En pinturas y dibujos nunca se tapa el cuerpo entero»; el cuerpo
         # pintado de media portada salía todo negro.

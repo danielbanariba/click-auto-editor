@@ -1494,12 +1494,13 @@ def cajas_de_censura(album, hasta):
 def texto_de_censura(album, imagen, cliente, plazo=None):
     """Dónde están el logo, el título y las demás letras de la portada: [(x1, y1, x2, y2)] en píxeles.
 
-    Se le pregunta al modelo una vez por álbum y queda en `texto.json`; con `plazo`, la pregunta sale
+    Se le pregunta al modelo una vez por álbum y queda en `letras.json`; con `plazo`, la pregunta sale
     del presupuesto de tiempo del análisis. Si la respuesta no se puede leer o la pregunta falla,
     no hay texto que respetar en este intento, nada se anota y el próximo vuelve a preguntar: la
-    censura no se cae por esto.
+    censura no se cae por esto. El `texto.json` de antes del 2026-12-05 no se lee: salió de una
+    pregunta que no veía los logos estilizados, y el próximo intento pregunta otra vez.
     """
-    archivo = datos_de_censura(album) / "texto.json"
+    archivo = datos_de_censura(album) / "letras.json"
     try:
         return [tuple(caja) for caja in json.loads(archivo.read_text(encoding="utf-8"))]
     except (OSError, ValueError, TypeError):
@@ -1575,7 +1576,8 @@ def censurar(carpeta, intento, cliente=None):
     tapan ni se anuncian. El cadáver se tapa entero y sin margen solo en una foto; en arte, nunca el
     cuerpo entero. Suma las cajas confirmadas de los intentos anteriores (`confirmadas_N.json`): la
     censura solo crece. El margen de las demás cajas no tapa las letras (el logo, el título): se
-    preguntan una vez por álbum, solo si hay algo que tapar. Solo lee la portada y escribe en
+    preguntan una vez por álbum, solo si hay algo que tapar. Un cadáver o unas vísceras tampoco tapan
+    las letras, y si caen casi enteros dentro de ellas son las letras mismas: no se tapan ni se anuncian. Solo lee la portada y escribe en
     `DIR_CENSURA_DATOS`: nada cambia dentro de la carpeta del álbum hasta `aceptar_censura`, y
     repetir un intento (el servicio se reinició a mitad) reemplaza sus cajas. Nunca corre con un
     render ni con la narración de los videos por país en marcha, y al terminar descarga el modelo
@@ -1616,13 +1618,9 @@ def censurar(carpeta, intento, cliente=None):
 
     datos = datos_de_censura(album)
     datos.mkdir(parents=True, exist_ok=True)
-    # Todo lo confirmado se marca; el margen crece solo en lo que no es un cadáver.
-    marcadas = [caja[1:5] for caja in todas]
-    cadaveres = [caja[1:5] for caja in todas if caja[5] == "cadaver"]
-    resto = [caja[1:5] for caja in todas if caja[5] != "cadaver"]
-    zonas = [*censura_portadas.ampliar_cajas(resto, *imagen.size), *cadaveres]
+    texto = censura_portadas.letras_creibles(texto, *imagen.size)
+    pintada, zonas = censura_portadas.tapar(imagen, todas, texto)
     candidata = datos / "candidata.png"
-    pintada = censura_portadas.pintar_cajas(imagen, zonas, texto, marcadas) if zonas else None
     if pintada:
         pintada.save(candidata)
     else:
@@ -1635,6 +1633,8 @@ def censurar(carpeta, intento, cliente=None):
     escribir_json(datos / f"confirmadas_{intento}.json", [list(caja) for caja in nuevas])
     etiquetas = []
     for caja in nuevas:
+        if censura_portadas.son_letras(caja, texto):
+            continue
         legible = censura_portadas.etiqueta_legible(caja[0])
         if legible not in etiquetas:
             etiquetas.append(legible)

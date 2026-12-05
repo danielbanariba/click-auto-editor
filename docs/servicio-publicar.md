@@ -276,11 +276,31 @@ fewer sexual zones on 2026-11-13. The question lists what was found in Spanish (
   count as one zone in the message. A corpse box gets no margin at all.
 - The margin never covers lettering (`buscar_texto`, `texto_de_censura`). When an attempt has
   something to cover, a third question asks once for the whole cover where the band logo, the album
-  title and any other text are, and the answer is kept in `texto.json` for the next attempts. Inside
-  those boxes only the box the model gave (before the margin) is painted, so anything it marked under
-  a letter is still covered. If that answer cannot be read or the call fails, the attempt still
+  title and any other text are, and the answer is kept in `letras.json` for the next attempts. Inside
+  those boxes only a sexual box the model gave (before the margin) is painted, so a genital under a
+  letter is still covered. If that answer cannot be read or the call fails, the attempt still
   covers as before and the next attempt asks again. Added on 2026-12-04. On Chainsaw Dismemberment -
   Exquisite Corpse the corpse box started just below the title, and its margin covered the title.
+- Since 2026-12-05 the question tells the model that metal logos are often stylized, spiky,
+  dripping or hard to read. Without that sentence it missed the logo on 3 of 8 real covers
+  (Blastocystia - Murder Circus, Implied - Life To Die, Filleted Whore); with it, it found the logo on
+  all 8. The `texto.json` written by the old question is not read, so those albums ask again.
+- Corpse and viscera boxes never cover lettering (`tapar`): the text boxes are cut out of them.
+  Added on 2026-12-05, after "Mejoralo" on Blastocystia - Murder Circus: the corpse box over the
+  lower half covered the title and the advisory label.
+- A corpse or viscera box with at least 90 % of its area inside one of those text boxes
+  (`son_letras`, `FRACCION_EN_LAS_LETRAS`) is the lettering itself: it is neither painted nor named
+  in the question, so no thin black strip is left beside the letters. It stays in
+  `confirmadas_N.json` and is left out again on each attempt. Sexual boxes are always painted, even
+  entirely inside the lettering: a nipple left visible costs a strike, an extra box over a letter
+  does not. Added on 2026-12-05, after the user's report "Aqui esta censurando el logo". On
+  Detrimento - EP 2018 the model took the spiky logo for "severed body parts", and the two boxes, 97 %
+  and 100 % inside the logo, covered it entirely. In the other stored analyses no box was even 50 %
+  inside the lettering.
+- A text box larger than half the cover (`TOPE_LETRAS`, `letras_creibles`) is ignored, for the cut
+  and for the 90 % rule alike: with one, a wrong answer would leave every corpse under it visible and
+  unnamed. On 8 real covers the largest one, logo and title together, was 37 %. Added on 2026-12-05,
+  from the review of this change.
 - The candidate and its boxes live in `data/agente/censura/`: nothing changes inside the album
   folder until Aceptar. An analysis stops after 25 min (`PRESUPUESTO_ANALISIS_S`); the photo
   question, every detection, every confirmation and the lettering question count against it.
