@@ -343,16 +343,6 @@ class TestCategoria(unittest.TestCase):
                 self.assertEqual(cp.se_tapa(etiqueta), categoria is not None)
 
 
-class TestIou(unittest.TestCase):
-    def test_mide_cuanto_se_superponen_dos_cajas(self):
-        # Defecto: sin medir el solapamiento, la misma zona vista desde dos pedazos se confirmaba
-        # (y se tapaba) dos veces.
-        self.assertEqual(cp.iou((0, 0, 10, 10), (0, 0, 10, 10)), 1)
-        self.assertEqual(cp.iou((0, 0, 10, 10), (20, 20, 30, 30)), 0)
-        self.assertAlmostEqual(cp.iou((0, 0, 10, 10), (5, 0, 15, 10)), 1 / 3)
-        self.assertEqual(cp.iou((0, 0, 0, 0), (0, 0, 0, 0)), 0)
-
-
 class TestRecorteDe(unittest.TestCase):
     def test_el_recorte_mide_el_doble_de_la_caja_y_al_menos_un_cuarto_del_lado_corto(self):
         # Defecto: un recorte justo sobre la caja no deja ver el contexto (el cuerpo, la boca) y el
@@ -559,6 +549,29 @@ class TestAnalizar(unittest.TestCase):
         self.assertTrue(analisis.foto)
         self.assertEqual(analisis.cajas, [("corpse", 100.0, 100.0, 900.0, 900.0, "cadaver")])
 
+    def test_la_caja_ajustada_que_sobresale_de_la_detectada_tambien_se_tapa(self):
+        # Defecto (revisión del 2026-12-04): una caja ajustada que se solapaba más de la mitad con
+        # la detectada se descartaba aunque sobresaliera, y esa franja del cadáver quedaba sin tapar.
+        # El recorte de (100, 100)-(500, 500) es (0, 0)-(700, 700): 200-800 en él son 140-560.
+        detectada = respuesta_con(("corpse", (100, 100, 500, 500)))
+        ajustada = respuesta_con(("corpse", (200, 200, 800, 800)))
+        ollama = OllamaFalso(gore_entera=[detectada], confirmar={"cadaver": [ajustada]})
+
+        self.assertEqual(
+            self.analizar(ollama).cajas,
+            [("corpse", 100.0, 100.0, 500.0, 500.0, "cadaver"), ("corpse", 140.0, 140.0, 560.0, 560.0, "cadaver")],
+        )
+
+    def test_una_caja_que_sale_del_recorte_de_la_anterior_se_confirma_aparte(self):
+        # Defecto (revisión del 2026-12-04): el cadáver entero, solapado más de la mitad con un
+        # pedazo de él detectado antes, no se confirmaba ni se tapaba. El recorte de la primera caja
+        # llega hasta x = 475 y el cadáver entero sigue hasta 500.
+        dos = respuesta_con(("corpse", (100, 100, 350, 500)), ("corpse", (100, 100, 500, 500)))
+        si = respuesta_con(("corpse", (400, 400, 600, 600)))
+        ollama = OllamaFalso(gore_entera=[dos], confirmar={"cadaver": [si, si]})
+
+        self.assertIn(("corpse", 100.0, 100.0, 500.0, 500.0, "cadaver"), self.analizar(ollama).cajas)
+
     def test_un_cadaver_en_arte_se_descarta_sin_preguntar(self):
         # Defecto (2026-12-04): en una pintura o un dibujo se tapaba el cuerpo entero («En pinturas y
         # dibujos nunca se tapa el cuerpo entero»); además, preguntar por él gasta una llamada.
@@ -664,13 +677,14 @@ class TestAnalizar(unittest.TestCase):
     def test_una_caja_ajustada_que_ya_esta_tapada_no_se_suma_otra_vez(self):
         # Defecto: dos confirmaciones que devuelven la misma zona la pintaban dos veces y la contaban dos.
         dos = respuesta_con(("penis", (400, 400, 500, 500)), ("penis", (480, 400, 580, 500)))
-        ajustada = respuesta_con(("penis", (0, 0, 1000, 1000)))  # el recorte entero
-        ollama = OllamaFalso(entera=[dos], confirmar={"sexual": [ajustada, ajustada]})
+        entera = respuesta_con(("penis", (0, 0, 1000, 1000)))  # el recorte entero
+        adentro = respuesta_con(("penis", (60, 60, 620, 940)))
+        ollama = OllamaFalso(entera=[dos], confirmar={"sexual": [entera, adentro]})
 
         analisis = self.analizar(ollama)
 
-        # Los recortes son (325, 325)-(575, 575) y (405, 325)-(655, 575): como la caja ajustada es el
-        # recorte entero, las dos se solapan 0.52 y la segunda sobra.
+        # Los recortes son (325, 325)-(575, 575) y (405, 325)-(655, 575). La segunda caja ajustada,
+        # (420, 340)-(560, 560), queda dentro de la primera: ya está tapada.
         self.assertEqual([c[1:5] for c in analisis.cajas], [(325.0, 325.0, 575.0, 575.0)])
 
     def test_el_resultado_dice_cuantos_pedazos_se_miraron_y_cuantos_no_se_leyeron(self):

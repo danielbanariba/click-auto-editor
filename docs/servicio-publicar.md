@@ -299,14 +299,18 @@ pero esta vez que sea mas preciso". Whole-body "corpse" boxes and genitals hallu
   that cannot be read counts as a photo: when in doubt, cover.
 - Each detected box is sorted by its label (`categoria_de`): sexual (penis, testicles, vulva, anus,
   nipple, genitals, and any label it does not recognize), visceras, or cadaver (corpses and severed
-  parts). Blood, wounds and "gore" are never covered. A box that overlaps (IoU > 0.5) an earlier
-  one of the same category is the same zone and is dropped.
+  parts). Blood, wounds and "gore" are never covered. A box that lies inside the confirmation crop
+  of an earlier box of the same category is not confirmed again: that crop already showed its whole
+  zone. A box that sticks out of it is confirmed, however much they overlap.
 - Confirmation (`confirmar_caja`, `PROMPT_CONFIRMAR`): one call per box, on a crop centered on it,
   twice its size per side and at least 25 % of the cover's short side. The model must see the thing
   clearly and gives a tight box in the crop. Sexual: only the tight boxes are covered; none means the
   detection was false. Visceras and cadaver: the model only says yes or no, and the covered boxes
   are the detected one plus the tight ones. An answer that cannot be read keeps the detected box and
-  counts in `sin_confirmar`. A final box that overlaps (IoU > 0.5) one already kept is dropped.
+  counts in `sin_confirmar`. A final box is dropped only when it lies inside one already kept of the
+  same category. A box that sticks out is kept, so no confirmed area is left uncovered. Until
+  2026-12-04 an overlap above half (IoU > 0.5) dropped it, and the review of that day showed a band
+  of a confirmed corpse left visible.
 - Corpses. User's answer: "Real entero, dibujo no (Recomendado)". Its option text: "Un cadáver
   fotografiado (como Chainsaw) se tapa entero, con una caja ajustada y sin margen. En pinturas y
   dibujos nunca se tapa el cuerpo entero, solo genitales, pezones, ano y vísceras abiertas." So a

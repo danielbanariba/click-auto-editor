@@ -149,8 +149,8 @@ NO_SE_TAPA = ("sangre", "heridas", "gore")
 # que no se reconoce: ante la duda, revisarlo.
 VISCERAS = ("vísceras",)
 CADAVER = ("cadáver", "restos desmembrados")
-# Dos cajas de la misma categoría que se solapan más que esto son la misma zona.
-IOU_REPETIDA = 0.5
+# Una caja que se sale de otra por menos de esto (en píxeles) cuenta como dentro de ella.
+TOLERANCIA_DENTRO_PX = 1.0
 
 
 def etiqueta_legible(etiqueta):
@@ -239,13 +239,13 @@ def contar_zonas(cajas):
     return len(unir_cajas(cajas))
 
 
-def iou(a, b):
-    """Qué fracción de la unión de dos cajas es lo que tienen en común, de 0 a 1."""
-    ancho = max(0, min(a[2], b[2]) - max(a[0], b[0]))
-    alto = max(0, min(a[3], b[3]) - max(a[1], b[1]))
-    comun = ancho * alto
-    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - comun
-    return comun / union if union else 0
+def dentro(caja, otra):
+    """Si `caja` queda entera dentro de `otra`: lo que tape `otra` ya la tapa a ella."""
+    t = TOLERANCIA_DENTRO_PX
+    return (
+        caja[0] >= otra[0] - t and caja[1] >= otra[1] - t
+        and caja[2] <= otra[2] + t and caja[3] <= otra[3] + t
+    )
 
 
 def recorte_de(caja, ancho, alto):
@@ -579,19 +579,19 @@ class Analisis(NamedTuple):
     sin_confirmar: int
 
 
-def candidatas_de(cajas, foto):
+def candidatas_de(cajas, foto, ancho, alto):
     """Las cajas detectadas que se confirman: [(etiqueta, categoria, (x1, y1, x2, y2))].
 
     La sangre, las heridas y el gore sin nombre no. El cadáver solo en una foto: en arte nunca se
-    tapa el cuerpo entero. Una caja que se solapa más de la mitad con una anterior de su categoría
-    es la misma zona vista desde otro pedazo.
+    tapa el cuerpo entero. Una caja que queda dentro del recorte de una anterior de su categoría no
+    se confirma aparte: esa confirmación ya miró toda su zona. Una que se sale, sí, aunque se solape.
     """
     candidatas = []
     for etiqueta, *caja in cajas:
         categoria = categoria_de(etiqueta)
         if categoria is None or (categoria == "cadaver" and not foto):
             continue
-        if any(c == categoria and iou(caja, k) > IOU_REPETIDA for _, c, k in candidatas):
+        if any(c == categoria and dentro(caja, recorte_de(k, ancho, alto)) for _, c, k in candidatas):
             continue
         candidatas.append((etiqueta, categoria, tuple(caja)))
     return candidatas
@@ -603,14 +603,14 @@ def analizar(imagen, intento, cliente, reloj=time.monotonic, presupuesto_s=PRESU
     Lo sexual se tapa con las cajas ajustadas del recorte (ninguna: la caja era falsa). Las vísceras
     y el cadáver, con la caja detectada más las ajustadas, si el recorte las confirma. Si la
     confirmación no se puede leer, queda la caja detectada y se cuenta en `sin_confirmar`. Una caja
-    final que se solapa más de la mitad con otra ya aceptada se descarta. Todas las preguntas salen
-    del mismo presupuesto de tiempo.
+    final que queda dentro de otra ya aceptada de su categoría se descarta; una que se sale, no.
+    Todas las preguntas salen del mismo presupuesto de tiempo.
     """
     plazo = plazo if plazo is not None else Plazo(reloj, presupuesto_s)
     foto = es_foto(imagen, cliente, plazo)
     busqueda = buscar_cajas(imagen, intento, cliente, plazo=plazo)
     finales, sin_confirmar = [], 0
-    for etiqueta, categoria, caja in candidatas_de(busqueda.cajas, foto):
+    for etiqueta, categoria, caja in candidatas_de(busqueda.cajas, foto, *imagen.size):
         ajustadas = confirmar_caja(imagen, cliente, categoria, caja, plazo)
         if ajustadas is None:
             sin_confirmar += 1
@@ -619,7 +619,7 @@ def analizar(imagen, intento, cliente, reloj=time.monotonic, presupuesto_s=PRESU
             # Vísceras y cadáver: la confirmación solo dice sí o no; se tapa lo detectado y lo ajustado.
             ajustadas = [caja, *ajustadas] if ajustadas else []
         for ajustada in ajustadas:
-            if not any(iou(ajustada, previa[1:5]) > IOU_REPETIDA for previa in finales):
+            if not any(previa[5] == categoria and dentro(ajustada, previa[1:5]) for previa in finales):
                 finales.append((etiqueta, *ajustada, categoria))
     return Analisis(finales, foto, busqueda.pedazos, busqueda.sin_leer, sin_confirmar)
 

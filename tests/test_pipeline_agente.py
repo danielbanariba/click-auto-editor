@@ -1766,7 +1766,8 @@ class TestCensura(unittest.TestCase):
         # censure esto» (el torso desnudo y abierto). Lo desnudo y las vísceras se siguen tapando.
         carpeta = self.en_censura("Banda - Disco (2020)")
         # Pezón: caja (40, 20)-(60, 40), con recorte (25, 5)-(75, 55): ahí es (300, 300)-(700, 700).
-        # Vísceras: caja (280, 120)-(320, 180), con recorte (260, 90)-(340, 200).
+        # Vísceras: caja (280, 120)-(320, 180), con recorte (260, 90)-(340, 200), cortado por el borde
+        # de abajo. La caja ajustada (300, 300)-(700, 700) es ahí (284, 123)-(316, 167), dentro de la detectada.
         ollama = OllamaFalso(
             entera=[respuesta_con(("female nipple", (100, 100, 150, 200)))],
             gore_entera=[respuesta_con(
@@ -1775,7 +1776,7 @@ class TestCensura(unittest.TestCase):
             )],
             confirmar={
                 "sexual": [respuesta_con(("female nipple", (300, 300, 700, 700)))],
-                "visceras": [self.ESA_MISMA],
+                "visceras": [respuesta_con(("exposed organs or entrails", (300, 300, 700, 700)))],
             },
         ).parchar(self)
 
