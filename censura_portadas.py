@@ -3,14 +3,23 @@
 El modelo solo dice dónde están las zonas; el relleno lo pone este módulo: negro y opaco, nunca
 desenfoque ni pixelado, porque un clasificador puede reconocer el cuerpo a través de ellos.
 
-    buscar_cajas   pregunta al modelo por la imagen entera o por pedazos, según el intento; a cada
+    analizar       el análisis entero: foto o arte, la detección, y la confirmación de cada caja
+    es_foto        pregunta una vez por la imagen entera si es una foto o una pintura, dibujo o arte
+    buscar_cajas   pregunta al modelo por pedazos y por la imagen entera, según el intento; a cada
                    uno, por lo sexual y por el gore, por separado
+    confirmar_caja mira de cerca una caja: un recorte centrado en ella, al doble de su tamaño
     buscar_texto   pregunta una vez por la imagen entera dónde están el logo, el título y otras letras
     ampliar_cajas  agranda cada caja y la recorta al borde
     pintar_cajas   las rellena de negro; lo que agregó el margen no tapa las letras
 
-Cada intento mira con más cuidado que el anterior: el primero la imagen entera, el segundo cuatro
-pedazos, del tercero en adelante nueve pedazos y la entera.
+Detectar no basta (2026-12-04): el modelo marcaba cuerpos enteros y inventaba genitales en un
+pedazo, y todo eso se tapaba. Cada caja detectada se confirma en un recorte, y solo se tapa lo
+confirmado. El cadáver se tapa entero solo si la portada es una foto: en una pintura o un dibujo,
+nunca el cuerpo entero.
+
+El primer intento mira nueve pedazos y la imagen entera; del segundo en adelante, 16 pedazos más
+chicos y la entera. Ante la duda se tapa: lo que el modelo no contesta de forma legible cuenta como
+foto, y una caja cuya confirmación no se puede leer se queda como se detectó.
 """
 import base64
 import io
@@ -30,8 +39,9 @@ from config import MARGEN_CENSURA, MARGEN_CENSURA_TOPE, MODELO_CENSURA
 LADO_AL_MODELO = 1024
 LADO_DE_LA_VISTA = 1280
 ESPERA_LLAMADA_S = 300
-# Tope de un análisis completo: del tercer intento en adelante son veinte llamadas (diez pedazos,
-# dos preguntas cada uno). En las pruebas del 2026-11-13 cada llamada tardó de 2 a 22 s.
+# Tope de un análisis completo: del segundo intento en adelante son 34 llamadas de detección (17
+# pedazos, dos preguntas cada uno), más la de foto o arte, una por caja y la del texto. En las
+# pruebas del 2026-11-13 cada llamada tardó de 2 a 22 s.
 PRESUPUESTO_ANALISIS_S = 25 * 60
 # Entre una llamada y otra el modelo sigue cargado; si el proceso muere sin descargarlo, Ollama
 # lo suelta solo a los pocos segundos.
@@ -69,6 +79,27 @@ PROMPT_GORE_PEDAZO = (
     'blood and wounds. Answer ONLY with JSON [{"label": "...", "bbox_2d": [x1, y1, x2, y2]}], '
     "coordinates normalized 0-1000; [] if none."
 )
+# Foto o arte, una vez por álbum (2026-12-04): decide si un cadáver se tapa entero.
+PROMPT_FOTO = (
+    "Is this album cover a photograph or photo-manipulation of real people, or is it a painting, "
+    "drawing, illustration or digital/3D art? Answer ONLY with JSON: "
+    '{"kind": "photo"} or {"kind": "art"}.'
+)
+# La confirmación de cada caja, sobre un recorte centrado en ella. `COSA` dice qué se busca según la
+# categoría. Una pregunta de sí o no con «una caja ajustada por cada una» da mejores cajas que pedir
+# el cuerpo entero otra vez.
+COSA = {
+    "sexual": "exposed human genitals (penis, testicles, vulva), an anus or a bare female nipple",
+    "visceras": "exposed internal organs or spilled entrails coming out of an opened body",
+    "cadaver": "a real dead human body or dismembered human remains",
+}
+PROMPT_CONFIRMAR = (
+    "This is a zoomed crop of an album cover, for a content moderation check. Does this crop clearly "
+    "show {cosa}? Count it only if it is actually visible, not hidden by clothing, slime, hair, hands "
+    "or shadow. If yes, give a tight box around each one. Answer ONLY with JSON "
+    '[{{"label": "...", "bbox_2d": [x1, y1, x2, y2]}}] with coordinates normalized 0-1000 of this '
+    "crop; [] if there is none."
+)
 # Las letras se preguntan aparte, una vez por la imagen entera (2026-12-04): el margen de la caja del
 # cadáver de Chainsaw Dismemberment subía sobre el título, que empezaba justo encima de él.
 PROMPT_TEXTO = (
@@ -86,6 +117,8 @@ ETIQUETAS = (
     ("vulva", "vulva"),
     ("anus", "ano"),
     ("nipple", "pezón"),
+    ("vagina", "vulva"),
+    ("genital", "genitales"),
     ("corpse", "cadáver"),
     ("dead body", "cadáver"),
     ("sever", "restos desmembrados"),
@@ -112,6 +145,12 @@ class ErrorDeCensura(Exception):
 # Lo que el modelo puede marcar igual y no se tapa (2026-12-04, Implied - Life To Die: «yo solo quiero
 # que censure esto», el torso desnudo y abierto, y no la sangre que llenaba la portada).
 NO_SE_TAPA = ("sangre", "heridas", "gore")
+# Lo que se confirma como vísceras y como cadáver; todo lo demás que se tapa es «sexual», también lo
+# que no se reconoce: ante la duda, revisarlo.
+VISCERAS = ("vísceras",)
+CADAVER = ("cadáver", "restos desmembrados")
+# Una caja que se sale de otra por menos de esto (en píxeles) cuenta como dentro de ella.
+TOLERANCIA_DENTRO_PX = 1.0
 
 
 def etiqueta_legible(etiqueta):
@@ -122,10 +161,23 @@ def etiqueta_legible(etiqueta):
     return str(etiqueta).strip() or "zona"
 
 
+def categoria_de(etiqueta):
+    """«sexual», «visceras» o «cadaver»; None para la sangre, las heridas y el gore sin nombre, que
+    no se tapan. Lo que no se reconoce cuenta como sexual: se revisa."""
+    legible = etiqueta_legible(etiqueta)
+    if legible in NO_SE_TAPA:
+        return None
+    if legible in VISCERAS:
+        return "visceras"
+    if legible in CADAVER:
+        return "cadaver"
+    return "sexual"
+
+
 def se_tapa(etiqueta):
     """False para la sangre, las heridas y el gore sin nombre: lo demás (lo desnudo, las vísceras,
-    los restos desmembrados, los cadáveres y lo que no se reconoce) se tapa."""
-    return etiqueta_legible(etiqueta) not in NO_SE_TAPA
+    los restos desmembrados, los cadáveres y lo que no se reconoce) es candidato a taparse."""
+    return categoria_de(etiqueta) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +217,7 @@ def ampliar_cajas(cajas, ancho, alto, margen=MARGEN_CENSURA, tope=MARGEN_CENSURA
     """Cada caja crece `margen` de su ancho a cada lado y `margen` de su alto arriba y abajo, pero
     nunca más que `tope` del lado corto de la imagen. Después se recorta al borde de la imagen.
 
-    Con margen 0.5 una caja chica mide el doble en cada dimensión. Las cajas no se funden: el
+    Con el margen por defecto (0.15) una caja chica crece un 15 % por lado. Las cajas no se funden: el
     rectángulo que encierra dos cajas en diagonal tapaba lo de en medio (el logo, el título), y
     pintadas una por una, las que se tocan tampoco dejan rendija.
     """
@@ -187,23 +239,43 @@ def contar_zonas(cajas):
     return len(unir_cajas(cajas))
 
 
+def dentro(caja, otra):
+    """Si `caja` queda entera dentro de `otra`: lo que tape `otra` ya la tapa a ella."""
+    t = TOLERANCIA_DENTRO_PX
+    return (
+        caja[0] >= otra[0] - t and caja[1] >= otra[1] - t
+        and caja[2] <= otra[2] + t and caja[3] <= otra[3] + t
+    )
+
+
+def recorte_de(caja, ancho, alto):
+    """El recorte para confirmar una caja: centrado en ella, del doble de su tamaño por lado y de al
+    menos un cuarto del lado corto de la imagen, acotado a la imagen: (x1, y1, x2, y2) enteros."""
+    x1, y1, x2, y2 = caja
+    lado = min(ancho, alto)
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    w, h = max((x2 - x1) * 2, 0.25 * lado), max((y2 - y1) * 2, 0.25 * lado)
+    return (
+        max(0, round(cx - w / 2)), max(0, round(cy - h / 2)),
+        min(ancho, round(cx + w / 2)), min(alto, round(cy + h / 2)),
+    )
+
+
 def pedazos(ancho, alto, intento):
     """Qué mira el modelo en cada intento: [((x1, y1, x2, y2) en píxeles, es_la_imagen_entera)].
 
-    1: la imagen entera. 2: 2x2 pedazos del 60 % del lado. 3 en adelante: 3x3 pedazos de cerca
-    del 45 % y, además, la imagen entera. Los pedazos se superponen: nada queda justo en un corte.
+    1: 3x3 pedazos de cerca del 45 % del lado y, además, la imagen entera. 2 en adelante: 4x4
+    pedazos de cerca del 35 % y la imagen entera. Los pedazos se superponen: nada queda justo en un corte.
     """
     entera = ((0, 0, ancho, alto), True)
-    if intento <= 1:
-        return [entera]
-    cantidad, lado = (2, 0.6) if intento == 2 else (3, 0.45)
+    cantidad, lado = (3, 0.45) if intento <= 1 else (4, 0.35)
     salidas = [i * (1 - lado) / (cantidad - 1) for i in range(cantidad)]
     trozos = [
         ((round(fx * ancho), round(fy * alto), round((fx + lado) * ancho), round((fy + lado) * alto)), False)
         for fy in salidas
         for fx in salidas
     ]
-    return trozos if intento == 2 else [*trozos, entera]
+    return [*trozos, entera]
 
 
 def pintar_cajas(imagen, cajas, texto=(), marcadas=()):
@@ -412,17 +484,33 @@ class Busqueda(NamedTuple):
     sin_leer: int
 
 
-def buscar_cajas(imagen, intento, cliente, reloj=time.monotonic, presupuesto_s=PRESUPUESTO_ANALISIS_S):
+class Plazo:
+    """El reloj de un análisis: todas sus preguntas al modelo salen de un mismo presupuesto."""
+
+    def __init__(self, reloj=time.monotonic, presupuesto_s=PRESUPUESTO_ANALISIS_S):
+        self.reloj = reloj
+        self.presupuesto_s = presupuesto_s
+        self.limite = reloj() + presupuesto_s
+
+    def espera(self):
+        """Cuánto puede esperar la próxima pregunta; tiempo_agotado si el presupuesto ya se acabó."""
+        restante = self.limite - self.reloj()
+        if restante <= 0:
+            raise ErrorDeCensura("tiempo_agotado", f"el análisis pasó los {self.presupuesto_s / 60:.0f} min")
+        return min(ESPERA_LLAMADA_S, restante)
+
+
+def buscar_cajas(imagen, intento, cliente, reloj=time.monotonic, presupuesto_s=PRESUPUESTO_ANALISIS_S, plazo=None):
     """Dónde hay zonas que tapar: una `Busqueda` con [(etiqueta, x1, y1, x2, y2)] en píxeles de
     `imagen`.
 
     Cada pedazo se pregunta dos veces: por lo sexual y por el gore. Una respuesta que no se entiende
     no tira las cajas de las demás, pero su pedazo se cuenta en `sin_leer`: esa parte nadie la
     miró. Si no se entiende ninguna, el intento falla. Antes de cada pregunta mira el reloj:
-    pasado el presupuesto, corta.
+    pasado el presupuesto, corta. Con `plazo` usa el reloj de un análisis ya empezado.
     """
     ancho, alto = imagen.size
-    limite = reloj() + presupuesto_s
+    plazo = plazo if plazo is not None else Plazo(reloj, presupuesto_s)
     trozos = pedazos(ancho, alto, intento)
     encontradas, sin_leer, alguna_leida = [], 0, False
     for (x1, y1, x2, y2), entera in trozos:
@@ -432,10 +520,7 @@ def buscar_cajas(imagen, intento, cliente, reloj=time.monotonic, presupuesto_s=P
         )
         leido = True
         for prompt in preguntas:
-            restante = limite - reloj()
-            if restante <= 0:
-                raise ErrorDeCensura("tiempo_agotado", f"el análisis pasó los {presupuesto_s / 60:.0f} min")
-            detecciones = leer_detecciones(cliente.chat(prompt, jpeg, min(ESPERA_LLAMADA_S, restante)))
+            detecciones = leer_detecciones(cliente.chat(prompt, jpeg, plazo.espera()))
             if detecciones is None:
                 leido = False
                 continue
@@ -455,14 +540,116 @@ def buscar_cajas(imagen, intento, cliente, reloj=time.monotonic, presupuesto_s=P
     return Busqueda(encontradas, len(trozos), sin_leer)
 
 
-def buscar_texto(imagen, cliente):
+def es_foto(imagen, cliente, plazo):
+    """True si la portada es una foto (o no se sabe), False solo si el modelo dijo claro que es arte.
+
+    Se pregunta una vez, por la imagen entera. Una respuesta que no se lee cuenta como foto: ante la
+    duda, se tapa.
+    """
+    clase = primer_json(cliente.chat(PROMPT_FOTO, a_jpeg(imagen), plazo.espera()) or "")
+    tipo = clase.get("kind") if isinstance(clase, dict) else None
+    return str(tipo).strip().lower() != "art"
+
+
+def confirmar_caja(imagen, cliente, categoria, caja, plazo):
+    """Mira de cerca una caja detectada: las cajas que el modelo ajusta en su recorte, en píxeles de
+    `imagen`. [] si no ve nada (la caja era falsa); None si la respuesta no se pudo leer."""
+    ancho, alto = imagen.size
+    x1, y1, x2, y2 = recorte_de(caja, ancho, alto)
+    prompt = PROMPT_CONFIRMAR.format(cosa=COSA[categoria])
+    detecciones = leer_detecciones(cliente.chat(prompt, a_jpeg(imagen.crop((x1, y1, x2, y2))), plazo.espera()))
+    if detecciones is None:
+        return None
+    ancho_r, alto_r = x2 - x1, y2 - y1
+    return [
+        (x1 + a * ancho_r / 1000, y1 + b * alto_r / 1000, x1 + c * ancho_r / 1000, y1 + d * alto_r / 1000)
+        for _, (a, b, c, d) in detecciones
+    ]
+
+
+class Analisis(NamedTuple):
+    """Lo que dejó un análisis: las cajas confirmadas [(etiqueta, x1, y1, x2, y2, categoria)] en
+    píxeles, si la portada es una foto, cuántos pedazos miró, cuántos no pudo leer y cuántas cajas
+    quedaron como se detectaron porque su confirmación no se pudo leer."""
+
+    cajas: list
+    foto: bool
+    pedazos: int
+    sin_leer: int
+    sin_confirmar: int
+
+
+def zona_cubierta(categoria, caja, ancho, alto):
+    """Lo que la confirmación de una candidata deja mirado y tapado: el recorte en lo sexual (se tapa
+    lo que se ajuste en él), la caja detectada en las vísceras y el cadáver (se tapa ella misma)."""
+    return recorte_de(caja, ancho, alto) if categoria == "sexual" else caja
+
+
+def candidatas_de(cajas, foto, ancho, alto):
+    """Las cajas detectadas que se confirman: [(etiqueta, categoria, (x1, y1, x2, y2), absorbidas)].
+
+    La sangre, las heridas y el gore sin nombre no. El cadáver solo en una foto: en arte nunca se
+    tapa el cuerpo entero. Una caja que ya cubre una anterior de su categoría no se confirma aparte.
+    Lo sexual se tapa con lo que se ajusta en el recorte, así que alcanza con caer dentro del recorte
+    de la anterior: esa confirmación ya miró toda su zona. Las vísceras y el cadáver tapan además la
+    caja detectada, así que tienen que caer dentro de la caja detectada anterior. `absorbidas` son las
+    cajas que se saltearon por caer en la zona de esa candidata: si su confirmación no se puede leer,
+    se tapan con ella.
+    """
+    candidatas = []
+    for etiqueta, *caja in cajas:
+        categoria = categoria_de(etiqueta)
+        if categoria is None or (categoria == "cadaver" and not foto):
+            continue
+        cubre = next(
+            (c for c in candidatas if c[1] == categoria and dentro(caja, zona_cubierta(categoria, c[2], ancho, alto))),
+            None,
+        )
+        if cubre is not None:
+            cubre[3].append(tuple(caja))
+            continue
+        candidatas.append((etiqueta, categoria, tuple(caja), []))
+    return candidatas
+
+
+def analizar(imagen, intento, cliente, reloj=time.monotonic, presupuesto_s=PRESUPUESTO_ANALISIS_S, plazo=None):
+    """Qué tapar de la portada: foto o arte, detección por pedazos y confirmación de cada caja.
+
+    Lo sexual se tapa con las cajas ajustadas del recorte (ninguna: la caja era falsa). Las vísceras
+    y el cadáver, con la caja detectada más las ajustadas, si el recorte las confirma. Si la
+    confirmación no se puede leer, quedan la caja detectada y las que absorbió, y cada una se cuenta
+    en `sin_confirmar`. Una caja
+    final que queda dentro de otra ya aceptada de su categoría se descarta; una que se sale, no.
+    Todas las preguntas salen del mismo presupuesto de tiempo.
+    """
+    plazo = plazo if plazo is not None else Plazo(reloj, presupuesto_s)
+    foto = es_foto(imagen, cliente, plazo)
+    busqueda = buscar_cajas(imagen, intento, cliente, plazo=plazo)
+    finales, sin_confirmar = [], 0
+    for etiqueta, categoria, caja, absorbidas in candidatas_de(busqueda.cajas, foto, *imagen.size):
+        ajustadas = confirmar_caja(imagen, cliente, categoria, caja, plazo)
+        if ajustadas is None:
+            # Ante la duda se tapa: la caja y las que se saltearon por caer en su zona.
+            ajustadas = [caja, *absorbidas]
+            sin_confirmar += len(ajustadas)
+        elif categoria != "sexual":
+            # Vísceras y cadáver: la confirmación solo dice sí o no; se tapa lo detectado y lo ajustado.
+            ajustadas = [caja, *ajustadas] if ajustadas else []
+        for ajustada in ajustadas:
+            if not any(previa[5] == categoria and dentro(ajustada, previa[1:5]) for previa in finales):
+                finales.append((etiqueta, *ajustada, categoria))
+    return Analisis(finales, foto, busqueda.pedazos, busqueda.sin_leer, sin_confirmar)
+
+
+def buscar_texto(imagen, cliente, plazo=None):
     """Dónde hay letras (el logo, el título, otro texto): [(x1, y1, x2, y2)] en píxeles de `imagen`.
 
-    Se pregunta una vez, por la imagen entera. None si el modelo no contestó un JSON que se pueda
-    leer: eso no es «no hay texto».
+    Se pregunta una vez, por la imagen entera; con `plazo`, del presupuesto de un análisis. None si
+    el modelo no contestó un JSON que se pueda leer: eso no es «no hay texto».
     """
     ancho, alto = imagen.size
-    detecciones = leer_detecciones(cliente.chat(PROMPT_TEXTO, a_jpeg(imagen)))
+    espera = plazo.espera() if plazo is not None else ESPERA_LLAMADA_S
+    detecciones = leer_detecciones(cliente.chat(PROMPT_TEXTO, a_jpeg(imagen), espera))
     if detecciones is None:
         return None
     return [

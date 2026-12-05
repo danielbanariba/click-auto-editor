@@ -100,12 +100,13 @@ DIR_LYRIC_VIDEOS = Path.home() / "lyric-videos" / "songs"
 DIR_LETRAS_VIEJAS = Path.home() / "Downloads" / "DIsco Duro de 500GB" / "Daniel Banariba"
 # El modelo de visión (Ollama, local) que dice dónde tapar la portada de un álbum.
 MODELO_CENSURA = "qwen3.6:27b"
-# Cada caja crece esta fracción de su ancho a cada lado y de su alto arriba y abajo: con 0.5 mide
-# el doble en cada dimensión.
-MARGEN_CENSURA = 0.5
+# Cada caja crece esta fracción de su ancho a cada lado y de su alto arriba y abajo. Las cajas ya
+# vienen ajustadas por la confirmación sobre un recorte (2026-12-04, «esta vez que sea más preciso»),
+# y con 0.5 el negro cubría media portada. El cadáver fotografiado no lleva margen.
+MARGEN_CENSURA = 0.15
 # Pero nunca crece más que esta fracción del lado corto de la portada a cada lado: una caja grande
 # (las vísceras de un torso) que crecía al doble tapaba el logo y el título (2026-12-04).
-MARGEN_CENSURA_TOPE = 0.08
+MARGEN_CENSURA_TOPE = 0.02
 # Ningún video sin reclamo sale público antes de este día (medianoche, hora local): `programar`
 # lo programa desde ahí. None quita la veda; pasado ese día no cambia nada. Se puso el 2026-11-16
 # (strike por desnudos y otro por derechos de autor) y se quitó el 2026-11-30: YouTube suspendió
