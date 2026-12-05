@@ -1059,33 +1059,103 @@ def esperar_miniaturas(pagina, timeout_ms=ESPERA_MINIATURAS_MS):
     return True
 
 
-# Cuánto se espera a que YouTube ponga la duración de cada video (llega después de las miniaturas).
+# Un resultado de la búsqueda es un `ytd-video-renderer` (el diseño de siempre) o un `yt-lockup-view-model`
+# (visto solo, sin `ytd-video-renderer`, en 5 de ~120 visitas el 2026-12-05; las listas y los mixes siempre
+# vienen como lockup). El lockup no es siempre un video: su clase `content-id-<id>` lleva el id del video
+# (11 caracteres) o el de una lista (`PL...`, `OLAK5uy_...`, `RD...`), y una lista "[FULL ALBUM]" no es el
+# álbum completo. La insignia con la hora del lockup es `.ytBadgeShapeText` dentro de su miniatura (la de
+# una lista dice "11 videos").
+VIDEOS_DE_LA_BUSQUEDA_JS = r"""
+const videosDeLaBusqueda = () => [...document.querySelectorAll('ytd-video-renderer, yt-lockup-view-model')].filter((r) => {
+    if (r.tagName !== 'YT-LOCKUP-VIEW-MODEL') return true;
+    const anfitrion = r.querySelector('[class*="content-id-"]');
+    const id = anfitrion ? /(?:^|\s)content-id-(\S+)/.exec(anfitrion.className) : null;
+    return id !== null && id[1].length === 11;
+});
+const insigniasDe = (r) => r.tagName === 'YT-LOCKUP-VIEW-MODEL'
+    ? [...r.querySelectorAll('yt-thumbnail-view-model .ytBadgeShapeText')]
+    : [...r.querySelectorAll('ytd-thumbnail-overlay-time-status-renderer')];
+"""
+# Espera a los primeros resultados: cualquiera de los dos diseños.
+ESPERA_RESULTADOS_MS = 20000
+HAY_VIDEOS_JS = "() => {" + VIDEOS_DE_LA_BUSQUEDA_JS + "return videosDeLaBusqueda().length > 0; }"
+
+# Cuánto se espera a que YouTube ponga la duración de cada video (llega después de las miniaturas, y los
+# resultados que carga una bajada la traen hasta ~1,5 s después). La duración es el primer "mm:ss" o
+# "h:mm:ss" de la insignia; el texto accesible ("54 minutos y 3 segundos") depende del idioma y no se usa.
 ESPERA_DURACIONES_MS = 4000
-# Los primeros 10 resultados tienen ya su insignia de duración (o la de "EN VIVO"): la duración es el
-# primer "mm:ss" o "h:mm:ss" de `ytd-thumbnail-overlay-time-status-renderer`. El texto accesible
-# ("54 minutos y 3 segundos") depende del idioma y no se usa.
-DURACIONES_CARGADAS_JS = r"""() => [...document.querySelectorAll('ytd-video-renderer')].slice(0, 10).every((r) => {
-    const insignia = r.querySelector('ytd-thumbnail-overlay-time-status-renderer');
-    return insignia !== null && insignia.textContent.trim() !== '';
-})"""
-LEER_RESULTADOS_JS = r"""() => [...document.querySelectorAll('ytd-video-renderer')].map((r) => {
-    const titulo = r.querySelector('a#video-title');
-    const insignia = r.querySelector('ytd-thumbnail-overlay-time-status-renderer');
-    const hora = insignia ? /\d+(?::\d{2}){1,2}/.exec(insignia.textContent) : null;
-    const canal = r.querySelector('ytd-channel-name a, ytd-channel-name #text');
-    return {
-        titulo: ((titulo && (titulo.getAttribute('title') || titulo.textContent)) || '').trim(),
-        duracion: hora ? hora[0] : '',
-        canal: ((canal && canal.textContent) || '').trim(),
-    };
-})"""
+DURACIONES_CARGADAS_JS = "() => {" + VIDEOS_DE_LA_BUSQUEDA_JS + r"""
+    return videosDeLaBusqueda().every((r) => insigniasDe(r).some((i) => i.textContent.trim() !== ''));
+}"""
+LEER_RESULTADOS_JS = "() => {" + VIDEOS_DE_LA_BUSQUEDA_JS + r"""
+    const horaDe = (texto) => { const h = /\d+(?::\d{2}){1,2}/.exec(texto || ''); return h ? h[0] : ''; };
+    return videosDeLaBusqueda().map((r) => {
+        const lockup = r.tagName === 'YT-LOCKUP-VIEW-MODEL';
+        const titulo = lockup ? r.querySelector('h3') : r.querySelector('a#video-title');
+        const canal = lockup
+            ? r.querySelector('yt-content-metadata-view-model a[href^="/@"], yt-content-metadata-view-model a[href^="/channel/"]')
+            : r.querySelector('ytd-channel-name a, ytd-channel-name #text');
+        const hora = insigniasDe(r).map((i) => horaDe(i.textContent)).find((h) => h !== '');
+        return {
+            titulo: ((titulo && (titulo.getAttribute('title') || titulo.textContent)) || '').trim(),
+            duracion: hora || '',
+            canal: ((canal && canal.textContent) || '').trim(),
+        };
+    });
+}"""
+
+# Bajar la página carga más resultados (cada bajada trae ~4 a ~14; medido: ~0,2 a 0,7 s cada una). El
+# ranking de YouTube cambia en cada visita y el álbum completo no siempre sale entre los ~14 primeros.
+OBJETIVO_VIDEOS_BUSQUEDA = 40
+MAX_BAJADAS_BUSQUEDA = 5
+ESPERA_MAS_VIDEOS_MS = 1500
+CONTAR_VIDEOS_JS = "() => {" + VIDEOS_DE_LA_BUSQUEDA_JS + "return videosDeLaBusqueda().length; }"
+HAY_MAS_VIDEOS_JS = "(previos) => {" + VIDEOS_DE_LA_BUSQUEDA_JS + "return videosDeLaBusqueda().length > previos; }"
+BAJAR_PAGINA_JS = "window.scrollTo(0, document.documentElement.scrollHeight)"
+
+
+def esperar_resultados(pagina, timeout_ms=ESPERA_RESULTADOS_MS):
+    """Espera a que YouTube muestre algún video (de cualquiera de los dos diseños). Devuelve False si se acaba el tiempo."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    try:
+        pagina.wait_for_function(HAY_VIDEOS_JS, timeout=timeout_ms)
+    except PlaywrightError:
+        return False
+    return True
+
+
+def cargar_mas_resultados(pagina, objetivo=OBJETIVO_VIDEOS_BUSQUEDA, max_bajadas=MAX_BAJADAS_BUSQUEDA, espera_ms=ESPERA_MAS_VIDEOS_MS):
+    """Baja la página hasta tener unos `objetivo` videos o `max_bajadas` bajadas. Devuelve cuántos videos hay.
+
+    Se llama después de la captura (bajar cambia lo que se ve). Si YouTube no trae más en `espera_ms`, o la
+    página falla, se detiene: la oferta sigue con lo que ya se leyó.
+    """
+    from playwright.sync_api import Error as PlaywrightError
+
+    cantidad = 0
+    try:
+        cantidad = pagina.evaluate(CONTAR_VIDEOS_JS)
+        for _ in range(max_bajadas):
+            if not isinstance(cantidad, int) or cantidad >= objetivo:
+                break
+            pagina.evaluate(BAJAR_PAGINA_JS)
+            try:
+                pagina.wait_for_function(HAY_MAS_VIDEOS_JS, arg=cantidad, timeout=espera_ms)
+            except PlaywrightError:
+                break  # YouTube no cargó más: se lee lo que haya.
+            cantidad = pagina.evaluate(CONTAR_VIDEOS_JS)
+    except PlaywrightError as exc:
+        print(f"No se pudo bajar la búsqueda de YouTube: {exc}")
+    return cantidad if isinstance(cantidad, int) else 0
 
 
 def leer_resultados(pagina, timeout_ms=ESPERA_DURACIONES_MS):
     """Título, duración y canal de cada video de la búsqueda: `[{"titulo", "duracion", "canal"}]`.
 
     La duración es el texto de la insignia ("54:03", "1:08:51") o "" si el video no tiene (un directo).
-    Si la página no se deja leer devuelve [] y la oferta sigue como antes, solo con la captura.
+    Lee los dos diseños de YouTube, en el orden de la página. Si la página no se deja leer devuelve [] y
+    la oferta sigue como antes, solo con la captura.
     """
     from playwright.sync_api import Error as PlaywrightError
 
@@ -1100,8 +1170,8 @@ def leer_resultados(pagina, timeout_ms=ESPERA_DURACIONES_MS):
         return []
     resultados = [r for r in datos if isinstance(r, dict) and r.get("titulo")] if isinstance(datos, list) else []
     if not resultados:
-        # YouTube sirve a veces otro diseño de la búsqueda (`yt-lockup-view-model`): sin videos que leer no se descarta nada.
-        print("La búsqueda de YouTube no mostró videos `ytd-video-renderer` que leer: no se descarta nada.")
+        # Sin videos que leer (ni `ytd-video-renderer` ni un `yt-lockup-view-model` de video) no se descarta nada.
+        print("La búsqueda de YouTube no mostró videos que leer: no se descarta nada.")
     return resultados
 
 
@@ -1110,7 +1180,9 @@ def capturar_busqueda(carpeta, uploader=None):
 
     Devuelve (captura o None, título buscado, resultados): en la misma visita lee el título, la duración
     y el canal de cada video (`leer_resultados`), para que `buscar` descarte lo que ya está completo
-    en YouTube. Sin poder leerlos, `resultados` es [] y la captura sale igual.
+    en YouTube. Sin poder leerlos, `resultados` es [] y la captura sale igual. Después de la captura baja
+    la página para cargar más resultados (`cargar_mas_resultados`) y los lee otra vez: si eso falla se
+    queda con lo primero que leyó.
     Usa el mismo título que la verificación manual de `3. subir_video_API.py`.
     Navegador propio y sin perfil: no choca con la revisión de Studio.
     """
@@ -1136,15 +1208,18 @@ def capturar_busqueda(carpeta, uploader=None):
                     wait_until="domcontentloaded",
                     timeout=60000,
                 )
-                try:
-                    pagina.wait_for_selector("ytd-video-renderer", timeout=20000)
-                except PlaywrightError:
-                    pass  # Sin resultados también sirve: se captura lo que haya.
+                # Sin resultados también sirve: se captura lo que haya.
+                esperar_resultados(pagina)
                 # Si alguna miniatura no carga, se captura igual.
                 esperar_miniaturas(pagina)
                 pagina.screenshot(path=str(destino))
-                # Después de la captura, que sale como siempre: leer no cambia la página.
+                # Después de la captura, que sale como siempre: leer no cambia la página, y bajarla sí.
                 resultados = leer_resultados(pagina)
+                if resultados:
+                    cargar_mas_resultados(pagina)
+                    mas_resultados = leer_resultados(pagina)
+                    if len(mas_resultados) >= len(resultados):
+                        resultados = mas_resultados
             finally:
                 navegador.close()
     except PlaywrightError as exc:

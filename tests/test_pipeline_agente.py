@@ -1491,10 +1491,79 @@ DOM_DE_BUSQUEDA = """
 """
 
 
-class TestLeerLaBusquedaDeYouTube(unittest.TestCase):
-    """El navegador que ya saca la captura también lee los resultados (sin abrir otro)."""
+def lockup_de_video(id_video, titulo, hora, canal, handle):
+    """`yt-lockup-view-model` de un video: la estructura real que YouTube sirvió el 2026-12-05, sin svg ni avatares.
 
-    def pagina_real(self, html):
+    La insignia de la hora lleva id `h-<id>` para que una prueba pueda llenarla tarde, como hace YouTube.
+    """
+    return f"""
+<yt-lockup-view-model class="ytd-item-section-renderer lockup ytLockupViewModelWrapper">
+ <div class="ytLockupViewModelHost ytLockupViewModelHorizontal content-id-{id_video} ytLockupViewModelFlexNone">
+  <a href="/watch?v={id_video}&amp;list=RD{id_video}&amp;start_radio=1" class="ytLockupViewModelContentImage" tabindex="-1" aria-hidden="true">
+   <yt-thumbnail-view-model class="ytThumbnailViewModelHost ytThumbnailViewModelAspectRatio16By9">
+    <div class="ytThumbnailViewModelImage"><img class="ytCoreImageHost" alt="" src="/miniatura.jpg"></div>
+    <yt-thumbnail-bottom-overlay-view-model class="ytThumbnailBottomOverlayViewModelHost">
+     <div class="ytThumbnailBottomOverlayViewModelBadgeContainer"><yt-thumbnail-badge-view-model class="ytThumbnailBadgeViewModelHost">
+      <badge-shape class="ytBadgeShapeHost" role="img" aria-label="37 minutos y 34 segundos">
+       <div id="h-{id_video}" class="ytBadgeShapeText" aria-hidden="true">{hora}</div></badge-shape>
+     </yt-thumbnail-badge-view-model></div>
+    </yt-thumbnail-bottom-overlay-view-model>
+   </yt-thumbnail-view-model></a>
+  <div class="ytLockupViewModelMetadata"><yt-lockup-metadata-view-model class="ytLockupMetadataViewModelHost">
+   <div class="ytLockupMetadataViewModelTextContainer">
+    <h3 class="ytLockupMetadataViewModelHeadingReset" title="{titulo}"><a href="/watch?v={id_video}" class="ytLockupMetadataViewModelTitle" aria-label="{titulo} 37 minutos"><span role="text">{titulo}</span></a></h3>
+    <div class="ytLockupMetadataViewModelMetadata"><yt-content-metadata-view-model class="ytContentMetadataViewModelHost">
+     <div class="ytContentMetadataViewModelMetadataRow ytContentMetadataViewModelMetadataRowWrap" role="group">
+      <yt-avatar-stack-view-model class="ytAvatarStackViewModelHost"><span class="ytAvatarStackViewModelAvatarStackText"><span><a class="ytAttributedStringLink" href="/@{handle}">{canal}</a></span></span></yt-avatar-stack-view-model>
+      <span class="ytContentMetadataViewModelMetadataText" aria-label="675 mil vistas">675&nbsp;k</span></div>
+     <div class="ytContentMetadataViewModelMetadataRow" role="group"><span class="ytContentMetadataViewModelMetadataText">Order 'Disco Dos' Here: https://bit.ly/x Digital Downloads/Streaming:&nbsp;...</span></div>
+    </yt-content-metadata-view-model></div>
+   </div></yt-lockup-metadata-view-model></div>
+ </div>
+</yt-lockup-view-model>"""
+
+
+def renderer_de_video(titulo, hora, canal):
+    """`ytd-video-renderer` del diseño de siempre, con la misma forma que `DOM_DE_BUSQUEDA`."""
+    return f"""
+<ytd-video-renderer>
+  <ytd-thumbnail><ytd-thumbnail-overlay-time-status-renderer>
+    <badge-shape><div class="yt-badge-shape__text">{hora}</div></badge-shape>
+  </ytd-thumbnail-overlay-time-status-renderer></ytd-thumbnail>
+  <a id="video-title" title="{titulo}">{titulo}</a>
+  <ytd-channel-name><yt-formatted-string id="text"><a href="/@x">{canal}</a></yt-formatted-string></ytd-channel-name>
+</ytd-video-renderer>"""
+
+
+def lockup_de_lista(id_lista, titulo, canal, handle):
+    """`yt-lockup-view-model` de una lista de reproducción (id `PL...`): la insignia dice "11 videos", no una hora."""
+    return f"""
+<yt-lockup-view-model class="ytd-item-section-renderer lockup ytLockupViewModelWrapper">
+ <div class="ytLockupViewModelHost ytLockupViewModelHorizontal ytLockupViewModelCollectionStack2 content-id-{id_lista} ytLockupViewModelFlexNone">
+  <a href="/watch?v=ccccccccc3c&amp;list={id_lista}" class="ytLockupViewModelContentImage" tabindex="-1" aria-hidden="true">
+   <yt-collection-thumbnail-view-model class="ytCollectionThumbnailViewModelHost"><yt-collections-stack>
+    <yt-thumbnail-view-model class="ytThumbnailViewModelHost">
+     <div class="ytThumbnailViewModelImage"><img class="ytCoreImageHost" alt="" src="/miniatura.jpg"></div>
+     <yt-thumbnail-overlay-badge-view-model class="ytThumbnailOverlayBadgeViewModelHost"><yt-thumbnail-badge-view-model>
+      <badge-shape class="ytBadgeShapeHost"><div class="ytBadgeShapeText">11 videos</div></badge-shape>
+     </yt-thumbnail-badge-view-model></yt-thumbnail-overlay-badge-view-model>
+    </yt-thumbnail-view-model></yt-collections-stack></yt-collection-thumbnail-view-model></a>
+  <div class="ytLockupViewModelMetadata"><yt-lockup-metadata-view-model class="ytLockupMetadataViewModelHost">
+   <div class="ytLockupMetadataViewModelTextContainer">
+    <h3 class="ytLockupMetadataViewModelHeadingReset" title="{titulo}"><a href="/watch?v=ccccccccc3c&amp;list={id_lista}" class="ytLockupMetadataViewModelTitle"><span role="text">{titulo}</span></a></h3>
+    <div class="ytLockupMetadataViewModelMetadata"><yt-content-metadata-view-model class="ytContentMetadataViewModelHost">
+     <div class="ytContentMetadataViewModelMetadataRow" role="group"><span><a class="ytAttributedStringLink" href="/@{handle}">{canal}</a></span> <span><a class="ytAttributedStringLink" href="/@{handle}">Playlist</a></span></div>
+     <div class="ytContentMetadataViewModelMetadataRow" role="group"><a class="ytAttributedStringLink" href="/watch?v=ccccccccc3c&amp;list={id_lista}">Disco Uno · 4:53</a></div>
+    </yt-content-metadata-view-model></div>
+   </div></yt-lockup-metadata-view-model></div>
+ </div>
+</yt-lockup-view-model>"""
+
+
+class PaginaRealTestCase(unittest.TestCase):
+    """Base de las pruebas que corren el JS contra un Chromium real, con HTML propio (sin red)."""
+
+    def en_pagina_real(self, html, accion):
         try:
             from playwright.sync_api import Error as PlaywrightError
             from playwright.sync_api import sync_playwright
@@ -1508,9 +1577,16 @@ class TestLeerLaBusquedaDeYouTube(unittest.TestCase):
             try:
                 pagina = navegador.new_page()
                 pagina.set_content(html)
-                return pa.leer_resultados(pagina, timeout_ms=3000)
+                return accion(pagina)
             finally:
                 navegador.close()
+
+
+class TestLeerLaBusquedaDeYouTube(PaginaRealTestCase):
+    """El navegador que ya saca la captura también lee los resultados (sin abrir otro)."""
+
+    def pagina_real(self, html):
+        return self.en_pagina_real(html, lambda pagina: pa.leer_resultados(pagina, timeout_ms=3000))
 
     def test_lee_titulo_duracion_y_canal_y_espera_a_una_duracion_que_llega_tarde(self):
         # Defecto: leer los videos antes de que YouTube ponga la duración (sale vacía y la regla del
@@ -1523,6 +1599,191 @@ class TestLeerLaBusquedaDeYouTube(unittest.TestCase):
             {"titulo": "Banda - En vivo ahora", "duracion": "", "canal": "Canal Tres"},
         ])
 
+    def test_lee_los_videos_del_diseno_lockup_y_no_las_listas(self):
+        # Defecto: en el diseño `yt-lockup-view-model` (visto en ~2 de 22 visitas) no se leía nada, y leer
+        # una lista "[FULL ALBUM]" como si fuera un video descartaría un álbum por una lista de canciones.
+        html = (
+            lockup_de_lista("PLxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "Banda [FULL ALBUM] (2017)", "CANAL UNO", "canaluno")
+            + lockup_de_video("aaaaaaaaaa1", "BANDA - Disco Dos [FULL ALBUM STREAM]", "37:34", "SelloRecords", "sellorecords")
+            + lockup_de_lista("OLAK5uy_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "Disco Uno", "Banda", "banda")
+            + lockup_de_video("-bbbbbbbbb2", "Banda - Disco Uno (FULL ALBUM) 2017", "1:08:51", "Canal Dos", "canaldos")
+        )
+
+        resultados = self.pagina_real(html)
+
+        self.assertEqual(resultados, [
+            {"titulo": "BANDA - Disco Dos [FULL ALBUM STREAM]", "duracion": "37:34", "canal": "SelloRecords"},
+            {"titulo": "Banda - Disco Uno (FULL ALBUM) 2017", "duracion": "1:08:51", "canal": "Canal Dos"},
+        ])
+
+    def test_mezcla_los_dos_disenos_en_el_orden_de_la_pagina(self):
+        # Defecto: leer solo uno de los dos diseños cuando YouTube sirve los dos en la misma página, o
+        # devolverlos agrupados por diseño (el orden es el ranking de YouTube).
+        html = (
+            renderer_de_video("Banda - Disco Uno (Official Audio)", "4:24", "Canal Uno")
+            + lockup_de_video("aaaaaaaaaa1", "Banda - Disco Uno (Full Album Stream)", "37:34", "Canal Lockup", "lockup")
+            + renderer_de_video("Banda - Disco Tres (Official Audio)", "3:10", "Canal Tres")
+        )
+
+        titulos = [r["titulo"] for r in self.pagina_real(html)]
+
+        self.assertEqual(titulos, [
+            "Banda - Disco Uno (Official Audio)",
+            "Banda - Disco Uno (Full Album Stream)",
+            "Banda - Disco Tres (Official Audio)",
+        ])
+
+    def test_espera_a_la_hora_de_un_lockup_que_llega_tarde(self):
+        # Defecto: leer el lockup antes de que YouTube ponga la hora (sale "" y la regla del 80 % no se cumple).
+        html = lockup_de_video("-bbbbbbbbb2", "Banda - Disco Uno (2017)", "", "Canal", "canal") + """
+<script>setTimeout(() => { document.getElementById('h--bbbbbbbbb2').textContent = '54:03'; }, 700);</script>"""
+
+        resultados = self.pagina_real(html)
+
+        self.assertEqual(resultados, [{"titulo": "Banda - Disco Uno (2017)", "duracion": "54:03", "canal": "Canal"}])
+
+    def test_una_pagina_de_solo_listas_no_cuenta_como_con_resultados(self):
+        # Defecto: tomar una lista por un video y devolver su título como resultado (falso "ya está en YouTube").
+        html = lockup_de_lista("PLxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "Banda - Disco Uno [FULL ALBUM]", "Alguien", "alguien")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.pagina_real(html), [])
+
+
+class TestEsperarResultados(PaginaRealTestCase):
+    """La captura espera a que YouTube muestre videos, sea cual sea el diseño que sirva."""
+
+    def test_acaba_en_cuanto_hay_un_lockup_de_video_sin_ytd_video_renderer(self):
+        # Defecto: esperar solo `ytd-video-renderer` deja 20 s de espera inútil en el diseño lockup (visita medida: 22,4 s).
+        html = lockup_de_lista("PLxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "Una lista", "A", "a") + lockup_de_video("aaaaaaaaaa1", "Un video", "4:57", "B", "b")
+
+        inicio = time.monotonic()
+        hay = self.en_pagina_real(html, lambda pagina: pa.esperar_resultados(pagina, timeout_ms=15000))
+
+        self.assertTrue(hay)
+        self.assertLess(time.monotonic() - inicio, 5)
+
+    def test_con_solo_listas_se_acaba_el_tiempo_y_devuelve_false(self):
+        # Defecto: darse por servido con una lista de reproducción y capturar una página a medio cargar.
+        html = lockup_de_lista("PLxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "Una lista", "A", "a")
+
+        self.assertFalse(self.en_pagina_real(html, lambda pagina: pa.esperar_resultados(pagina, timeout_ms=500)))
+
+
+DOM_DE_BUSQUEDA_QUE_CRECE = """
+<style>ytd-video-renderer { display: block; height: 400px; }</style>
+<div id="lista"></div>
+<script>
+let total = 0;
+const agregar = (cuantos) => {
+  for (let i = 0; i < cuantos; i++, total++) {
+    const r = document.createElement('ytd-video-renderer');
+    r.innerHTML = '<ytd-thumbnail-overlay-time-status-renderer>4:24</ytd-thumbnail-overlay-time-status-renderer>'
+      + '<a id="video-title" title="Banda - Cancion ' + total + '">x</a><ytd-channel-name><a>Canal</a></ytd-channel-name>';
+    document.getElementById('lista').appendChild(r);
+  }
+};
+agregar(14);
+// Como YouTube: al llegar al final de la página carga otros 10 resultados.
+window.addEventListener('scroll', () => {
+  if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 50 && total < 80) {
+    setTimeout(() => agregar(10), 150);
+  }
+});
+</script>
+"""
+
+
+class TestCargarMasResultados(PaginaRealTestCase):
+    """Bajar la página carga más resultados: el ranking de YouTube varía y el álbum completo no siempre sale entre los ~14 primeros."""
+
+    def pagina_falsa(self, conteos, falla_al_bajar=None, no_carga_mas=False):
+        pagina = mock.MagicMock()
+        pendientes = iter(conteos)
+
+        def evaluar(js, *args):
+            if js == pa.CONTAR_VIDEOS_JS:
+                return next(pendientes)
+            if "scrollTo" in js and falla_al_bajar is not None:
+                raise falla_al_bajar
+            return None
+
+        pagina.evaluate.side_effect = evaluar
+        if no_carga_mas:
+            pagina.wait_for_function.side_effect = playwright_api.TimeoutError("no cargó más")
+        return pagina
+
+    def bajadas(self, pagina):
+        return [c for c in pagina.evaluate.call_args_list if "scrollTo" in str(c.args[0])]
+
+    def test_baja_hasta_juntar_el_objetivo(self):
+        # Defecto: quedarse con los ~14 primeros resultados (en 5 de 10 visitas medidas no salía el álbum completo).
+        pagina = self.pagina_falsa([14, 24, 34, 44])
+
+        cantidad = pa.cargar_mas_resultados(pagina, objetivo=40)
+
+        self.assertEqual(cantidad, 44)
+        self.assertEqual(len(self.bajadas(pagina)), 3)
+
+    def test_no_baja_si_ya_hay_suficientes(self):
+        # Defecto: gastar segundos bajando una página que ya tiene el objetivo.
+        pagina = self.pagina_falsa([45])
+
+        self.assertEqual(pa.cargar_mas_resultados(pagina, objetivo=40), 45)
+        self.assertEqual(self.bajadas(pagina), [])
+
+    def test_se_detiene_si_youtube_no_carga_mas(self):
+        # Defecto: seguir bajando (y esperando) cuando la búsqueda ya no tiene más resultados.
+        pagina = self.pagina_falsa([14, 14, 14, 14], no_carga_mas=True)
+
+        self.assertEqual(pa.cargar_mas_resultados(pagina, objetivo=40), 14)
+        self.assertEqual(len(self.bajadas(pagina)), 1)
+
+    def test_las_bajadas_tienen_tope_aunque_youtube_traiga_pocos_por_vez(self):
+        # Defecto: un bucle sin tope que deja la oferta esperando minutos si YouTube suma 2 por bajada.
+        pagina = self.pagina_falsa(range(14, 100, 2))
+
+        pa.cargar_mas_resultados(pagina, objetivo=40, max_bajadas=3)
+
+        self.assertEqual(len(self.bajadas(pagina)), 3)
+
+    def test_un_fallo_al_bajar_no_se_propaga(self):
+        # Defecto: un error de Playwright al bajar la página tumba la oferta, que sin esto sale con la captura sola.
+        pagina = self.pagina_falsa([14, 14], falla_al_bajar=playwright_api.Error("la página se cerró"))
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pa.cargar_mas_resultados(pagina, objetivo=40), 14)
+
+    def test_una_respuesta_que_no_es_un_numero_no_rompe(self):
+        # Defecto: comparar con el objetivo algo que no es un número (la página navegó) y morir con TypeError.
+        pagina = self.pagina_falsa([None])
+
+        self.assertEqual(pa.cargar_mas_resultados(pagina, objetivo=40), 0)
+        self.assertEqual(self.bajadas(pagina), [])
+
+    def test_en_un_navegador_real_baja_hasta_el_objetivo_y_los_resultados_se_leen(self):
+        # Defecto: un scroll o una espera que no disparan la carga de YouTube (el JS nunca se había corrido de verdad).
+        def accion(pagina):
+            cantidad = pa.cargar_mas_resultados(pagina, objetivo=40, espera_ms=3000)
+            return cantidad, pa.leer_resultados(pagina, timeout_ms=3000)
+
+        cantidad, resultados = self.en_pagina_real(DOM_DE_BUSQUEDA_QUE_CRECE, accion)
+
+        self.assertGreaterEqual(cantidad, 40)
+        self.assertLess(cantidad, 80)
+        self.assertEqual(len(resultados), cantidad)
+        self.assertEqual(resultados[39]["titulo"], "Banda - Cancion 39")
+
+    def test_en_un_navegador_real_se_detiene_si_no_hay_mas(self):
+        # Defecto: esperar para siempre en una búsqueda corta (el tope de bajadas y de espera deben cortar).
+        html = renderer_de_video("Banda - Una", "4:24", "Canal") * 3
+
+        inicio = time.monotonic()
+        cantidad = self.en_pagina_real(html, lambda pagina: pa.cargar_mas_resultados(pagina, objetivo=40, espera_ms=400))
+
+        self.assertEqual(cantidad, 3)
+        self.assertLess(time.monotonic() - inicio, 4)
+
 
 class TestCapturarBusqueda(unittest.TestCase):
     """`capturar_busqueda` devuelve la captura de siempre y, con ella, lo que dice la búsqueda."""
@@ -1530,8 +1791,12 @@ class TestCapturarBusqueda(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
+        self.registro = []  # el orden en que la página recibió captura, lecturas y bajadas
+        self.lecturas = []  # lo que devuelve cada lectura de resultados (o el error que lanza)
+        self.conteos = iter([99] * 20)  # 99 videos cargados: no hace falta bajar
         self.pagina = mock.MagicMock()
-        self.pagina.screenshot.side_effect = lambda path: Path(path).write_bytes(b"png")
+        self.pagina.screenshot.side_effect = self.sacar_captura
+        self.pagina.evaluate.side_effect = self.evaluar
         self.navegador = mock.MagicMock()
         self.navegador.new_page.return_value = self.pagina
         self.playwright = mock.MagicMock()
@@ -1549,12 +1814,37 @@ class TestCapturarBusqueda(unittest.TestCase):
             cargar_repertorio=lambda: None,
         )
 
+    def sacar_captura(self, path):
+        self.registro.append("captura")
+        Path(path).write_bytes(b"png")
+
+    def evaluar(self, js, *args):
+        if js == pa.LEER_RESULTADOS_JS:
+            self.registro.append("lectura")
+            leido = self.lecturas.pop(0) if self.lecturas else []
+            if isinstance(leido, Exception):
+                raise leido
+            return leido
+        if js == pa.CONTAR_VIDEOS_JS:
+            return next(self.conteos)
+        if "scrollTo" in js:
+            self.registro.append("bajada")
+            if isinstance(self.falla_al_bajar, Exception):
+                raise self.falla_al_bajar
+        return None
+
+    falla_al_bajar = None
+
+    def capturar(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return pa.capturar_busqueda(Path("Banda - Disco Uno (2017)"), self.uploader)
+
     def test_devuelve_la_captura_el_titulo_y_los_resultados_con_un_solo_navegador(self):
         # Defecto: leer los resultados en un segundo navegador, o perder la captura al leerlos.
         leidos = [{"titulo": "Banda - Disco Uno (FULL ALBUM)", "duracion": "54:03", "canal": "Canal"}]
-        self.pagina.evaluate.return_value = leidos
+        self.lecturas = [leidos, leidos]
 
-        captura, titulo, resultados = pa.capturar_busqueda(Path("Banda - Disco Uno (2017)"), self.uploader)
+        captura, titulo, resultados = self.capturar()
 
         self.assertEqual(titulo, "Banda - Disco Uno (Full Album)")
         self.assertTrue(captura.is_file())
@@ -1563,13 +1853,75 @@ class TestCapturarBusqueda(unittest.TestCase):
 
     def test_si_no_se_pueden_leer_los_resultados_la_captura_se_devuelve_igual(self):
         # Defecto: un fallo al leer los videos tumba la oferta entera, que hoy solo necesita la captura.
-        self.pagina.evaluate.side_effect = playwright_api.Error("la página cambió")
+        self.lecturas = [playwright_api.Error("la página cambió")] * 2
 
-        with contextlib.redirect_stdout(io.StringIO()):
-            captura, titulo, resultados = pa.capturar_busqueda(Path("Banda - Disco Uno (2017)"), self.uploader)
+        captura, titulo, resultados = self.capturar()
 
         self.assertTrue(captura.is_file())
         self.assertEqual(resultados, [])
+
+    def test_la_captura_se_toma_antes_de_bajar_la_pagina(self):
+        # Defecto: capturar después de bajar cambia la foto de la oferta (saldría el final de la página, no los primeros resultados).
+        primeros = [{"titulo": "Banda - Otra", "duracion": "4:00", "canal": "x"}]
+        self.lecturas = [primeros, primeros]
+        self.conteos = iter([14, 24, 34, 44])
+
+        self.capturar()
+
+        self.assertEqual(self.registro[0], "captura")
+        self.assertEqual(self.registro.count("bajada"), 3)
+        self.assertLess(self.registro.index("captura"), self.registro.index("bajada"))
+
+    def test_devuelve_lo_leido_despues_de_bajar(self):
+        # Defecto: leer solo antes de bajar y no ver el álbum completo que YouTube pone más abajo (detección medida: 3 de 10).
+        sin_el_album = [{"titulo": "Banda - Otra", "duracion": "4:00", "canal": "x"}]
+        con_el_album = sin_el_album + [{"titulo": "Banda - Disco Uno (FULL ALBUM) 2017", "duracion": "54:03", "canal": "y"}]
+        self.lecturas = [sin_el_album, con_el_album]
+        self.conteos = iter([14, 24, 44])
+
+        _, _, resultados = self.capturar()
+
+        self.assertEqual(resultados, con_el_album)
+
+    def test_si_bajar_falla_se_devuelve_lo_ya_leido(self):
+        # Defecto: un fallo al bajar la página borra los resultados leídos antes o tumba la oferta.
+        leidos = [{"titulo": "Banda - Disco Uno (FULL ALBUM)", "duracion": "54:03", "canal": "x"}]
+        self.lecturas = [leidos, leidos]
+        self.conteos = iter([14, 14])
+        self.falla_al_bajar = playwright_api.Error("la página se cerró")
+
+        captura, _, resultados = self.capturar()
+
+        self.assertTrue(captura.is_file())
+        self.assertEqual(resultados, leidos)
+
+    def test_si_la_lectura_de_despues_falla_se_conserva_la_primera(self):
+        # Defecto: reemplazar lo ya leído por una lista vacía cuando la segunda lectura falla.
+        leidos = [{"titulo": "Banda - Disco Uno (FULL ALBUM)", "duracion": "54:03", "canal": "x"}]
+        self.lecturas = [leidos, playwright_api.Error("la página cambió")]
+        self.conteos = iter([14, 24, 44])
+
+        _, _, resultados = self.capturar()
+
+        self.assertEqual(resultados, leidos)
+
+    def test_no_baja_si_la_primera_lectura_no_trajo_videos(self):
+        # Defecto: gastar segundos bajando una página que no mostró nada legible (bloqueada, otro diseño).
+        self.lecturas = [[]]
+
+        captura, _, resultados = self.capturar()
+
+        self.assertTrue(captura.is_file())
+        self.assertEqual(resultados, [])
+        self.assertNotIn("bajada", self.registro)
+
+    def test_espera_los_primeros_resultados_de_cualquiera_de_los_dos_disenos(self):
+        # Defecto: esperar solo `ytd-video-renderer` y perder 20 s con el diseño lockup antes de capturar.
+        self.capturar()
+
+        esperas = [c.args[0] for c in self.pagina.wait_for_function.call_args_list]
+        self.assertIn(pa.HAY_VIDEOS_JS, esperas)
+        self.pagina.wait_for_selector.assert_not_called()
 
 
 class TestAlbumYaEnYouTube(unittest.TestCase):

@@ -121,7 +121,13 @@ claimants). One band per line; blank lines and `#` lines are ignored.
 Albums already on YouTube (added on 2026-12-05). User: "ese resultado, cumple con las palabras claves que
 tenemos para descartar", then "Si, hacelo así". The Chromium that takes the search screenshot also reads, in
 the same visit, the title, duration and channel of every video result (`leer_resultados`: `a#video-title` and
-the first `m:ss`/`h:mm:ss` of the thumbnail time badge, waiting up to 4 s for the durations). A result counts as
+the first `m:ss`/`h:mm:ss` of the thumbnail time badge, waiting up to 4 s for the durations). YouTube does not
+return the same results on every visit: reading only the first screen saw the known full-album video in 3 of 10
+visits. So, after the screenshot (which stays as it was), `cargar_mas_resultados` scrolls down until it has
+`OBJETIVO_VIDEOS_BUSQUEDA` (40) videos or after `MAX_BAJADAS_BUSQUEDA` (5) scrolls, about 2.5 s more per search,
+and the video was seen in 19 of 20 visits. YouTube sometimes serves another layout (`yt-lockup-view-model`, about
+1 visit in 20); it is read too, skipping playlists and mixes (their id is not an 11-character video id), so a
+"[FULL ALBUM]" playlist never counts. If scrolling fails, what the first read found is kept. A result counts as
 "already on YouTube" (`video_del_album`) when its title has the band and the album name (compared like the
 registry: no case, accents or signs) AND it says "Full Album", "Full EP", "Full-Length" or "Álbum completo", or
 it lasts at least 80 % of the local album's audio. A metal-tracker release has no folder, so only the title
@@ -131,10 +137,10 @@ deleted, no question) and picks another one for the same turn: a discarded album
 `MAX_APARTADOS_YA_EN_YOUTUBE` (5); at that point the last album found is offered anyway. A release that
 cannot be moved is offered too. The result has a new key, `ya_en_youtube`: `album`, `video` (the title),
 `duracion` and `destino` (or `error`; a metal-tracker release adds `id_metal_tracker`). A metal-tracker release found
-on YouTube is marked as skipped (never offered again), its cover is deleted and the turn falls back to a
+on YouTube is marked `ya_en_youtube` in the metal-tracker registry (never offered again), its cover is deleted and the turn falls back to a
 queue album, like when metal-tracker has nothing to offer. The service sends one line per album, "📺 Aparté
-{album}: ya está en YouTube ({video})", before the next question. If the results cannot be read (another
-YouTube layout, an error) the offer goes out as before: screenshot only, nothing discarded. It is a title match,
+{album}: ya está en YouTube ({video})", before the next question. If the results cannot be read (an error,
+an unknown layout) the offer goes out as before: screenshot only, nothing discarded. It is a title match,
 not proof: a reissue or a namesake is moved too, and the notice is the way to see it.
 
 Prefetching the next offer (added on 2026-12-05). User: "tener como una especie de cache, que ya haya hecho la
