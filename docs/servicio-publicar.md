@@ -519,7 +519,10 @@ failures in a row; that video's count then starts again, as it does after a succ
 The claim rows carry no claimant name. `extract_claimants_from_video`
 (`11. apelacion.py`) waits up to 30 s for the "Ver detalles" buttons, opens each
 one (up to 20 claims), waits for the visible "Reclamantes" header and reads the
-block under it. Studio keeps every closed dialog in the DOM, hidden, and appends a
+block under it. Since 2026-12-04 Studio titles that block "Solicitantes" ("CD Baby CO", "en
+representación de Carnic") and the next section "Consecuencia en el video"; both titles count.
+Before that change was handled no claimant was read, so every claimed video went to `fallos` and
+the "⚖️ Impugnar" question never came. Studio keeps every closed dialog in the DOM, hidden, and appends a
 new one per click, so only the visible header counts; a navigation during the wait
 (`/copyright` redirects to `/claims`) is treated as "not ready yet". It is read-only (it never clicks "Tomar medidas") and
 a browser error leaves that claim out instead of stopping the scheduling.
@@ -795,8 +798,10 @@ characters):
   inside the `google.com/tools/feedback` one; its box is the textarea labelled
   "Explica tus comentarios (obligatorio)". This is not a formal appeal. A tooltip with
   no "Ver comentarios" (no manual review) is recorded as `sin_opcion`, without sending.
-- A video YouTube removed stays in both filtered lists, and its only notice is "Retirado"
-  (`P_RETIRADO`). Nothing is appealed or followed up for it.
+- A video YouTube removed stays in both filtered lists, and its only notice is "Retirado", or
+  "Se quitó" since 2026-12-03 (`P_RETIRADO`). Nothing is appealed or followed up for it. Until
+  "Se quitó" was recognized, the age list never counted as loaded and `apelar` failed every day
+  with `lista_no_disponible`.
   - It still counts as a row of the list, so its page is not taken as half-loaded.
   - It also counts as present, so a pending appeal on it is not taken as accepted.
   - This was added on 2026-11-14. From 2026-11-08, Pigto - The Collector (removed after its

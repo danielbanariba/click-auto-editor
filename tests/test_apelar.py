@@ -174,10 +174,11 @@ def video(video_id, edad=None, anuncios=None, revisar=False, retirado=False):
 
     `revisar`: el globo trae solo "Revisar y tomar medidas" en lugar de las causas (visto en
     vivo en videos con la apelación ya rechazada). `retirado`: YouTube lo retiró; sigue en las
-    listas filtradas y sus avisos dicen solo "Retirado" (visto en vivo el 2026-11-14).
+    listas filtradas y sus avisos dicen solo "Retirado" (visto en vivo el 2026-11-14), o el texto
+    que se pase ("Se quitó", visto en vivo el 2026-12-04).
     """
     if retirado:
-        avisos, botones = "Retirado", []
+        avisos, botones = (retirado if isinstance(retirado, str) else "Retirado"), []
     elif edad:
         avisos = "Visible para mayores de 18 años Sin ingresos publicitarios +1"
         botones = ["Revisar y tomar medidas"] if revisar else [sa.CAUSA_EDAD, CAUSA_ANUNCIOS]
@@ -383,6 +384,18 @@ class TestApelar(unittest.TestCase):
         resultado = self.apelar(studio)
         self.assertTrue(resultado["ok"], resultado)
         self.assertEqual([a["id"] for a in studio.apelaciones], ["videoID0003"])
+
+    def test_un_video_que_dice_se_quito_en_la_lista_de_edad_no_frena_las_apelaciones(self):
+        # Defecto (2026-12-03 y 2026-12-04): Studio ahora dice "Se quitó" en vez de "Retirado". La
+        # lista de edad del canal nuevo (dUcBT0JNYlE) se daba por no cargada y `apelar` fallaba
+        # todos los días con lista_no_disponible.
+        studio = StudioFalso([
+            video("videoID0001", edad="apelable", retirado="Se quitó"),
+            video("videoID0002", edad="apelable"),
+        ])
+        resultado = self.apelar(studio)
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual([a["id"] for a in studio.apelaciones], ["videoID0002"])
 
     def test_un_video_retirado_en_la_lista_de_anuncios_no_frena_los_comentarios(self):
         # Defecto: el 2026-11-07 la lista de anuncios tampoco "terminó de cargar".

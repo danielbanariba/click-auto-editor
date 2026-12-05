@@ -48,8 +48,8 @@ function abrir(reclamo) {
   setTimeout(() => {
     if (dialogo.hidden) return;
     bloque.replaceChildren(
-      linea("Reclamantes"), ...reclamo.reclamantes.map(linea),
-      linea("Impacto"), linea("Los anuncios se bloquean"));
+      linea(__ENCABEZADO__), ...reclamo.reclamantes.map(linea),
+      linea(__SIGUIENTE__), linea("Los anuncios se bloquean"));
   }, DETALLE_MS);
 }
 setTimeout(() => {
@@ -75,8 +75,11 @@ document.addEventListener("keydown", (e) => {
 class StudioFalso:
     """La página de reclamos de un video y lo que la automatización hizo en ella."""
 
-    def __init__(self, reclamos, carga_ms=0, detalle_ms=0, redirige=False):
+    def __init__(self, reclamos, carga_ms=0, detalle_ms=0, redirige=False, encabezado="Reclamantes",
+                 siguiente="Impacto"):
         self.reclamos = reclamos  # [{"cancion": ..., "reclamantes": [...]}]
+        self.encabezado = encabezado  # el título del bloque de reclamantes en el diálogo
+        self.siguiente = siguiente  # el título de la sección que sigue a ese bloque
         self.carga_ms = carga_ms  # cuánto tarda en llegar la lista de reclamos
         self.detalle_ms = detalle_ms  # cuánto tarda el bloque "Reclamantes" tras abrir el diálogo
         self.redirige = redirige  # /copyright redirige a /claims, como Studio
@@ -92,6 +95,8 @@ class StudioFalso:
         html = (
             PAGINA.replace("__RECLAMOS__", json.dumps(self.reclamos))
             .replace("__CARGA_MS__", str(self.carga_ms))
+            .replace("__ENCABEZADO__", json.dumps(self.encabezado))
+            .replace("__SIGUIENTE__", json.dumps(self.siguiente))
             .replace("__DETALLE_MS__", str(self.detalle_ms))
         )
         return ruta.fulfill(status=200, body=html, content_type="text/html; charset=utf-8")
@@ -162,6 +167,17 @@ class TestLeerReclamantes(unittest.TestCase):
         )
         # Leer es solo mirar: "Tomar medidas" abriría la disputa del reclamo.
         self.assertEqual(studio.tomar_medidas, 0)
+
+    def test_lee_el_bloque_solicitantes_del_dialogo_nuevo(self):
+        # Defecto (2026-12-04): Studio renombró «Reclamantes» a «Solicitantes» y no se leía ningún
+        # reclamante. Sin ellos no se puede revisar la lista negra: el video iba a `fallos` y nunca
+        # llegaba la pregunta «⚖️ Impugnar». Visto en vivo en sybDXadjqUc (Carnic - Decay).
+        studio = StudioFalso(
+            [reclamo("Decay", "CD Baby CO", "en representación de Carnic")],
+            encabezado="Solicitantes",
+            siguiente="Consecuencia en el video",
+        )
+        self.assertEqual(self.leer(studio), ["CD Baby CO", "en representación de Carnic"])
 
     def test_lee_el_reclamante_que_solo_aparece_en_un_reclamo_posterior(self):
         # Defecto: esperar el encabezado «Reclamantes» del primer diálogo (que sigue en el DOM,
