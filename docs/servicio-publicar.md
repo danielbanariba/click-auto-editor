@@ -798,8 +798,10 @@ characters):
   inside the `google.com/tools/feedback` one; its box is the textarea labelled
   "Explica tus comentarios (obligatorio)". This is not a formal appeal. A tooltip with
   no "Ver comentarios" (no manual review) is recorded as `sin_opcion`, without sending.
-- A video YouTube removed stays in both filtered lists, and its only notice is "Retirado"
-  (`P_RETIRADO`). Nothing is appealed or followed up for it.
+- A video YouTube removed stays in both filtered lists, and its only notice is "Retirado", or
+  "Se quitó" since 2026-12-03 (`P_RETIRADO`). Nothing is appealed or followed up for it. Until
+  "Se quitó" was recognized, the age list never counted as loaded and `apelar` failed every day
+  with `lista_no_disponible`.
   - It still counts as a row of the list, so its page is not taken as half-loaded.
   - It also counts as present, so a pending appeal on it is not taken as accepted.
   - This was added on 2026-11-14. From 2026-11-08, Pigto - The Collector (removed after its

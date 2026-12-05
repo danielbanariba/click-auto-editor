@@ -52,7 +52,9 @@ P_FILA_DE_LA_LISTA = {
 }
 # Un video que YouTube retiró sigue en las listas filtradas con un solo aviso, "Retirado", y no
 # se puede apelar. Visto el 2026-11-14: desde el 2026-11-08 uno así frenaba toda la corrida.
-P_RETIRADO = re.compile(r"\bretirado\b", re.IGNORECASE)
+# Desde el 2026-12-03 Studio dice "Se quitó" en vez de "Retirado": sin reconocerlo, la lista de edad
+# no se daba por cargada y `apelar` fallaba todos los días con lista_no_disponible.
+P_RETIRADO = re.compile(r"\b(retirado|se quit[oó])(?!\w)", re.IGNORECASE)
 P_MAYORES_DE_18 = re.compile(r"mayores de 18", re.IGNORECASE)
 P_ANUNCIOS_LIMITADOS = re.compile(r"ingresos publicitarios limitados", re.IGNORECASE)
 P_SIGUIENTE = re.compile(r"(página siguiente|next page)", re.IGNORECASE)
