@@ -149,7 +149,9 @@ next YouTube visit. The service sends one line per new row, "📺 Aparté {album
 before the next question, and counts the rows already sent in `servicio.json` (`ya_en_youtube_avisados`).
 Reading the file instead of the step result means a `buscar` that dies halfway (restart, time limit) still
 gets its moves announced, with the next `buscar`. On the first start (no counter) the rows already there are
-not announced again. If the results cannot be read (an error,
+not announced again. A move whose row could not be written (full disk, a folder name that is not UTF-8) comes
+marked `sin_anotar` in the result and is announced from there. A registry that exists but cannot be read is
+skipped that time, without touching the counter, so a read error never re-sends the history. If the results cannot be read (an error,
 an unknown layout) the offer goes out as before: screenshot only, nothing discarded. It is a title match,
 not proof: a reissue or a namesake is moved too, and the notice is the way to see it.
 

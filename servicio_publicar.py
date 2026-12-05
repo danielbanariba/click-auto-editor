@@ -719,11 +719,7 @@ class Servicio:
         if self.ruta_estado.exists():
             with open(self.ruta_estado, "r", encoding="utf-8") as archivo:
                 self.estado.update(json.load(archivo))
-        if "ya_en_youtube_avisados" not in self.estado:
-            # Primer arranque con el aviso desde ya_en_youtube.tsv (o un estado perdido): lo ya anotado no se
-            # repite como nuevo.
-            self.estado["ya_en_youtube_avisados"] = len(pa.leer_ya_en_youtube())
-            self.guardar()
+        self.contar_ya_en_youtube_sin_avisar()
         con_pregunta = {p.get("video_id") for p in self.estado["preguntas"].values()}
         for pendiente in pa.leer_pendientes():
             if pendiente["video_id"] not in con_pregunta:
@@ -1350,16 +1346,22 @@ class Servicio:
         que murió a mitad (reinicio, tiempo agotado) no devuelve resultado, y lo que alcanzó a mover se avisa
         con el `buscar` siguiente. `ya_en_youtube_avisados` cuenta las filas ya avisadas.
         """
+        # Los que `buscar` movió pero no pudo anotar (disco lleno, nombre que no es UTF-8) solo vienen en el resultado.
+        sin_fila = [a for a in ya_en_youtube if "error" not in a and a.get("sin_anotar")]
+        nuevas = []
         filas = pa.leer_ya_en_youtube()
-        avisados = self.estado.get("ya_en_youtube_avisados", 0)
-        if avisados > len(filas):  # el archivo se vació o se reemplazó: lo que tiene ahora es nuevo
-            avisados = 0
-        nuevas = filas[avisados:]
-        if nuevas:
-            self.avisar(lista_con_tope(f"📺 Aparté {f['album']}: ya está en YouTube ({f['video']})" for f in nuevas))
-        if self.estado.get("ya_en_youtube_avisados") != len(filas):
-            self.estado["ya_en_youtube_avisados"] = len(filas)
-            self.guardar()
+        # Ilegible (None): no se toca el contador, que tomarlo por vacío reenviaría todo lo ya avisado.
+        if filas is not None and self.contar_ya_en_youtube_sin_avisar(filas):
+            avisados = self.estado["ya_en_youtube_avisados"]
+            if avisados > len(filas):  # el archivo se vació o se reemplazó: lo que tiene ahora es nuevo
+                avisados = 0
+            nuevas = filas[avisados:]
+            if self.estado["ya_en_youtube_avisados"] != len(filas):
+                self.estado["ya_en_youtube_avisados"] = len(filas)
+                self.guardar()
+        lineas = [f"📺 Aparté {f['album']}: ya está en YouTube ({f['video']})" for f in nuevas + sin_fila]
+        if lineas:
+            self.avisar(lista_con_tope(lineas))
         for a in ya_en_youtube:
             clave = f"ya_en_youtube:{a['album']}"
             if "error" in a and clave not in self.no_apartados:
@@ -1368,6 +1370,17 @@ class Servicio:
                     f"⚠️ {a['album']}: {a['error']}\nYa está en YouTube ({a['video']}) y no pude moverlo a "
                     f"{pa.DIR_YA_EN_YOUTUBE.name}/. Sigue en su carpeta y te lo pregunto igual."
                 )
+
+    def contar_ya_en_youtube_sin_avisar(self, filas=None):
+        """Sin contador (primer arranque con el aviso desde ya_en_youtube.tsv, o un estado perdido), lo ya anotado
+        se da por avisado y no se repite como nuevo. Devuelve False si el contador no existía o no se pudo crear."""
+        if "ya_en_youtube_avisados" in self.estado:
+            return True
+        filas = pa.leer_ya_en_youtube() if filas is None else filas
+        if filas is not None:
+            self.estado["ya_en_youtube_avisados"] = len(filas)
+            self.guardar()
+        return False
 
     def avisar_lo_apartado(self, resultado):
         """Avisa lo que el paso apartó a Ya publicados/, a Lista negra/ y a Ya en YouTube/; True si algo no se pudo mover."""
@@ -2456,7 +2469,8 @@ class Servicio:
     def espera_de_telegram(self):
         """Segundos que espera mensajes: la corta solo mientras algún paso se lanzó hace menos de ESPERA_CORTA_DURANTE_S."""
         ahora = self.reloj()
-        recientes = (ahora - self.inicios[proceso] < ESPERA_CORTA_DURANTE_S for _, proceso in self.tareas)
+        inicios = (self.inicios.get(proceso) for _, proceso in self.tareas)
+        recientes = (inicio is not None and ahora - inicio < ESPERA_CORTA_DURANTE_S for inicio in inicios)
         return ESPERA_TELEGRAM_CON_PASOS_S if any(recientes) else ESPERA_TELEGRAM_S
 
     def atender_telegram(self):

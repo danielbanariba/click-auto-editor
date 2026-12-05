@@ -1498,13 +1498,18 @@ def anotar_ya_en_youtube(entrada):
 
 def leer_ya_en_youtube():
     """Las filas de `ya_en_youtube.tsv` como dicts (`fecha`, `album`, `video`, `duracion`, `destino`), en el
-    orden del archivo. Sin archivo, o si no se puede leer, devuelve []."""
+    orden del archivo. Sin archivo devuelve []; si existe y no se puede leer, None: el servicio no debe tomarlo
+    por vacío (reenviaría todo lo ya avisado). Las filas se cortan solo en "\n", lo único que `anotar_ya_en_youtube`
+    limpia de los valores: `splitlines()` también corta en U+2028 y otros separadores de un título."""
     try:
         texto = (DIR_AGENTE / ARCHIVO_YA_EN_YOUTUBE).read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except FileNotFoundError:
         return []
+    except OSError as exc:
+        print(f"No se pudo leer {ARCHIVO_YA_EN_YOUTUBE}: {exc}")
+        return None
     filas = []
-    for linea in texto.splitlines():
+    for linea in texto.split("\n"):
         if not linea.strip():
             continue
         campos = linea.split("\t")[:len(COLUMNAS_YA_EN_YOUTUBE)]
@@ -1589,7 +1594,9 @@ def elegir_y_capturar(uploader, aleatorio, excluir, ya_en_youtube):
             # Sigue en su carpeta: elegir de nuevo daría el mismo álbum. Se ofrece, y el aviso dice por qué.
             break
         # Ya movido: se anota ahora, no al final (si `buscar` muere en la próxima visita, queda constancia).
-        anotar_ya_en_youtube(apartado)
+        # Si no se pudo anotar, el resultado lo dice y el servicio lo avisa desde ahí.
+        if not anotar_ya_en_youtube(apartado):
+            apartado["sin_anotar"] = True
     if toca is not None:
         with bloqueo("origenes"):
             gastar_turno_cola(toca, turno, descargas or 0, origen.name)
@@ -1700,8 +1707,10 @@ def ofrecer_metal_tracker(uploader=None, ya_en_youtube=None):
             "duracion": video.get("duracion") or None,
             "id_metal_tracker": candidato["id"],
         }
-        # En el momento, no al final de `buscar`: la siguiente visita a YouTube puede tardar o morir.
-        anotar_ya_en_youtube(entrada)
+        # En el momento, no al final de `buscar`: la siguiente visita a YouTube puede tardar o morir. Si no se
+        # pudo anotar, el resultado lo dice y el servicio lo avisa desde ahí.
+        if not anotar_ya_en_youtube(entrada):
+            entrada["sin_anotar"] = True
         if ya_en_youtube is not None:
             ya_en_youtube.append(entrada)
         return None

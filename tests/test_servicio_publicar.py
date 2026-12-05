@@ -105,7 +105,7 @@ class LanzadorFalso:
         if comando == "buscar" and isinstance(resultado, dict):
             # Como el paso real: cada álbum que apartó quedó anotado en ya_en_youtube.tsv al moverlo.
             for entrada in resultado.get("ya_en_youtube") or []:
-                if "error" not in entrada:
+                if "error" not in entrada and not entrada.get("sin_anotar"):
                     pa.anotar_ya_en_youtube(entrada)
         proceso.salida = resultado
 
@@ -246,6 +246,13 @@ class BaseServicio(unittest.TestCase):
 
 
 class TestEsperaDeTelegram(BaseServicio):
+    def test_una_tarea_sin_hora_de_inicio_no_corta_el_ciclo_del_servicio(self):
+        # Defecto: indexar self.inicios sin respaldo; una tarea sin hora (un camino futuro, un reinicio a medias)
+        # lanza KeyError dentro de atender_telegram, que solo atrapa errores de Telegram, y el ciclo se cae.
+        self.servicio.tareas.append((["buscar"], object()))
+
+        self.assertEqual(self.servicio.espera_de_telegram(), sp.ESPERA_TELEGRAM_S)
+
     def test_con_un_paso_corriendo_no_espera_20_s_para_ver_su_resultado(self):
         # Defecto (2026-12-05): el servicio esperaba mensajes hasta 20 s y recién después miraba los pasos.
         # Un ⏭️ Saltar (0 s de trabajo) y la búsqueda siguiente (4 s) tardaban unos 40 s en traer la oferta.
@@ -4016,6 +4023,30 @@ class TestAvisos(BaseServicio):
         avisos = [m["texto"] for m in self.telegram.mensajes if "Aparté Banda - Muerto (2020)" in m["texto"]]
         self.assertEqual(len(avisos), 1)
         self.assertIn("ya está en YouTube (Banda - Muerto (Full Album))", avisos[0])
+
+    def test_un_apartado_que_buscar_no_pudo_anotar_se_avisa_igual_desde_el_resultado(self):
+        # Defecto: avisar solo desde el registro; con el disco lleno la fila no se escribe y el álbum queda en
+        # Ya en YouTube/ sin aviso.
+        apartado = {"album": "Banda - Sin fila (2020)", "video": "Banda - Sin fila (Full Album)", "duracion": "40:00",
+                    "destino": "x", "sin_anotar": True}
+        self.preguntar_antes_de_renderizar("Banda - Disco", ya_en_youtube=[apartado])
+
+        avisos = [m["texto"] for m in self.telegram.mensajes if "Aparté Banda - Sin fila (2020)" in m["texto"]]
+        self.assertEqual(len(avisos), 1)
+
+    def test_un_error_al_leer_el_registro_no_reenvia_lo_ya_avisado(self):
+        # Defecto: tomar un registro ilegible por vacío, poner el contador en 0 y, al volver a leerlo, mandar
+        # otra vez todo el historial como si fuera nuevo.
+        apartado = {"album": "Banda - Uno (2020)", "video": "Banda - Uno (Full Album)", "duracion": "40:00",
+                    "destino": "x"}
+        self.preguntar_antes_de_renderizar("Banda - Disco", ya_en_youtube=[apartado])
+        with mock.patch.object(pa, "leer_ya_en_youtube", return_value=None):
+            self.servicio.avisar_ya_en_youtube([])
+        self.servicio.avisar_ya_en_youtube([])
+
+        avisos = [m["texto"] for m in self.telegram.mensajes if "Aparté Banda - Uno (2020)" in m["texto"]]
+        self.assertEqual(len(avisos), 1)
+        self.assertEqual(self.servicio.estado["ya_en_youtube_avisados"], 1)
 
     def test_lo_anotado_antes_del_primer_arranque_no_se_vuelve_a_avisar(self):
         # Defecto: un estado sin el contador (primer arranque, estado perdido) repite como nuevos todos los

@@ -2272,6 +2272,44 @@ class TestAlbumYaEnYouTube(unittest.TestCase):
         self.assertEqual([a["album"] for a in resultado["ya_en_youtube"]], [self.A])
         self.assertTrue((pa.DIR_YA_EN_YOUTUBE / self.A).is_dir())
 
+    def test_un_apartado_que_no_se_pudo_anotar_va_marcado_en_el_resultado(self):
+        # Defecto: el servicio avisa desde el registro; si la fila no se escribió y el resultado no lo dice,
+        # el álbum queda en Ya en YouTube/ sin que el usuario se entere.
+        self.poner_turno("nuevo")
+        self.en_youtube = {self.A}
+        self.registro_ya_en_youtube.mkdir(parents=True)  # abrirlo para agregar da IsADirectoryError
+
+        resultado = self.buscar()
+
+        self.assertIs(resultado["ya_en_youtube"][0].get("sin_anotar"), True)
+
+    def test_un_apartado_anotado_no_va_marcado_como_sin_anotar(self):
+        # Defecto: marcar todo como sin anotar, y el servicio lo avisaría dos veces (registro y resultado).
+        self.poner_turno("nuevo")
+        self.en_youtube = {self.A}
+
+        resultado = self.buscar()
+
+        self.assertNotIn("sin_anotar", resultado["ya_en_youtube"][0])
+
+    def test_un_registro_que_no_se_puede_leer_no_se_confunde_con_uno_vacio(self):
+        # Defecto: un error de lectura devuelve [] como un registro vacío; el servicio cree que el archivo se
+        # reemplazó, pone su contador en 0 y reenvía todo el historial de apartados.
+        self.registro_ya_en_youtube.mkdir(parents=True)  # leerlo da IsADirectoryError
+
+        self.assertIsNone(pa.leer_ya_en_youtube())
+
+    def test_un_titulo_con_separador_de_linea_unicode_no_parte_la_fila(self):
+        # Defecto: leer con splitlines(), que corta en U+2028 y otros separadores que la escritura no limpia, y
+        # sale un aviso de más con las columnas corridas.
+        pa.anotar_ya_en_youtube({"album": "Banda - Disco (2020)", "video": "Banda\u2028Disco (Full Album)",
+                                 "duracion": "40:00", "destino": "/ruta"})
+
+        filas = pa.leer_ya_en_youtube()
+
+        self.assertEqual(len(filas), 1)
+        self.assertEqual(filas[0]["destino"], "/ruta")
+
     def test_en_el_modo_aleatorio_tambien_aparta_lo_que_ya_esta_en_youtube(self):
         # Defecto: aplicar el filtro solo a la rotación y ofrecer al azar un álbum que ya está completo.
         self.en_youtube = {self.A, self.B}
