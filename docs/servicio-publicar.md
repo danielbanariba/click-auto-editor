@@ -185,6 +185,42 @@ albums still come from DeathGrind as always; metal-tracker only ranks the queue 
   the line survives a restart, the question that `/crear_lista` sends again and the one asked again
   when the list ends. Every other question (today's order, random mode, no data) is the one of
   always, byte for byte.
+- Third turn, `metal_tracker` (added on 2026-12-04). User: "quiero empezar ya a descargar en metal traker y que
+  me empiece a preguntar en el bot de telegram, recuerdo que tienen que ser albumes mas recientes para no perder
+  tiempo y tambien tiene que hacer igual de las busquedas como en deathgrind osea las busquedas en youtyube". They
+  chose "Un turno más (Recomendado)": the rotation is popular → nuevo → metal_tracker, and ⬇️ Descargar goes
+  straight to rendering and uploading.
+  - On that turn, `ofrecer_metal_tracker` asks `fuentes.metal_tracker.siguiente_candidato`. It walks the newest
+    listing and takes the first release that passes these filters:
+    - released this year or the previous one;
+    - a style in `generos_activos.txt`, never "porn";
+    - "320 mp3" or FLAC (no YouTube rips, VBR fakes or video);
+    - not published, not of a blacklisted band, not already in a queue folder;
+    - not already offered, skipped or downloaded (`data/agente/metal_tracker_ofrecidos.json`).
+  - It saves the cover to the captures folder and runs the same YouTube search as a queue album, with the
+    name "Banda - Álbum (año)" (`capturar_busqueda` only uses the folder name). It records the id as offered.
+  - With nothing to offer, or with the site or the network down, it says why and offers a queue album as
+    `nuevo`; the turn moves on to popular.
+  - The question has only ⬇️ Descargar and ⏭️ Saltar. Saltar runs `saltar_metal_tracker --id N` and the next
+    offer comes.
+  - Descargar runs `descargar_metal_tracker --id N`, which:
+    1. loads `.env` like `subir`;
+    2. reads the release page;
+    3. logs in with `METAL_TRACKER_USUARIO` and `METAL_TRACKER_CLAVE`;
+    4. hands the .torrent to the user's qBittorrent (servarr container, Web API at `QBITTORRENT_URL`, category
+       `metal-tracker`, `/mnt/Entretenimiento` seen as `/data`). The ratio and seeding-time limits are 0 with
+       action Stop: sharing stops when the download completes (the tracker's rules ask for no ratio);
+    5. when it completes, removes the torrent (keeping the files) and moves `metal-tracker/Banda - Álbum (año)`
+       to the first render source, because `renderizar` only takes albums from `DIRS_ORIGEN_RENDER`;
+    6. then the album renders and uploads like an approved queue album.
+  - With no progress for 30 min (no seeds) or after 6 h, it gives up, removes the torrent and cleans up. A
+    failure is told in one line and the next offer comes; the id stays recorded, so it is not offered again.
+  - The question sends the YouTube capture first, then the cover with the release data (callback data
+    `descargar:<qid>` and `saltar:<qid>`). It is kept in `servicio.json` like the other questions. If the
+    service restarts while a download runs, it says so and does not launch it again. The torrent may still be in
+    qBittorrent, under category `metal-tracker`.
+  - Known gap: `avanzar_album` launches `buscar` only when `siguiente_album()` finds a queue album. With the
+    queue folders empty, no release is offered even on its turn.
 - Unchanged: `/aleatorio` (`buscar --aleatorio` ignores the popularity, does not read or flip the turn
   and records nothing) and `renderizar` without `--carpeta` (it picks the next album in today's order,
   with no alternation and no record), and so does `renderizar --carpeta`. With no popularity file (or an

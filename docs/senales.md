@@ -23,6 +23,10 @@ discografías, por ejemplo, no traen año, duración ni pistas.
 
 ## Lo que nunca hace (S4)
 
+Desde el 2026-12-04 el servicio también baja estrenos de metal-tracker («quiero empezar ya a descargar en metal
+traker»), pero eso vive en `fuentes/` (ver `docs/servicio-publicar.md`, tercer turno), con su propia guarda y la
+cuenta del usuario. `senales/` sigue igual: solo metadatos.
+
 - No pide torrents ni ninguna URL de descarga (`/torrents/download/...`). `validar_url` deja pasar solo tres rutas
   de `https://en.metal-tracker.com`: el listado (`/torrents/search.html`), los charts (`/torrents/top.html`) y la
   ficha (`/torrents/<id>.html`). Cualquier otra URL, con parámetros o en otro host, levanta `ValueError` antes de

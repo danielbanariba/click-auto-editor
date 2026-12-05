@@ -16,6 +16,10 @@ Corre siempre en segundo plano (systemd/publicar-albumes.service):
 7. Aparte de los álbumes, de a una pregunta por vez, ofrece subir un video propio terminado (lyric
    video o letra vieja). Con Subir lo sube, lo programa como un álbum y, ya procesado por YouTube,
    lo pasa 24 h a la papelera; con «No subir» no vuelve a preguntar por él. No frena a los álbumes.
+8. Un turno de cada tres, `buscar` ofrece un estreno de metal-tracker que todavía no se bajó: pregunta con
+   su portada, sus datos y la búsqueda en YouTube, con ⬇️ Descargar / ⏭️ Saltar. Descargar baja el
+   álbum (`descargar_metal_tracker`) y, bajado, sigue como un álbum aprobado: lo renderiza y lo sube sin
+   preguntar otra vez. Saltar lo anota (`saltar_metal_tracker`) y sigue con el próximo.
 
 Cada paso lo hace pipeline_agente.py en un proceso aparte. Las preguntas
 abiertas y los álbumes rechazados viven en data/agente/servicio.json, así un
@@ -70,6 +74,25 @@ MOTIVOS_RESTAURAR = {
     "ya_existe": "ya hay una carpeta con ese nombre en su lugar y no la piso; sigue en la papelera",
     "carpeta_fuera_de_raiz": "su lugar de antes ya no es una carpeta mía; sigue en la papelera",
     "no_se_pudo_mover": "no se pudo mover; sigue en la papelera",
+}
+# Por qué `descargar_metal_tracker` no bajó un estreno, dicho para el usuario.
+MOTIVOS_DESCARGA_METAL_TRACKER = {
+    "sin_credenciales_metal_tracker": "faltan METAL_TRACKER_USUARIO y METAL_TRACKER_CLAVE en el .env",
+    "login_fallido": "metal-tracker no aceptó el usuario o la clave",
+    "torrent_invalido": "el .torrent que dio metal-tracker no es válido",
+    "qbittorrent_caido": "qBittorrent no responde (¿está corriendo el contenedor?)",
+    "qbittorrent_rechazo": "qBittorrent rechazó el torrent",
+    "error_qbittorrent": "qBittorrent dio un error al bajarlo",
+    "torrent_perdido": "el torrent desapareció de qBittorrent",
+    "sin_semillas": "no tiene semillas y no avanzó en 30 min",
+    "tiempo_agotado": "se acabó el tiempo y no terminó de bajar",
+    "sin_archivos": "la descarga no trajo archivos",
+    "no_se_pudo_mover": "se bajó pero no pude moverlo a la carpeta de render",
+    "ya_existe": "ya hay una carpeta con ese nombre en la carpeta de render y no la piso",
+    "sin_conexion": "no hay conexión a internet",
+    "lanzamiento_no_existe": "el lanzamiento ya no existe en metal-tracker",
+    "pagina_ilegible": "no pude leer la página del lanzamiento",
+    "lanzamiento_incompleto": "a la página del lanzamiento le faltan datos",
 }
 # Por qué `papelera_original` no apartó un video propio, cuando el código solo no se entiende.
 MOTIVOS_PAPELERA_ORIGINAL = {
@@ -152,8 +175,12 @@ BOTONES = {
     "deshacer": [[("↩️ Deshacer", "deshacer")]],
     # Un video propio terminado (lyric video o letra vieja): subirlo o no preguntar más por él.
     "original": [[("⬆️ Subir", "subir_original"), ("🚫 No subir", "descartar_original")]],
+    # Un estreno de metal-tracker: todavía no hay carpeta, así que no lleva ningún botón de la cola.
+    "metal_tracker": [[("⬇️ Descargar", "descargar"), ("⏭️ Saltar", "saltar")]],
 }
 AVISO_BOTON = {
+    "descargar": "Lo descargo…",
+    "saltar": "Lo salto",
     "deshacer": "Lo devuelvo a su carpeta…",
     "subir_original": "Lo subo…",
     "descartar_original": "No te lo vuelvo a preguntar",
@@ -186,16 +213,24 @@ COMANDOS = [
 ]
 # Mientras haya una de estas preguntas abiertas no se renderiza otro álbum.
 # "reprogramar" no frena: el video ya está subido y no depende del render.
-PREGUNTAS_QUE_FRENAN = ("renderizar", "subir", "reintentar", "lista", "fin_lista")
+# La del estreno de metal-tracker también: con una oferta sin contestar no se pregunta por otra.
+PREGUNTAS_QUE_FRENAN = ("renderizar", "subir", "reintentar", "lista", "fin_lista", "metal_tracker")
 # `a_censura` y `aceptar_censura` mueven el álbum entre su carpeta de origen y Censura/: mientras
 # corren, `buscar` podría volver a elegirlo. `censurar` no está: el análisis no frena las preguntas.
-PASOS_DEL_ALBUM = ("buscar", "renderizar", "verificar", "subir", "eliminar", "a_censura", "aceptar_censura")
+# `descargar_metal_tracker` ocupa el lugar del álbum mientras baja: al terminar sigue como un álbum
+# aprobado. `saltar_metal_tracker` también, para que el próximo `buscar` salga después de anotarlo.
+PASOS_DEL_ALBUM = (
+    "buscar", "renderizar", "verificar", "subir", "eliminar", "a_censura", "aceptar_censura",
+    "descargar_metal_tracker", "saltar_metal_tracker",
+)
 # Tiempo máximo de cada paso. Los cortables son idempotentes; los demás mueven o
 # borran carpetas y cortarlos a medias dejaría un álbum a medio mover: solo se avisa.
 LIMITE_PASO_S = 30 * 60  # verificar, eliminar y cualquier paso que no esté abajo
 LIMITES_PASO_S = {
     "renderizar": pa.ESPERA_RENDER_MAX_S,
     "subir": 4 * 3600,
+    # qBittorrent espera hasta 6 h a que el torrent termine; mueve la carpeta al final: no se corta.
+    "descargar_metal_tracker": 7 * 3600,
     "subir_original": 4 * 3600,  # un video de más de un giga: no se corta, solo se avisa
     "programar": 8 * 3600,  # espera el procesado de YouTube y el margen del reclamo
     "apelar": 90 * 60,  # tiene el candado de Studio: colgado, frenaría a `programar`
@@ -498,6 +533,14 @@ def valor(argumentos, opcion):
     return argumentos[list(argumentos).index(opcion) + 1]
 
 
+def id_metal_tracker_de(argumentos):
+    """El N de `--id=N` de los pasos de metal-tracker, o None si no está."""
+    for argumento in argumentos:
+        if argumento.startswith("--id="):
+            return argumento.split("=", 1)[1]
+    return None
+
+
 def busqueda_en_youtube(resultado):
     """La captura de la búsqueda va en un mensaje antes de la pregunta; sin captura, el enlace."""
     busqueda = resultado.get("busqueda")
@@ -599,11 +642,14 @@ class Servicio:
         # originales_descartados: los videos propios (archivos) a los que se contestó «No subir».
         # original: el video propio que se está subiendo: {"archivo", "titulo", "paso", "video_id"};
         # paso es subir, programar (espera el procesado de YouTube) o papelera. Hay uno solo a la vez.
+        # descargando_metal_tracker: el estreno de metal-tracker que se está bajando: {"id", "album"}.
+        # El paso muere con el servicio; al reiniciar solo se avisa (ver `iniciar`).
         self.estado = {
             "offset": 0, "preguntas": {}, "rechazados": [], "subidos": [], "aceptados": [],
             "aleatorio": False, "modo_lista": False, "lista": [], "despues_de_lista": None,
             "lote_impugnar": None, "avisos_pendientes": [], "ventanas_en_curso": [], "censura": {},
             "limite_canal": None, "originales_descartados": [], "original": None,
+            "descargando_metal_tracker": None,
         }
         self.tareas = []
         self.inicios = {}  # proceso -> momento en que se lanzó
@@ -642,6 +688,7 @@ class Servicio:
         if self.estado["lote_impugnar"] and self.estado["lote_impugnar"]["videos"]:
             self.anotar_en_el_lote({"ok": False, "motivo": "interrumpido"})
         self.avisar_ventanas_interrumpidas()
+        self.avisar_descarga_interrumpida()
         self.enviar_preguntas()
         self.enviar_avisos_pendientes()
 
@@ -657,6 +704,20 @@ class Servicio:
         self.estado["ventanas_en_curso"] = []
         for parte in partir_en_mensajes(lineas):
             self.avisar_con_reintento(parte)
+
+    def avisar_descarga_interrumpida(self):
+        """El `descargar_metal_tracker` murió con el reinicio. No se relanza: qBittorrent pudo haber
+        terminado la descarga o seguir con ella, y repetirla la duplicaría. El estreno ya figura como
+        ofrecido, así que no vuelve a salir; el aviso dice cuál era para mirarlo a mano."""
+        bajando = self.estado["descargando_metal_tracker"]
+        if not bajando:
+            return
+        self.estado["descargando_metal_tracker"] = None
+        self.guardar()
+        self.avisar(
+            f"🔌 El servicio se reinició mientras bajaba {bajando['album']} de metal-tracker. No sé si "
+            "terminó: mirá qBittorrent. No lo vuelvo a ofrecer."
+        )
 
     def guardar(self):
         self.ruta_estado.parent.mkdir(parents=True, exist_ok=True)
@@ -1133,6 +1194,10 @@ class Servicio:
         if resultado.get("ok"):
             self.avisos.clear()
             previas, enlace = busqueda_en_youtube(resultado)
+            if resultado.get("fuente") == "metal_tracker":
+                # Todavía no hay carpeta: se pregunta si se baja.
+                self.preguntar_por_estreno(resultado, previas, enlace)
+                return
             # Solo el álbum del turno popular lleva sus descargas; el del orden de hoy, aunque su
             # banda sea conocida, y el del modo aleatorio se preguntan como siempre.
             descargas = resultado.get("descargas_metal_tracker") if resultado.get("turno") == "popular" else None
@@ -1154,6 +1219,34 @@ class Servicio:
                 texto += f"\nLog: {resultado['log']}"
             self.avisar_una_vez(f"buscar_{motivo}", texto)
             self.album_pausado_hasta = self.reloj() + REINTENTO_S
+
+    def tras_descargar_metal_tracker(self, resultado, argumentos):
+        bajando = self.estado["descargando_metal_tracker"] or {}
+        self.estado["descargando_metal_tracker"] = None
+        self.guardar()
+        album = resultado.get("album") or bajando.get("album") or f"el estreno {id_metal_tracker_de(argumentos)}"
+        if resultado.get("ok") and resultado.get("carpeta"):
+            self.avisos.clear()
+            # Como si el usuario hubiera aprobado un álbum de la cola en esa carpeta: no pregunta de nuevo.
+            self.aceptar_album(resultado["carpeta"])
+            return
+        motivo = resultado.get("motivo") or "sin_respuesta"
+        explicacion = (
+            MOTIVOS_DESCARGA_METAL_TRACKER.get(motivo) or resultado.get("detalle") or motivo
+        )
+        texto = f"❌ No bajé {album} de metal-tracker: {explicacion}."
+        if motivo in ("ya_existe", "no_se_pudo_mover") and resultado.get("preservado_en"):
+            texto += f" Lo descargado quedó en {resultado['preservado_en']}."
+        self.avisar(f"{texto} Sigo con el próximo.")
+
+    def tras_saltar_metal_tracker(self, resultado, argumentos):
+        if resultado.get("ok"):
+            return
+        detalle = resultado.get("detalle") or resultado.get("motivo") or "sin_respuesta"
+        self.avisar(
+            f"⚠️ No pude anotar que saltaste el estreno {id_metal_tracker_de(argumentos)} de metal-tracker "
+            f"({detalle}). Sigo con el próximo."
+        )
 
     def tras_renderizar(self, resultado, argumentos):
         lanzado = valor(argumentos, "--carpeta")
@@ -2263,6 +2356,31 @@ class Servicio:
             **datos,
         )
 
+    def preguntar_por_estreno(self, resultado, previas, enlace):
+        """La pregunta de un estreno de metal-tracker: la portada, sus datos y ⬇️ Descargar / ⏭️ Saltar."""
+        lanzamiento = resultado.get("lanzamiento") or {}
+        lineas = [f"🆕 {resultado['album']}", "Estreno de metal-tracker"]
+        for emoji, etiqueta, clave in (
+            ("🎸", "Estilo", "estilo"), ("🌍", "País", "pais"), ("💿", "Formato", "formato"),
+            ("📦", "Tamaño", "tamano"),
+        ):
+            if lanzamiento.get(clave):
+                lineas.append(f"{emoji} {etiqueta}: {lanzamiento[clave]}")
+        if descargas_validas(lanzamiento.get("descargas")):
+            lineas.append(f"⬇️ Descargas: {lanzamiento['descargas']:,}".replace(",", "."))
+        if lanzamiento.get("url"):
+            lineas.append(f"🔗 {lanzamiento['url']}")
+        cierre = "¿Lo descargo? Si lo bajo, lo renderizo y lo subo sin volver a preguntar."
+        texto = "\n".join(lineas) + f"{enlace}\n\n{cierre}"
+        self.preguntar(
+            "metal_tracker",
+            texto,
+            foto=resultado.get("portada"),
+            previas=previas,
+            album=resultado["album"],
+            id_metal_tracker=resultado["id_metal_tracker"],
+        )
+
     def preguntar_despues_de_lista(self):
         """Cuando la lista terminó, pregunta por el álbum que estaba en pantalla al tocar ▶️."""
         pendiente = self.estado["despues_de_lista"]
@@ -2295,7 +2413,12 @@ class Servicio:
         if accion == "censurar":
             self.mandar_a_censura(pregunta)
             return
-        nombre = Path(pregunta["carpeta"]).name
+        self.aceptar_album(pregunta["carpeta"])
+
+    def aceptar_album(self, carpeta):
+        """El álbum se renderiza y se sube sin volver a preguntar: lo aprobado con «Renderizar y subir»
+        y lo que acaba de bajarse de metal-tracker."""
+        nombre = Path(carpeta).name
         self.estado["aceptados"].append(nombre)
         self.guardar()
         # Con un análisis de portada o una narración en marcha, avanzar_album lo renderiza cuando termine.
@@ -2309,6 +2432,16 @@ class Servicio:
         }
         self.guardar()
         self.lanzar_paso("a_censura", "--carpeta", pregunta["carpeta"])
+
+    def respuesta_metal_tracker(self, accion, pregunta):
+        id_lanzamiento, album = pregunta["id_metal_tracker"], pregunta["album"]
+        if accion == "saltar":
+            self.lanzar_paso("saltar_metal_tracker", f"--id={id_lanzamiento}")
+            return
+        self.estado["descargando_metal_tracker"] = {"id": id_lanzamiento, "album": album}
+        self.guardar()
+        self.lanzar_paso("descargar_metal_tracker", f"--id={id_lanzamiento}")
+        self.avisar(f"⬇️ Descargando {album} de metal-tracker; te aviso si falla y, si sale bien, sigo con el render.")
 
     def respuesta_censura(self, accion, pregunta):
         self.seguir_con_la_censura(accion, pregunta, pregunta["intento"] + 1)

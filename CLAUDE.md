@@ -60,9 +60,17 @@ User decisions that hold everywhere:
 - Cover censorship fills solid black boxes, never blur or pixelation.
 - Porngrind is never uploaded (strike of 2026-12-02): `subir` refuses an album whose genre contains "porn", moves its folder to `Lista negra/` next to its root and the service only sends a notice.
 - An ollama analysis (~17 GB of VRAM), a render and the country-video narration (VoxCPM2, ~8 GB) never run together.
-- Outside `/aleatorio`, `buscar` alternates (user's choice of 2026-12-03): one album from the queue band most
-  downloaded on metal-tracker, one in the usual order (newest first). Each offer is logged as `popular` or `nuevo`
-  so the views of each side can be compared. metal-tracker is read for metadata only, never a torrent.
+- Outside `/aleatorio`, `buscar` rotates three turns:
+  - `popular` (user's choice of 2026-12-03): one album from the queue band most downloaded on metal-tracker;
+  - `nuevo`: one in the usual order (newest first);
+  - `metal_tracker` (2026-12-04): a recent metal-tracker release that is not downloaded yet, offered with
+    ⬇️ Descargar / ⏭️ Saltar. Descargar downloads it through the user's qBittorrent and renders it with no
+    second question.
+
+  Each offer is logged with its turn, so the views of each side can be compared. Since 2026-12-04 ("quiero empezar
+  ya a descargar en metal traker") metal-tracker is also a download source. Downloads go only through `fuentes/`;
+  the `senales/` reader stays metadata only. The account comes from `METAL_TRACKER_USUARIO` and
+  `METAL_TRACKER_CLAVE` in `.env`. Sharing stops as soon as a download completes.
 - No unclaimed video goes public before `NO_PUBLICAR_ANTES` (`config.py`).
 - A video id that starts with "-" goes as `--video-id=<id>`.
 
