@@ -1474,23 +1474,30 @@ def limpiar_datos_de_censura(album):
 
 
 def cajas_de_censura(album, hasta):
-    """Las cajas ya encontradas en los intentos 1..`hasta`: [(etiqueta, x1, y1, x2, y2)]."""
+    """Las cajas confirmadas en los intentos 1..`hasta`: [(etiqueta, x1, y1, x2, y2, categoria)].
+
+    Se leen de `confirmadas_N.json`. Los `cajas_N.json` de la versión anterior guardan cajas sin
+    confirmar (cuerpos enteros, genitales inventados) y no se vuelven a leer.
+    """
     cajas = []
     for intento in range(1, hasta + 1):
         try:
-            leidas = json.loads((datos_de_censura(album) / f"cajas_{intento}.json").read_text(encoding="utf-8"))
+            leidas = json.loads((datos_de_censura(album) / f"confirmadas_{intento}.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        cajas += [tuple(caja) for caja in leidas]
+        if not isinstance(leidas, list):
+            continue
+        cajas += [tuple(caja) for caja in leidas if isinstance(caja, list) and len(caja) == 6]
     return cajas
 
 
-def texto_de_censura(album, imagen, cliente):
+def texto_de_censura(album, imagen, cliente, plazo=None):
     """Dónde están el logo, el título y las demás letras de la portada: [(x1, y1, x2, y2)] en píxeles.
 
-    Se le pregunta al modelo una vez por álbum y queda en `texto.json`. Si la respuesta no se puede
-    leer o la pregunta falla, no hay texto que respetar en este intento, nada se anota y el próximo
-    vuelve a preguntar: la censura no se cae por esto.
+    Se le pregunta al modelo una vez por álbum y queda en `texto.json`; con `plazo`, la pregunta sale
+    del presupuesto de tiempo del análisis. Si la respuesta no se puede leer o la pregunta falla,
+    no hay texto que respetar en este intento, nada se anota y el próximo vuelve a preguntar: la
+    censura no se cae por esto.
     """
     archivo = datos_de_censura(album) / "texto.json"
     try:
@@ -1498,7 +1505,7 @@ def texto_de_censura(album, imagen, cliente):
     except (OSError, ValueError, TypeError):
         pass
     try:
-        texto = censura_portadas.buscar_texto(imagen, cliente)
+        texto = censura_portadas.buscar_texto(imagen, cliente, plazo)
     except censura_portadas.ErrorDeCensura:
         return []
     if texto is None:
@@ -1562,11 +1569,14 @@ def vista_para_el_celular(imagen, destino):
 def censurar(carpeta, intento, cliente=None):
     """Busca con el modelo local qué tapar de la portada y deja la candidata censurada.
 
-    Intento 1 mira la imagen entera, el 2 cuatro pedazos y del 3 en adelante nueve más la entera.
-    Suma las cajas de los intentos anteriores: la censura solo crece. La sangre, las heridas y el
-    gore sin nombre no se tapan ni se anuncian, tampoco los que anotó un intento anterior. El margen
-    de las cajas no tapa las letras (el logo, el título): se preguntan una vez por álbum, solo si
-    hay algo que tapar. Solo lee la portada y escribe en `DIR_CENSURA_DATOS`: nada cambia dentro de la carpeta del álbum hasta `aceptar_censura`, y
+    El intento 1 mira nueve pedazos y la imagen entera; del 2 en adelante, 16 más chicos y la
+    entera. Se pregunta una vez si la portada es una foto o arte, y cada caja detectada se confirma
+    en un recorte: solo se tapa lo confirmado. La sangre, las heridas y el gore sin nombre no se
+    tapan ni se anuncian. El cadáver se tapa entero y sin margen solo en una foto; en arte, nunca el
+    cuerpo entero. Suma las cajas confirmadas de los intentos anteriores (`confirmadas_N.json`): la
+    censura solo crece. El margen de las demás cajas no tapa las letras (el logo, el título): se
+    preguntan una vez por álbum, solo si hay algo que tapar. Solo lee la portada y escribe en
+    `DIR_CENSURA_DATOS`: nada cambia dentro de la carpeta del álbum hasta `aceptar_censura`, y
     repetir un intento (el servicio se reinició a mitad) reemplaza sus cajas. Nunca corre con un
     render ni con la narración de los videos por país en marcha, y al terminar descarga el modelo
     de la GPU, haya salido bien o mal.
@@ -1589,11 +1599,11 @@ def censurar(carpeta, intento, cliente=None):
     cliente = cliente or censura_portadas.ClienteOllama()
     fallo = None
     try:
-        busqueda = censura_portadas.buscar_cajas(imagen, intento, cliente)
-        nuevas = [caja for caja in busqueda.cajas if censura_portadas.se_tapa(caja[0])]
-        anteriores = [caja for caja in cajas_de_censura(album, intento - 1) if censura_portadas.se_tapa(caja[0])]
-        marcadas = [caja[1:] for caja in [*anteriores, *nuevas]]
-        texto = texto_de_censura(album, imagen, cliente) if marcadas else []
+        plazo = censura_portadas.Plazo()
+        analisis = censura_portadas.analizar(imagen, intento, cliente, plazo=plazo)
+        nuevas = analisis.cajas
+        todas = [*cajas_de_censura(album, intento - 1), *nuevas]
+        texto = texto_de_censura(album, imagen, cliente, plazo) if todas else []
     except censura_portadas.ErrorDeCensura as exc:
         fallo = exc
     finally:
@@ -1606,7 +1616,11 @@ def censurar(carpeta, intento, cliente=None):
 
     datos = datos_de_censura(album)
     datos.mkdir(parents=True, exist_ok=True)
-    zonas = censura_portadas.ampliar_cajas(marcadas, *imagen.size)
+    # Todo lo confirmado se marca; el margen crece solo en lo que no es un cadáver.
+    marcadas = [caja[1:5] for caja in todas]
+    cadaveres = [caja[1:5] for caja in todas if caja[5] == "cadaver"]
+    resto = [caja[1:5] for caja in todas if caja[5] != "cadaver"]
+    zonas = [*censura_portadas.ampliar_cajas(resto, *imagen.size), *cadaveres]
     candidata = datos / "candidata.png"
     pintada = censura_portadas.pintar_cajas(imagen, zonas, texto, marcadas) if zonas else None
     if pintada:
@@ -1618,7 +1632,7 @@ def censurar(carpeta, intento, cliente=None):
     if pintada:
         censurada = vista_para_el_celular(pintada, datos / "vista_censurada.jpg")
     # Lo último: con las cajas anotadas, el intento cuenta como hecho.
-    escribir_json(datos / f"cajas_{intento}.json", [list(caja) for caja in nuevas])
+    escribir_json(datos / f"confirmadas_{intento}.json", [list(caja) for caja in nuevas])
     etiquetas = []
     for caja in nuevas:
         legible = censura_portadas.etiqueta_legible(caja[0])
@@ -1632,8 +1646,10 @@ def censurar(carpeta, intento, cliente=None):
         "nuevas": len(nuevas),
         "zonas": censura_portadas.contar_zonas(zonas),
         "texto": len(texto),
-        "pedazos": busqueda.pedazos,
-        "sin_leer": busqueda.sin_leer,
+        "pedazos": analisis.pedazos,
+        "sin_leer": analisis.sin_leer,
+        "foto": analisis.foto,
+        "sin_confirmar": analisis.sin_confirmar,
         "original": str(original),
         "censurada": str(censurada) if censurada else None,
         "descargado": descargado,
@@ -1667,7 +1683,8 @@ def aceptar_censura(carpeta):
     carpeta, error = carpeta_de_censura(carpeta)
     if error:
         return error
-    analizado = any(datos.glob("cajas_*.json"))
+    # Un análisis de la versión anterior (cajas_N.json) también dejó una candidata que se puede aceptar.
+    analizado = any(datos.glob("confirmadas_*.json")) or any(datos.glob("cajas_*.json"))
     candidata = datos / "candidata.png"
     if not analizado:
         return {"ok": False, "motivo": "sin_analisis", "album": album}
@@ -4192,7 +4209,7 @@ def parse_args(argv=None):
         "censurar", help="Busca con el modelo local qué tapar de la portada y deja una candidata."
     )
     p.add_argument("--carpeta", required=True, help="Carpeta del álbum en Censura/.")
-    p.add_argument("--intento", type=int, default=1, help="1: imagen entera; 2: 2x2 pedazos; 3 o más: 3x3 y la entera.")
+    p.add_argument("--intento", type=int, default=1, help="1: 3x3 pedazos y la entera; 2 o más: 4x4 pedazos y la entera.")
 
     p = sub.add_parser(
         "aceptar_censura", help="Pone la portada censurada en el álbum y lo devuelve a su origen."

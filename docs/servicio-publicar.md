@@ -261,18 +261,19 @@ fewer sexual zones on 2026-11-13. The question lists what was found in Spanish (
 - Blood, wounds and boxes labeled only "gore" are not covered or listed (`se_tapa`), even when an
   earlier attempt saved them. Changed on 2026-12-04: on Implied - Life To Die the model boxed
   "blood" over half the cover and every attempt came out all black, title and logo included. The
-  user: "yo solo quiero que censure esto", the naked, opened torso. `OLLAMA_HOST` is read as the ollama CLI reads it: with no scheme and no
-port it goes to port 11434.
-- Attempt 1 sends the whole cover, attempt 2 four overlapping 2×2 pieces (60 % of the side each),
-  attempt 3 and later nine 3×3 pieces plus the whole cover. NudeNet found nothing on the two
-  painted covers tried on 2026-11-13; Qwen found one of them only in the 2×2 pieces.
-- Each box grows by half its width and height on every side (`MARGEN_CENSURA`), but never more
-  than 8 % of the cover's short side (`MARGEN_CENSURA_TOPE`), so a tall box over a torso does not
+  user: "yo solo quiero que censure esto", the naked, opened torso.
+- `OLLAMA_HOST` is read as the ollama CLI reads it: with no scheme and no port it goes to port
+  11434.
+- Attempt layout (changed on 2026-12-04, see "More precise" below): attempt 1 sends nine
+  overlapping 3×3 pieces (45 % of the side each) plus the whole cover; attempt 2 and later, sixteen
+  4×4 pieces (35 %) plus the whole cover. NudeNet found nothing on the two painted covers tried on
+  2026-11-13; Qwen found one of them only in the pieces.
+- Each box grows by `MARGEN_CENSURA` (15 % of its width and height on every side), but never more
+  than 2 % of the cover's short side (`MARGEN_CENSURA_TOPE`), so a tall box over a torso does not
   reach the logo or the title. Each box is filled solid black on its own: never blur or pixelation,
   which a classifier sees through. Boxes are no longer merged into the rectangle around them (two
   boxes in a diagonal covered everything in between); boxes that touch still leave no gap, and they
-  count as one zone in the message. A new attempt adds its boxes to the earlier ones, so the
-  censorship only grows.
+  count as one zone in the message. A corpse box gets no margin at all.
 - The margin never covers lettering (`buscar_texto`, `texto_de_censura`). When an attempt has
   something to cover, a third question asks once for the whole cover where the band logo, the album
   title and any other text are, and the answer is kept in `texto.json` for the next attempts. Inside
@@ -281,12 +282,42 @@ port it goes to port 11434.
   covers as before and the next attempt asks again. Added on 2026-12-04. On Chainsaw Dismemberment -
   Exquisite Corpse the corpse box started just below the title, and its margin covered the title.
 - The candidate and its boxes live in `data/agente/censura/`: nothing changes inside the album
-  folder until Aceptar. An analysis stops after 25 min (`PRESUPUESTO_ANALISIS_S`).
+  folder until Aceptar. An analysis stops after 25 min (`PRESUPUESTO_ANALISIS_S`); the photo
+  question, every detection, every confirmation and the lettering question count against it.
 - A piece where either reply cannot be read does not drop the other boxes, but it is counted:
   `censurar` returns `pedazos` and `sin_leer`, and if no reply can be read the attempt fails. A
   reply with items but no usable box counts as unreadable, not as "nothing to cover"; a bare
   object (no list around it) counts as one box. A reply whose JSON is cut off, has a stray comma
   or is followed by a second value is unreadable too: no box is taken from inside it.
+
+More precise (2026-12-04). The user, after the six open questions came out wrong (the black covered
+most of Tranq Wound, Holy Co$t, Chainsaw Dismemberment and Malignancy; on Waifu Smashed the explicit
+parts stayed visible): "Es que no censuraron bien, puedes volver analizarlos y volver a preguntarme
+pero esta vez que sea mas preciso". Whole-body "corpse" boxes and genitals hallucinated in one piece
+(kept forever by every later attempt) were the cause. Now:
+- Photo or art (`PROMPT_FOTO`, `es_foto`): asked once per analysis, on the whole cover. An answer
+  that cannot be read counts as a photo: when in doubt, cover.
+- Each detected box is sorted by its label (`categoria_de`): sexual (penis, testicles, vulva, anus,
+  nipple, genitals, and any label it does not recognize), visceras, or cadaver (corpses and severed
+  parts). Blood, wounds and "gore" are never covered. A box that overlaps (IoU > 0.5) an earlier
+  one of the same category is the same zone and is dropped.
+- Confirmation (`confirmar_caja`, `PROMPT_CONFIRMAR`): one call per box, on a crop centered on it,
+  twice its size per side and at least 25 % of the cover's short side. The model must see the thing
+  clearly and gives a tight box in the crop. Sexual: only the tight boxes are covered; none means the
+  detection was false. Visceras and cadaver: the model only says yes or no, and the covered boxes
+  are the detected one plus the tight ones. An answer that cannot be read keeps the detected box and
+  counts in `sin_confirmar`. A final box that overlaps (IoU > 0.5) one already kept is dropped.
+- Corpses. User's answer: "Real entero, dibujo no (Recomendado)". Its option text: "Un cadáver
+  fotografiado (como Chainsaw) se tapa entero, con una caja ajustada y sin margen. En pinturas y
+  dibujos nunca se tapa el cuerpo entero, solo genitales, pezones, ano y vísceras abiertas." So a
+  cadaver box is a candidate only on a photo, and is painted as it is, with no margin. On art it is
+  dropped without asking.
+- Accumulation: each attempt writes only its confirmed boxes to `confirmadas_N.json`
+  (`[label, x1, y1, x2, y2, category]`), and a new attempt adds those of `confirmadas_1..N-1`, so the
+  censorship still only grows, but only with what was confirmed. The `cajas_N.json` of the old
+  analysis hold unconfirmed boxes and are never read again (Aceptar still takes an old analysis as
+  done, so a question left open before this change can be accepted).
+- `censurar` returns the same keys as before plus `foto` and `sin_confirmar`.
 
 When it ends, the original comes as a photo and then the censored one, with "✅ Aceptar",
 "🔁 Volver a analizar" (the next attempt) and "🗑 Eliminar". With nothing found, the question
