@@ -436,6 +436,27 @@ class ClienteOllama:
         except (ValueError, KeyError, TypeError) as exc:
             raise ErrorDeCensura("respuesta_invalida", "Ollama contestó algo que no es un mensaje") from exc
 
+    def cargar(self, timeout_s=ESPERA_LLAMADA_S):
+        """Carga el modelo sin preguntarle nada y confirma que entró entero en la GPU.
+
+        Si /api/ps dice que una parte quedó en la CPU, sale `gpu_ocupada`: así cada pregunta tarda
+        minutos y la computadora se traba (2026-12-05, 84 % en la GPU con un render de Blender al
+        lado). Quien llama lo descarga. Si /api/ps no dice cuánto ocupa, sigue.
+        """
+        self._pedir("post", "/api/generate", timeout_s, json={"model": self.modelo, "keep_alive": KEEP_ALIVE_ENTRE_LLAMADAS})
+        try:
+            modelos = self._pedir("get", "/api/ps", 10).json().get("models") or []
+        except (ValueError, AttributeError):
+            return
+        for modelo in modelos:
+            if self.modelo not in (modelo.get("model"), modelo.get("name")):
+                continue
+            total, en_gpu = modelo.get("size") or 0, modelo.get("size_vram") or 0
+            if total and en_gpu < total:
+                raise ErrorDeCensura(
+                    "gpu_ocupada", f"el modelo entró {100 * en_gpu / total:.0f} % en la GPU y el resto en la CPU"
+                )
+
     def esta_cargado(self):
         """True si /api/ps todavía lista el modelo. Sin Ollama no hay nada cargado."""
         try:

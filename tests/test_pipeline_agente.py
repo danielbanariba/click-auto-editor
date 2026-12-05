@@ -355,6 +355,8 @@ class TestOrigenes(unittest.TestCase):
             mock.patch.object(pa, "render_en_curso", return_value=False),
             mock.patch.object(pa, "analisis_en_curso", return_value=False),
             mock.patch.object(pa, "narracion_en_curso", return_value=False),
+            # Nunca la GPU real: el modelo falso entra entero.
+            mock.patch.object(pa, "vram_libre_mib", return_value=24_000),
             mock.patch.object(pa, "REGISTRO_PUBLICADOS", self.tmp / "ya_publicados.tsv"),
             mock.patch.object(pa, "DIR_YA_PUBLICADOS", self.tmp / "Ya publicados"),
             # Nunca la lista ni la carpeta reales: la lista del repo podría apartar un álbum de prueba.
@@ -1442,6 +1444,22 @@ class TestRetomar(unittest.TestCase):
         self.assertGreater(time.monotonic() - inicio, 1.0)
 
 
+class TestVramLibre(unittest.TestCase):
+    """`vram_libre_mib`, que decide si el modelo de la censura entra entero en la GPU."""
+
+    def test_lee_la_vram_libre_de_nvidia_smi_y_si_no_puede_devuelve_none(self):
+        # Defecto: leer mal la salida (unidades, varias GPU) haría esperar o cargar a destiempo.
+        salida = SimpleNamespace(stdout="15797\n812\n", returncode=0)
+        with mock.patch.object(pa.subprocess, "run", return_value=salida) as correr:
+            self.assertEqual(pa.vram_libre_mib(), 15797)
+        self.assertIn("--query-gpu=memory.free", correr.call_args.args[0])
+        for falla in (FileNotFoundError("nvidia-smi"), subprocess.TimeoutExpired("nvidia-smi", 15)):
+            with mock.patch.object(pa.subprocess, "run", side_effect=falla):
+                self.assertIsNone(pa.vram_libre_mib())
+        with mock.patch.object(pa.subprocess, "run", return_value=SimpleNamespace(stdout="N/A\n", returncode=0)):
+            self.assertIsNone(pa.vram_libre_mib())
+
+
 class TestCensura(unittest.TestCase):
     """`a_censura`, `censurar` y `aceptar_censura`: la portada censurada de un álbum, con el modelo falso."""
 
@@ -2002,6 +2020,41 @@ class TestCensura(unittest.TestCase):
 
         self.assertEqual(resultado, {"ok": False, "motivo": "narracion_en_curso"})
         self.assertEqual(ollama.pedidos, [])
+
+    def test_sin_vram_libre_para_el_modelo_entero_no_lo_carga(self):
+        # Defecto (2026-12-05, «cuando le pongo censurar la computadora se empieza a poner super
+        # lenta»): con un render de Blender en la GPU, el modelo quedaba 16 % en la CPU y trababa todo.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        ollama = OllamaFalso().parchar(self)
+
+        with mock.patch.object(pa, "vram_libre_mib", return_value=pa.VRAM_LIBRE_CENSURA_MIB - 1):
+            resultado = pa.censurar(carpeta, 1)
+
+        self.assertEqual((resultado["ok"], resultado["motivo"]), (False, "gpu_ocupada"))
+        self.assertEqual(ollama.pedidos, [])
+        self.assertFalse((self.datos / pa.slug(carpeta.name) / "confirmadas_1.json").exists())
+
+    def test_si_el_modelo_entra_a_medias_en_la_gpu_lo_descarga_sin_preguntarle_nada(self):
+        # Defecto: si la VRAM libre no alcanza por poco, Ollama pone una parte en la CPU igual.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        ollama = OllamaFalso(en_gpu=0.84).parchar(self)
+
+        resultado = pa.censurar(carpeta, 1)
+
+        self.assertEqual((resultado["ok"], resultado["motivo"], resultado["descargado"]), (False, "gpu_ocupada", True))
+        self.assertIn("84 %", resultado["detalle"])
+        self.assertEqual(ollama.chats(), [])
+        self.assertFalse(ollama.cargado)
+
+    def test_si_no_se_puede_leer_la_vram_analiza_igual(self):
+        # Defecto: sin nvidia-smi (o con su salida ilegible) la censura no correría nunca.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+
+        with mock.patch.object(pa, "vram_libre_mib", return_value=None):
+            resultado = self.censurar(carpeta, 1, self.PENE, confirmar=self.CONFIRMA)
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(resultado["encontradas"], ["pene"])
 
     def test_censurar_solo_analiza_albumes_de_censura(self):
         # Defecto: un `--carpeta` mal pasado analizaría (y escribiría datos de) cualquier carpeta.

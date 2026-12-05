@@ -69,6 +69,7 @@ from config import (
     SSD_TEMP_DIR,
     VIDEO_HEIGHT,
     VIDEO_WIDTH,
+    VRAM_LIBRE_CENSURA_MIB,
 )
 import censura_portadas
 import registro_publicados
@@ -747,6 +748,19 @@ def analisis_en_curso():
 def narracion_en_curso():
     """True si narra el modelo de voz de los videos por país, lo haya lanzado quien sea."""
     return _python_corre(lambda argumentos: any(a.endswith(SCRIPT_NARRACION_PAIS) for a in argumentos))
+
+
+def vram_libre_mib():
+    """La VRAM libre de la GPU en MiB según nvidia-smi (la mayor, si hay varias); None si no se puede
+    leer. Ve también lo que ocupan otros programas, como un render de Blender."""
+    try:
+        salida = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=15, check=True,
+        ).stdout
+        return max(int(linea) for linea in salida.split())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
 
 
 def limpiar_temporales_render():
@@ -1581,7 +1595,8 @@ def censurar(carpeta, intento, cliente=None):
     `DIR_CENSURA_DATOS`: nada cambia dentro de la carpeta del álbum hasta `aceptar_censura`, y
     repetir un intento (el servicio se reinició a mitad) reemplaza sus cajas. Nunca corre con un
     render ni con la narración de los videos por país en marcha, y al terminar descarga el modelo
-    de la GPU, haya salido bien o mal.
+    de la GPU, haya salido bien o mal. Tampoco corre si el modelo no entra entero en la GPU
+    (`gpu_ocupada`): con una parte en la CPU cada pregunta tarda minutos y la computadora se traba.
     """
     carpeta, error = carpeta_de_censura(carpeta)
     if error:
@@ -1591,6 +1606,13 @@ def censurar(carpeta, intento, cliente=None):
         return {"ok": False, "motivo": "render_en_curso"}
     if narracion_en_curso():
         return {"ok": False, "motivo": "narracion_en_curso"}
+    # Sin poder leerla no se frena: la carga de abajo igual mira si el modelo entró entero.
+    libre = vram_libre_mib()
+    if libre is not None and libre < VRAM_LIBRE_CENSURA_MIB:
+        return {
+            "ok": False, "motivo": "gpu_ocupada", "album": album, "intento": intento,
+            "detalle": f"{libre} MiB libres en la GPU, y el modelo necesita {VRAM_LIBRE_CENSURA_MIB}",
+        }
     portada = elegir_portada(carpeta)
     if portada is None:
         return {"ok": False, "motivo": "sin_portada", "album": album, "intento": intento}
@@ -1601,6 +1623,7 @@ def censurar(carpeta, intento, cliente=None):
     cliente = cliente or censura_portadas.ClienteOllama()
     fallo = None
     try:
+        cliente.cargar()
         plazo = censura_portadas.Plazo()
         analisis = censura_portadas.analizar(imagen, intento, cliente, plazo=plazo)
         nuevas = analisis.cajas

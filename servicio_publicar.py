@@ -53,6 +53,10 @@ ESPERA_TELEGRAM_S = 20
 # y las tareas terminadas se atienden recién al volver.
 PAUSA_TELEGRAM_MAX_S = 60
 REINTENTO_S = 30 * 60
+# Cada cuánto se vuelve a probar un análisis de portada que no entró en la GPU (`gpu_ocupada`).
+# Sin espera, el servicio lo relanzaría en cada vuelta: con VRAM justa cargaría y descargaría el
+# modelo sin parar.
+ESPERA_GPU_CENSURA_S = 5 * 60
 # YouTube cuenta las subidas del canal de las últimas 24 horas. Con el límite, el primer
 # reintento es cuando la subida más vieja de esas 24 h las cumple (más un margen); los que
 # siguen, cada hora hasta que entre.
@@ -665,6 +669,8 @@ class Servicio:
         self.album_pausado_hasta = 0.0
         # Hora de pared hasta la que no se busca otro video propio para ofrecer.
         self.original_pausado_hasta = 0.0
+        # Hora de pared hasta la que no se lanza otro análisis de portada: el último no entró en la GPU.
+        self.censura_en_espera_hasta = 0.0
         # Álbum cuyo render se lanzó durante una subida: al terminar no se verifica enseguida.
         self.render_adelantado = None
         self.avisos = set()
@@ -844,6 +850,8 @@ class Servicio:
         # el primero en terminar lo descargaría de la GPU con el otro a mitad. Con la narración de
         # los videos por país cargada, el modelo no entra.
         if pa.render_en_curso() or pa.analisis_en_curso() or pa.narracion_en_curso():
+            return
+        if self.ahora() < self.censura_en_espera_hasta:
             return
         self.lanzar_paso("censurar", "--carpeta", pendiente["carpeta"], "--intento", str(pendiente["intento"]))
 
@@ -1509,6 +1517,18 @@ class Servicio:
         if motivo in ("render_en_curso", "narracion_en_curso"):
             # Se resuelve solo cuando termine el render o la narración: el análisis sigue en cola.
             return
+        if motivo == "gpu_ocupada":
+            # Otro programa (un render de Blender, por ejemplo) tiene la VRAM. El análisis sigue en
+            # cola y se vuelve a probar en unos minutos; se avisa una vez, no en cada prueba.
+            self.censura_en_espera_hasta = self.ahora() + ESPERA_GPU_CENSURA_S
+            self.avisar_una_vez(
+                "gpu_ocupada",
+                f"⏳ La portada de {album} espera a que se libere la GPU ({resultado.get('detalle') or motivo}). "
+                "Otro programa la está usando, y con el modelo a medias en la CPU la computadora se traba. "
+                f"Vuelvo a probar cada {ESPERA_GPU_CENSURA_S // 60} minutos, sin avisar de nuevo.",
+            )
+            return
+        self.avisos.discard("gpu_ocupada")
         if resultado.get("descargado") is False:
             self.avisar(
                 f"⚠️ El modelo que analizó la portada de {album} sigue cargado en la GPU. Un render "

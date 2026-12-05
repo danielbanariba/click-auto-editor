@@ -1073,6 +1073,27 @@ class TestCensurar(BaseServicio):
 
         self.assertEqual(len(self.lanzador.lanzados("censurar")), 2)
 
+    def test_sin_vram_para_el_modelo_el_analisis_espera_en_cola_y_avisa_una_sola_vez(self):
+        # Defecto (2026-12-05): con otro programa en la GPU el modelo corría a medias en la CPU y
+        # trababa la computadora; volver a lanzarlo en cada vuelta lo cargaría y descargaría sin parar.
+        self.mandar_a_censura()
+        avisos = len(self.telegram.mensajes)
+        ocupada = {"ok": False, "motivo": "gpu_ocupada", "detalle": "15797 MiB libres", "album": "Banda - Disco"}
+
+        self.lanzador.terminar("censurar", ocupada)
+        self.servicio.paso()
+        self.servicio.paso()
+        self.assertEqual(len(self.lanzador.lanzados("censurar")), 1)
+        self.assertEqual(len(self.telegram.mensajes), avisos + 1)
+        self.assertIn("GPU", self.telegram.mensajes[-1]["texto"])
+
+        self.ahora += sp.ESPERA_GPU_CENSURA_S
+        self.servicio.paso()
+        self.assertEqual(len(self.lanzador.lanzados("censurar")), 2)
+        self.lanzador.terminar("censurar", ocupada)
+        self.servicio.paso()
+        self.assertEqual(len(self.telegram.mensajes), avisos + 1)
+
     def test_un_reinicio_a_mitad_del_analisis_lo_vuelve_a_lanzar(self):
         # Defecto: perder el análisis y dejar el álbum en Censura/ sin que nadie lo vuelva a mirar.
         self.mandar_a_censura()
