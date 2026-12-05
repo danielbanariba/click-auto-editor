@@ -1514,6 +1514,12 @@ class Servicio:
             log.warning("Terminó el análisis de %s, que ya no está en el estado", album)
             return
         motivo = resultado.get("motivo")
+        # Antes que todo: un modelo que quedó cargado se avisa aunque el análisis siga en cola.
+        if resultado.get("descargado") is False:
+            self.avisar(
+                f"⚠️ El modelo que analizó la portada de {album} sigue cargado en la GPU. Un render "
+                "ahora puede fallar por falta de memoria: revisá `ollama ps`."
+            )
         if motivo in ("render_en_curso", "narracion_en_curso"):
             # Se resuelve solo cuando termine el render o la narración: el análisis sigue en cola.
             return
@@ -1529,11 +1535,6 @@ class Servicio:
             )
             return
         self.avisos.discard("gpu_ocupada")
-        if resultado.get("descargado") is False:
-            self.avisar(
-                f"⚠️ El modelo que analizó la portada de {album} sigue cargado en la GPU. Un render "
-                "ahora puede fallar por falta de memoria: revisá `ollama ps`."
-            )
         intento = resultado.get("intento") or int(valor(argumentos, "--intento"))
         entrada["paso"] = "pregunta"
         if resultado.get("ok"):

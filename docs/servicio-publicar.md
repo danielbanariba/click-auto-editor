@@ -385,9 +385,15 @@ Other programs can hold the GPU too, such as a Blender render from another proje
 returns `gpu_ocupada` when the model would not fit whole in the GPU, in two cases:
 
 - Before loading: `nvidia-smi` reports less than `VRAM_LIBRE_CENSURA_MIB` (18 400 MiB) free
-  (`vram_libre_mib`). If `nvidia-smi` cannot be read, the analysis goes on to the next check.
+  (`vram_libre_mib`). If `nvidia-smi` cannot be read, the analysis goes on to the next check. VRAM
+  the model itself already holds counts as free (`vram_en_uso_mib`): after a restart in the middle
+  of an analysis, the model stays loaded for a few seconds.
 - After loading: `ClienteOllama.cargar` loads the model without a question and reads `/api/ps`. If
-  `size_vram` is below `size`, part of the model went to the CPU, and the model is unloaded.
+  `size_vram` is below `size`, part of the model went to the CPU, and the model is unloaded. If
+  `/api/ps` cannot be read, the analysis goes on.
+
+A model left loaded after a failed unload is reported ("sigue cargado en la GPU"), even when the
+analysis stays queued waiting for the GPU.
 
 The service keeps the analysis queued and tries again every `ESPERA_GPU_CENSURA_S` (5 min). It sends
 one Telegram notice per wait, not one per try. Added on 2026-12-05, after "cuando le pongo censurar

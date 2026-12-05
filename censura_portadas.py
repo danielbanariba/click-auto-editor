@@ -444,18 +444,27 @@ class ClienteOllama:
         lado). Quien llama lo descarga. Si /api/ps no dice cuánto ocupa, sigue.
         """
         self._pedir("post", "/api/generate", timeout_s, json={"model": self.modelo, "keep_alive": KEEP_ALIVE_ENTRE_LLAMADAS})
+        cargado = self._cargado()
+        total, en_gpu = cargado.get("size") or 0, cargado.get("size_vram") or 0
+        if total and en_gpu < total:
+            raise ErrorDeCensura(
+                "gpu_ocupada", f"el modelo entró {100 * en_gpu / total:.0f} % en la GPU y el resto en la CPU"
+            )
+
+    def _cargado(self):
+        """Lo que /api/ps dice del modelo cargado; {} si no está o no se puede leer."""
         try:
             modelos = self._pedir("get", "/api/ps", 10).json().get("models") or []
-        except (ValueError, AttributeError):
-            return
-        for modelo in modelos:
-            if self.modelo not in (modelo.get("model"), modelo.get("name")):
-                continue
-            total, en_gpu = modelo.get("size") or 0, modelo.get("size_vram") or 0
-            if total and en_gpu < total:
-                raise ErrorDeCensura(
-                    "gpu_ocupada", f"el modelo entró {100 * en_gpu / total:.0f} % en la GPU y el resto en la CPU"
-                )
+        except (ErrorDeCensura, ValueError, AttributeError):
+            return {}
+        return next(
+            (m for m in modelos if isinstance(m, dict) and self.modelo in (m.get("model"), m.get("name"))), {}
+        )
+
+    def vram_en_uso_mib(self):
+        """La VRAM que ya ocupa este modelo, en MiB: 0 si no está cargado. Cuenta como libre para él
+        (2026-12-05: tras un reinicio a mitad del análisis, el modelo sigue cargado unos segundos)."""
+        return (self._cargado().get("size_vram") or 0) // 2**20
 
     def esta_cargado(self):
         """True si /api/ps todavía lista el modelo. Sin Ollama no hay nada cargado."""

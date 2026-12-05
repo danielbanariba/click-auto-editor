@@ -42,7 +42,7 @@ import subir_video.authenticate as auth
 from fuentes import metal_tracker as fuente_mt
 from fuentes import torrent as fuente_torrent
 from senales import metal_tracker as senal_mt
-from tests.test_censura_portadas import OllamaFalso, respuesta_con
+from tests.test_censura_portadas import OllamaFalso, RespuestaFalsa, respuesta_con
 
 TZ = timezone(timedelta(hours=-6))
 # Antes de que los tests la reemplacen por un falso: la prueba de verdad la busca en /proc.
@@ -2045,6 +2045,34 @@ class TestCensura(unittest.TestCase):
         self.assertIn("84 %", resultado["detalle"])
         self.assertEqual(ollama.chats(), [])
         self.assertFalse(ollama.cargado)
+
+    def test_la_vram_que_ya_ocupa_el_propio_modelo_cuenta_como_libre(self):
+        # Defecto (revisión del 2026-12-05): tras un reinicio a mitad del análisis el modelo sigue
+        # cargado, y contarlo como de otro programa hacía esperar sin motivo.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        ollama = OllamaFalso(entera=[self.PENE], confirmar=self.CONFIRMA).parchar(self)
+        ollama.cargado = True
+
+        with mock.patch.object(pa, "vram_libre_mib", return_value=4_000):
+            resultado = pa.censurar(carpeta, 1)
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(resultado["encontradas"], ["pene"])
+
+    def test_si_ollama_no_dice_que_tiene_cargado_analiza_igual(self):
+        # Defecto: un /api/ps que falla tiraba el análisis entero, y antes no se consultaba al cargar.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        ollama = OllamaFalso(entera=[self.PENE], confirmar=self.CONFIRMA).parchar(self)
+        respuestas = iter([RespuestaFalsa(500, {"error": "no"})])  # solo la de la carga falla
+
+        def ps(url, timeout=None):
+            return next(respuestas, None) or ollama.get(url, timeout)
+
+        with mock.patch.object(pa, "vram_libre_mib", return_value=None), mock.patch.object(requests, "get", ps):
+            resultado = pa.censurar(carpeta, 1)
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(resultado["encontradas"], ["pene"])
 
     def test_si_no_se_puede_leer_la_vram_analiza_igual(self):
         # Defecto: sin nvidia-smi (o con su salida ilegible) la censura no correría nunca.

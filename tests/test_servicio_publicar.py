@@ -1094,6 +1094,19 @@ class TestCensurar(BaseServicio):
         self.servicio.paso()
         self.assertEqual(len(self.telegram.mensajes), avisos + 1)
 
+    def test_un_modelo_que_quedo_cargado_se_avisa_aunque_el_analisis_espere_la_gpu(self):
+        # Defecto (revisión del 2026-12-05): el aviso de «sigue cargado» venía después de la salida
+        # de gpu_ocupada, y el modelo quedaba en la GPU sin que nadie se enterara.
+        self.mandar_a_censura()
+
+        self.lanzador.terminar(
+            "censurar", {"ok": False, "motivo": "gpu_ocupada", "detalle": "entró 84 %", "descargado": False}
+        )
+        self.servicio.paso()
+
+        textos = [m["texto"] for m in self.telegram.mensajes]
+        self.assertTrue(any("sigue cargado en la GPU" in t for t in textos), textos[-2:])
+
     def test_un_reinicio_a_mitad_del_analisis_lo_vuelve_a_lanzar(self):
         # Defecto: perder el análisis y dejar el álbum en Censura/ sin que nadie lo vuelva a mirar.
         self.mandar_a_censura()

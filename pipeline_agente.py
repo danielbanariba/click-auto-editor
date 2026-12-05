@@ -1606,9 +1606,11 @@ def censurar(carpeta, intento, cliente=None):
         return {"ok": False, "motivo": "render_en_curso"}
     if narracion_en_curso():
         return {"ok": False, "motivo": "narracion_en_curso"}
-    # Sin poder leerla no se frena: la carga de abajo igual mira si el modelo entró entero.
+    cliente = cliente or censura_portadas.ClienteOllama()
+    # Sin poder leerla no se frena: la carga de abajo igual mira si el modelo entró entero. Lo que ya
+    # ocupa el propio modelo (un análisis cortado por un reinicio) es lugar suyo, no de otro programa.
     libre = vram_libre_mib()
-    if libre is not None and libre < VRAM_LIBRE_CENSURA_MIB:
+    if libre is not None and libre + cliente.vram_en_uso_mib() < VRAM_LIBRE_CENSURA_MIB:
         return {
             "ok": False, "motivo": "gpu_ocupada", "album": album, "intento": intento,
             "detalle": f"{libre} MiB libres en la GPU, y el modelo necesita {VRAM_LIBRE_CENSURA_MIB}",
@@ -1620,7 +1622,6 @@ def censurar(carpeta, intento, cliente=None):
         imagen = censura_portadas.abrir_portada(portada)
     except censura_portadas.ErrorDeCensura as exc:
         return {"ok": False, "motivo": exc.motivo, "detalle": exc.detalle, "album": album, "intento": intento}
-    cliente = cliente or censura_portadas.ClienteOllama()
     fallo = None
     try:
         cliente.cargar()
