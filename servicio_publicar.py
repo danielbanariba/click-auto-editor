@@ -1516,6 +1516,7 @@ class Servicio:
         album = Path(carpeta).name
         # Antes que todo: un modelo que quedó cargado se avisa aunque el álbum ya no esté o el análisis
         # siga en cola. A lo sumo una vez por hora: con la GPU ocupada se reintenta cada pocos minutos.
+        # Una descarga que sale bien cierra la racha, y la próxima falla avisa enseguida.
         ultimo = self.modelo_cargado_avisado
         if resultado.get("descargado") is False and (ultimo is None or self.ahora() - ultimo >= AVISO_MODELO_CARGADO_S):
             self.modelo_cargado_avisado = self.ahora()
@@ -1523,6 +1524,8 @@ class Servicio:
                 f"⚠️ El modelo que analizó la portada de {album} sigue cargado en la GPU. Un render "
                 "ahora puede fallar por falta de memoria: revisá `ollama ps`."
             )
+        elif resultado.get("descargado") is True:
+            self.modelo_cargado_avisado = None
         entrada = self.estado["censura"].get(album)
         if entrada is None:
             log.warning("Terminó el análisis de %s, que ya no está en el estado", album)

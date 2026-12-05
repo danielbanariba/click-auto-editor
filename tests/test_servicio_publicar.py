@@ -1121,6 +1121,13 @@ class TestCensurar(BaseServicio):
         self.ahora += sp.AVISO_MODELO_CARGADO_S
         reintento()
         self.assertEqual(avisos(), 2)
+        # Una descarga que sale bien cierra la racha: la falla siguiente avisa sin esperar la hora.
+        self.ahora += sp.ESPERA_GPU_CENSURA_S
+        self.servicio.paso()
+        self.lanzador.terminar("censurar", {**cargado, "descargado": True})
+        self.servicio.paso()
+        reintento()
+        self.assertEqual(avisos(), 3)
 
     def test_un_reinicio_a_mitad_del_analisis_lo_vuelve_a_lanzar(self):
         # Defecto: perder el análisis y dejar el álbum en Censura/ sin que nadie lo vuelva a mirar.

@@ -394,7 +394,8 @@ returns `gpu_ocupada` when the model would not fit whole in the GPU, in two case
 
 A model left loaded after a failed unload is reported ("sigue cargado en la GPU"), even when the
 analysis stays queued waiting for the GPU. While that failure repeats, the notice goes out at most
-once an hour (`AVISO_MODELO_CARGADO_S`) instead of on every 5-minute retry.
+once an hour (`AVISO_MODELO_CARGADO_S`) instead of on every 5-minute retry. A clean unload ends the
+streak, so the next failure is reported right away.
 
 The service keeps the analysis queued and tries again every `ESPERA_GPU_CENSURA_S` (5 min). It sends
 one Telegram notice per wait, not one per try. Added on 2026-12-05, after "cuando le pongo censurar
