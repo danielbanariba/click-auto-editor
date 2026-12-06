@@ -71,7 +71,10 @@ from config import (
     SSD_TEMP_DIR,
     VIDEO_HEIGHT,
     VIDEO_WIDTH,
+    PICO_GPU_CENSURA_PCT,
+    USO_GPU_CENSURA_PCT,
     VRAM_LIBRE_CENSURA_MIB,
+    VRAM_PROGRAMA_PESADO_MIB,
 )
 import censura_portadas
 import registro_publicados
@@ -768,6 +771,50 @@ def vram_libre_mib():
         return max(int(linea) for linea in salida.split())
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
+
+
+def uso_gpu_pct(muestras=10, dormir=time.sleep):
+    """(promedio, pico) del uso de la GPU en %, según nvidia-smi, en `muestras` lecturas separadas por un
+    segundo (la GPU más usada en cada una); None si no se puede leer. El promedio ve una carga pareja; el
+    pico, un render en una pausa con la GPU casi quieta (0, 0, 0, 100, 100 promedia 40 %)."""
+    lecturas = []
+    for numero in range(muestras):
+        if numero:
+            dormir(1)
+        try:
+            salida = subprocess.run(
+                ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=15, check=True,
+            ).stdout
+            lecturas.append(max(int(linea) for linea in salida.split()))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+    return round(sum(lecturas) / len(lecturas)), max(lecturas)
+
+
+def programas_pesados_en_gpu(minimo_mib):
+    """[(programa, MiB)] de los procesos de cómputo que retienen `minimo_mib` de VRAM o más, según
+    nvidia-smi, sin contar Ollama (el propio modelo). [] si no se puede leer: no frena. Un nombre que no
+    es UTF-8 (un archivo en Latin-1 abierto en un reproductor) se lee con reemplazos."""
+    try:
+        salida = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, errors="replace", timeout=15, check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    pesados = []
+    for linea in salida.splitlines():
+        # El nombre puede traer comas (los argumentos de Chromium): el pid va primero y la memoria al final.
+        _, _, resto = linea.partition(", ")
+        nombre, _, memoria = resto.rpartition(", ")
+        programa = Path(nombre.split()[0].rstrip(",")).name if nombre.split() else ""
+        # Ollama en cualquier parte del nombre: su runner puede vivir en otra carpeta.
+        if not memoria.strip().isdigit() or "ollama" in nombre.lower():
+            continue
+        if int(memoria) >= minimo_mib:
+            pesados.append((programa, int(memoria)))
+    return pesados
 
 
 def limpiar_temporales_render():
@@ -1990,8 +2037,9 @@ def censurar(carpeta, intento, cliente=None):
     `DIR_CENSURA_DATOS`: nada cambia dentro de la carpeta del álbum hasta `aceptar_censura`, y
     repetir un intento (el servicio se reinició a mitad) reemplaza sus cajas. Nunca corre con un
     render ni con la narración de los videos por país en marcha, y al terminar descarga el modelo
-    de la GPU, haya salido bien o mal. Tampoco corre si el modelo no entra entero en la GPU
-    (`gpu_ocupada`): con una parte en la CPU cada pregunta tarda minutos y la computadora se traba.
+    de la GPU, haya salido bien o mal. Tampoco corre (`gpu_ocupada`) con poca VRAM libre, si el modelo
+    queda en la GPU menos de `FRACCION_GPU_CENSURA`, ni con otro programa reteniendo mucha VRAM o haciendo
+    trabajar la GPU (un render de Blender): al lado de ese render, el modelo trababa la computadora.
     """
     carpeta, error = carpeta_de_censura(carpeta)
     if error:
@@ -2011,6 +2059,19 @@ def censurar(carpeta, intento, cliente=None):
         return {
             "ok": False, "motivo": "gpu_ocupada", "album": album, "intento": intento,
             "detalle": f"{libre} MiB libres en la GPU{suyos}, y el modelo necesita {VRAM_LIBRE_CENSURA_MIB}",
+        }
+    # Sin poder leerlos tampoco se frena.
+    pesados = programas_pesados_en_gpu(VRAM_PROGRAMA_PESADO_MIB)
+    if pesados:
+        return {
+            "ok": False, "motivo": "gpu_ocupada", "album": album, "intento": intento,
+            "detalle": ", ".join(f"{programa} ocupa {mib} MiB de la GPU" for programa, mib in pesados),
+        }
+    uso = uso_gpu_pct()
+    if uso is not None and (uso[0] >= USO_GPU_CENSURA_PCT or uso[1] >= PICO_GPU_CENSURA_PCT):
+        return {
+            "ok": False, "motivo": "gpu_ocupada", "album": album, "intento": intento,
+            "detalle": f"la GPU trabaja para otro programa: {uso[0]} % de promedio, hasta {uso[1]} %",
         }
     portada = elegir_portada(carpeta)
     if portada is None:

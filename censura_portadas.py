@@ -34,7 +34,7 @@ from typing import NamedTuple
 import requests
 from PIL import Image, ImageDraw, ImageOps
 
-from config import MARGEN_CENSURA, MARGEN_CENSURA_TOPE, MODELO_CENSURA
+from config import FRACCION_GPU_CENSURA, MARGEN_CENSURA, MARGEN_CENSURA_TOPE, MODELO_CENSURA
 
 LADO_AL_MODELO = 1024
 LADO_DE_LA_VISTA = 1280
@@ -437,18 +437,20 @@ class ClienteOllama:
             raise ErrorDeCensura("respuesta_invalida", "Ollama contestó algo que no es un mensaje") from exc
 
     def cargar(self, timeout_s=ESPERA_LLAMADA_S):
-        """Carga el modelo sin preguntarle nada y confirma que entró entero en la GPU.
+        """Carga el modelo sin preguntarle nada y confirma que entró en la GPU casi entero.
 
-        Si /api/ps dice que una parte quedó en la CPU, sale `gpu_ocupada`: así cada pregunta tarda
-        minutos y la computadora se traba (2026-12-05, 84 % en la GPU con un render de Blender al
-        lado). Quien llama lo descarga. Si /api/ps no dice cuánto ocupa, sigue.
+        Una parte chica en la CPU solo lo hace más lento: con 83 % en la GPU cada pregunta tardó 3,5
+        veces más y la computadora respondía igual (2026-12-05). Si /api/ps dice que en la GPU quedó
+        menos de `FRACCION_GPU_CENSURA`, sale `gpu_ocupada` y quien llama lo descarga. Si /api/ps no
+        dice cuánto ocupa, sigue.
         """
         self._pedir("post", "/api/generate", timeout_s, json={"model": self.modelo, "keep_alive": KEEP_ALIVE_ENTRE_LLAMADAS})
         cargado = self._cargado()
         total, en_gpu = cargado.get("size") or 0, cargado.get("size_vram") or 0
-        if total and en_gpu < total:
+        if total and en_gpu < total * FRACCION_GPU_CENSURA:
             raise ErrorDeCensura(
-                "gpu_ocupada", f"el modelo entró {100 * en_gpu / total:.0f} % en la GPU y el resto en la CPU"
+                "gpu_ocupada",
+                f"el modelo entró {100 * en_gpu / total:.0f} % en la GPU y necesita al menos {100 * FRACCION_GPU_CENSURA:.0f} %",
             )
 
     def _cargado(self):
