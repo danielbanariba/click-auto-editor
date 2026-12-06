@@ -36,13 +36,15 @@ class OllamaFalso:
     `entera` y `gore_entera` son las de la imagen entera; `respuestas` y `gore`, las de los
     pedazos; `texto`, las del logo y el título; `foto`, la de foto o arte (una sola respuesta,
     por defecto foto); `confirmar`, las de cada recorte, en un dict por categoría
-    ({"sexual": [...], "visceras": [...], "cadaver": [...]}). `tipos` anota qué se preguntó y
+    ({"sexual": [...], "visceras": [...], "cadaver": [...]}); `clase`, las de qué hay en el recuadro
+    rojo (sin respuesta en la lista, contesta algo de la categoría de la última confirmación, así la
+    caja se queda; las imágenes que vio quedan en `vistas_clase`). `tipos` anota qué se preguntó y
     `recortes`, el tamaño de la imagen de cada confirmación.
     """
 
     def __init__(
         self, respuestas=(), ignora_la_descarga=False, gore=(), texto=(), entera=(), gore_entera=(),
-        foto='{"kind": "photo"}', confirmar=None, en_gpu=1.0,
+        foto='{"kind": "photo"}', confirmar=None, en_gpu=1.0, clase=(),
     ):
         # La parte del modelo que /api/ps dice que entró en la GPU; el resto quedó en la CPU.
         self.en_gpu = en_gpu
@@ -53,6 +55,9 @@ class OllamaFalso:
         self.gore_entera = list(gore_entera)
         self.foto = foto
         self.confirmar = {categoria: list(lista) for categoria, lista in (confirmar or {}).items()}
+        self.clase = list(clase)
+        self.vistas_clase = []
+        self.ultima_categoria = None
         self.tipos = []
         self.recortes = []
         self.pedidos = []
@@ -71,6 +76,7 @@ class OllamaFalso:
             cp.PROMPT_PEDAZO: "pedazo",
             cp.PROMPT_GORE_PEDAZO: "gore_pedazo",
             cp.PROMPT_TEXTO: "texto",
+            cp.PROMPT_CLASE: "clase",
         }
         if pregunta in fijas:
             return fijas[pregunta]
@@ -90,8 +96,13 @@ class OllamaFalso:
             elif tipo.startswith("confirmar_"):
                 imagen = Image.open(io.BytesIO(base64.b64decode(json["messages"][0]["images"][0])))
                 self.recortes.append((tipo.removeprefix("confirmar_"), imagen.size))
+                self.ultima_categoria = tipo.removeprefix("confirmar_")
                 cola = self.confirmar.get(tipo.removeprefix("confirmar_"), [])
                 respuesta = cola.pop(0) if cola else "[]"
+            elif tipo == "clase":
+                self.vistas_clase.append(Image.open(io.BytesIO(base64.b64decode(json["messages"][0]["images"][0]))))
+                propia = {"sexual": "penis", "visceras": "internal organs or entrails", "cadaver": "dead body or body parts"}
+                respuesta = self.clase.pop(0) if self.clase else f'{{"class": "{propia[self.ultima_categoria]}"}}'
             else:
                 cola = {
                     "entera": self.entera, "gore_entera": self.gore_entera, "pedazo": self.respuestas,
@@ -233,20 +244,26 @@ class TestPedazos(unittest.TestCase):
         fila = sorted(c for c in trozos if c[1] == 0)
         self.assertTrue(all(a[2] > b[0] for a, b in zip(fila, fila[1:])))
 
-    def test_del_segundo_intento_en_adelante_son_16_pedazos_de_35_por_ciento_mas_la_imagen_entera(self):
-        # Defecto: pedazos que no se superponen parten por la mitad lo que está justo en el corte;
-        # y un segundo intento igual al primero no mira con más detalle.
-        for intento in (2, 3, 7):
+    def test_cada_intento_hasta_el_sexto_corta_la_portada_de_otra_forma(self):
+        # Defecto (2026-12-05): del segundo intento en adelante los pedazos eran siempre los mismos y
+        # el modelo contesta igual (temperatura 0), así que «Volver a analizar» devolvía las mismas
+        # cajas por más veces que se apretara.
+        cortes = [frozenset(c for c, entera in cp.pedazos(1000, 500, intento) if not entera) for intento in range(1, 7)]
+        self.assertEqual(len(set(cortes)), 6)
+
+    def test_en_todo_intento_los_pedazos_cubren_la_portada_y_se_superponen(self):
+        # Defecto: pedazos que no se superponen parten por la mitad lo que está justo en el corte, y
+        # un borde sin pedazo nunca se mira de cerca.
+        for intento in range(1, 13):
             pedazos = cp.pedazos(1000, 500, intento)
-            self.assertEqual(len(pedazos), 17, intento)
-            self.assertEqual([c for c, entera in pedazos if entera], [(0, 0, 1000, 500)])
+            self.assertEqual([c for c, entera in pedazos if entera], [(0, 0, 1000, 500)], intento)
             trozos = [c for c, entera in pedazos if not entera]
-            self.assertEqual(len(trozos), 16)
-            self.assertTrue(all(345 <= c[2] - c[0] <= 355 and 170 <= c[3] - c[1] <= 180 for c in trozos))
-            self.assertEqual((min(c[0] for c in trozos), max(c[2] for c in trozos)), (0, 1000))
-            self.assertEqual((min(c[1] for c in trozos), max(c[3] for c in trozos)), (0, 500))
+            self.assertEqual((min(c[0] for c in trozos), max(c[2] for c in trozos)), (0, 1000), intento)
+            self.assertEqual((min(c[1] for c in trozos), max(c[3] for c in trozos)), (0, 500), intento)
             fila = sorted(c for c in trozos if c[1] == 0)
-            self.assertTrue(all(a[2] > b[0] for a, b in zip(fila, fila[1:])))
+            self.assertTrue(all(a[2] > b[0] for a, b in zip(fila, fila[1:])), intento)
+            columna = sorted((c for c in trozos if c[0] == 0), key=lambda c: c[1])
+            self.assertTrue(all(a[3] > b[1] for a, b in zip(columna, columna[1:])), intento)
 
 
 class TestUrlDeOllama(unittest.TestCase):
@@ -353,6 +370,19 @@ class TestCategoria(unittest.TestCase):
             with self.subTest(etiqueta):
                 self.assertEqual(cp.categoria_de(etiqueta), categoria)
                 self.assertEqual(cp.se_tapa(etiqueta), categoria is not None)
+
+    def test_las_cabezas_y_las_caras_muertas_son_cadaver(self):
+        # Defecto (2026-12-05): la pregunta del gore ahora nombra cabezas cortadas y caras muertas o
+        # mutiladas, y esas etiquetas caían en «sexual»: se confirmaban como genitales, nunca se
+        # veían, y la cabeza quedaba sin tapar.
+        for etiqueta in ("severed head", "dead or mutilated face", "dead or mutilated faces or corpses", "head"):
+            with self.subTest(etiqueta):
+                self.assertEqual(cp.categoria_de(etiqueta), "cadaver")
+        self.assertEqual(cp.categoria_de("penis head"), "sexual")
+        # La sangre y las heridas nunca se tapan, aunque la etiqueta nombre la cara o la cabeza.
+        for etiqueta in ("bloody face", "head wound", "blood on face"):
+            with self.subTest(etiqueta):
+                self.assertIsNone(cp.categoria_de(etiqueta))
 
 
 class TestRecorteDe(unittest.TestCase):
@@ -550,6 +580,69 @@ class TestAnalizar(unittest.TestCase):
 
         self.assertEqual(self.analizar(ollama).cajas, [])
 
+    def test_una_caja_sexual_que_de_cerca_es_una_boca_no_se_tapa(self):
+        # Defecto (2026-12-05, la foto de un hombro con el logo tatuado y una boca): la confirmación
+        # aceptó los labios y el tatuaje como una vulva y la portada salió casi entera en negro.
+        ollama = OllamaFalso(entera=[self.PENE], confirmar={"sexual": [self.PENE]}, clase=['{"class": "mouth or lips"}'])
+
+        analisis = self.analizar(ollama)
+
+        self.assertEqual(analisis.cajas, [])
+        self.assertEqual(ollama.tipos.count("clase"), 1)
+        self.assertEqual(analisis.sin_confirmar, 0)
+
+    def test_de_cerca_una_caja_se_queda_solo_si_el_modelo_ve_algo_que_se_tapa(self):
+        # Defecto (2026-12-05): las cajas de gore sobre una persona viva, un logo o una textura se
+        # tapaban. Y al revés: el gore se nombra de muchas formas (una cabeza cortada en una caja de
+        # cadáver, una persona ensangrentada en una de vísceras), y todas son gore. Lo explícito del
+        # otro grupo (un pene en un cadáver desnudo) también se tapa: ante la duda, tapar.
+        cadaver = respuesta_con(("corpse", (100, 100, 900, 900)))
+        casos = [
+            ("severed head or dead face", True), ("bloody, wounded or murdered person", True),
+            ("internal organs or entrails", True), ("penis", True), ("living person", False),
+            ("text or logo", False), ("tattoo", False),
+        ]
+        for clase, queda in casos:
+            with self.subTest(clase=clase):
+                ollama = OllamaFalso(
+                    gore_entera=[cadaver], confirmar={"cadaver": [cadaver]}, clase=[json.dumps({"class": clase})],
+                )
+
+                analisis = self.analizar(ollama)
+
+                self.assertEqual(analisis.cajas, [("corpse", 100.0, 100.0, 900.0, 900.0, "cadaver")] if queda else [])
+                self.assertEqual(ollama.tipos.count("clase"), 1)
+
+    def test_si_lo_que_hay_de_cerca_no_se_entiende_la_caja_se_tapa_y_se_cuenta(self):
+        # Defecto: tirar una caja confirmada porque la segunda mirada no se pudo leer deja sin tapar
+        # algo que el modelo ya vio dos veces. Ante la duda se tapa, y la pregunta avisa.
+        for respuesta in ("no sé", '{"class": "breast"}'):
+            with self.subTest(respuesta=respuesta):
+                ajustada = respuesta_con(("penis", (400, 400, 600, 600)))
+                ollama = OllamaFalso(entera=[self.PENE], confirmar={"sexual": [ajustada]}, clase=[respuesta])
+
+                analisis = self.analizar(ollama)
+
+                self.assertEqual(analisis.cajas, [("penis", 425.0, 425.0, 475.0, 475.0, "sexual")])
+                self.assertEqual(analisis.sin_confirmar, 1)
+
+    def test_la_segunda_mirada_ve_la_caja_marcada_en_rojo_con_mas_contexto_que_la_confirmacion(self):
+        # Defecto (2026-12-05): sin el recuadro el modelo describe lo más llamativo del recorte, no lo
+        # que está en la caja. Y con el recorte justo de la confirmación, la piel de un hombro
+        # fotografiado salió «female nipple» y «penis»; con el doble de contexto, «other skin».
+        ajustada = respuesta_con(("penis", (400, 400, 600, 600)))  # (425, 425)-(475, 475) en la portada
+        ollama = OllamaFalso(entera=[self.PENE], confirmar={"sexual": [ajustada]})
+
+        self.analizar(ollama)
+
+        # El recorte de (425, 425, 475, 475) es (200, 200, 700, 700): la caja va de 225 a 275 en él.
+        vista = ollama.vistas_clase[0].convert("RGB")
+        self.assertEqual(vista.size, (500, 500))
+        self.assertGreater(vista.size[0], ollama.recortes[0][1][0])
+        rojo = vista.getpixel((225, 250))
+        self.assertTrue(rojo[0] > 150 and rojo[1] < 60 and rojo[2] < 60, rojo)  # rojo, con el ruido del JPEG
+        self.assertTrue(all(v > 200 for v in vista.getpixel((250, 250))))  # adentro no se pinta
+
     def test_un_cadaver_en_una_foto_se_tapa_entero_y_la_confirmacion_repetida_no_lo_duplica(self):
         # Defecto (2026-12-04, Chainsaw Dismemberment): el cadáver fotografiado se tapa entero. Y la
         # caja ajustada que coincide con la detectada no debe sumarse como una segunda caja.
@@ -643,13 +736,15 @@ class TestAnalizar(unittest.TestCase):
                 etiqueta = "penis" if categoria == "sexual" else "entrails"
                 ollama = OllamaFalso(
                     **{detectada: [respuesta_con((etiqueta, (400, 400, 500, 500)))]},
-                    confirmar={categoria: ["no puedo ayudar con eso"]},
+                    confirmar={categoria: ["no puedo ayudar con eso"]}, clase=['{"class": "other"}'],
                 )
 
                 analisis = self.analizar(ollama)
 
                 self.assertEqual(analisis.cajas, [(etiqueta, 400.0, 400.0, 500.0, 500.0, categoria)])
                 self.assertEqual(analisis.sin_confirmar, 1)
+                # Sin confirmación no hay segunda mirada: la caja queda por la duda, no se vuelve a juzgar.
+                self.assertEqual(ollama.tipos.count("clase"), 0)
 
     def test_una_pregunta_de_foto_que_no_se_lee_cuenta_como_foto(self):
         # Defecto: ante la duda no se tapa el cadáver; hay que tapar.
