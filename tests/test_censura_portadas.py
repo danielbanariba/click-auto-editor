@@ -371,6 +371,15 @@ class TestCategoria(unittest.TestCase):
                 self.assertEqual(cp.categoria_de(etiqueta), categoria)
                 self.assertEqual(cp.se_tapa(etiqueta), categoria is not None)
 
+    def test_las_cabezas_y_las_caras_muertas_son_cadaver(self):
+        # Defecto (2026-12-05): la pregunta del gore ahora nombra cabezas cortadas y caras muertas o
+        # mutiladas, y esas etiquetas caían en «sexual»: se confirmaban como genitales, nunca se
+        # veían, y la cabeza quedaba sin tapar.
+        for etiqueta in ("severed head", "dead or mutilated face", "dead or mutilated faces or corpses", "head"):
+            with self.subTest(etiqueta):
+                self.assertEqual(cp.categoria_de(etiqueta), "cadaver")
+        self.assertEqual(cp.categoria_de("penis head"), "sexual")
+
 
 class TestRecorteDe(unittest.TestCase):
     def test_el_recorte_mide_el_doble_de_la_caja_y_al_menos_un_cuarto_del_lado_corto(self):

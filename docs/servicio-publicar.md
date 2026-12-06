@@ -331,9 +331,13 @@ cover) moves the album to `BASE_DIR/Censura/` (`a_censura`, `DIR_CENSURA`) and t
 comes right away: the analysis runs apart and holds back nothing. `censurar --intento N` asks the
 local Qwen 3.6 (`MODELO_CENSURA`, ollama at `OLLAMA_HOST` or `localhost:11434`) two questions about
 each piece of the cover: where a penis, testicles, a vulva, an anus or a female nipple are, painted
-or drawn ones too; and where there is gore: exposed organs or entrails, severed body parts and
-corpses, painted, drawn or photographed (gore added on 2026-11-13: "tambien aplica para imagenes
-gore o cadaveres reales, no solo sexuales"). The two go apart because one question for both found
+or drawn ones too; and where there is gore: exposed organs or entrails, severed body parts,
+severed heads, dead or mutilated faces and corpses, painted, drawn or photographed (gore added on
+2026-11-13: "tambien aplica para imagenes gore o cadaveres reales, no solo sexuales"). Heads and
+faces are named since 2026-12-05: without them one of the four heads of a photographed gore collage
+was never detected. Their labels ("severed head", "dead or mutilated face") count as corpses
+(`ETIQUETAS`), so on a drawn cover they are never covered whole, and the second look below drops
+the face of a living person. The two go apart because one question for both found
 fewer sexual zones on 2026-11-13. The question lists what was found in Spanish (`etiqueta_legible`:
 "pezón", "vísceras", "cadáver"...).
 - Blood, wounds and boxes labeled only "gore" are not covered or listed (`se_tapa`), even when an
@@ -401,7 +405,10 @@ parts stayed visible): "Es que no censuraron bien, puedes volver analizarlos y v
 pero esta vez que sea mas preciso". Whole-body "corpse" boxes and genitals hallucinated in one piece
 (kept forever by every later attempt) were the cause. Now:
 - Photo or art (`PROMPT_FOTO`, `es_foto`): asked once per analysis, on the whole cover. An answer
-  that cannot be read counts as a photo: when in doubt, cover.
+  that cannot be read counts as a photo: when in doubt, cover. Since 2026-12-05 photographed props,
+  sculptures, masks, dolls and special-effects makeup count as a photo. Asked only about "real
+  people", the model called a photographed prop head "art", so its corpse box was dropped before
+  confirmation and the head was never covered, attempt after attempt.
 - Each detected box is sorted by its label (`categoria_de`): sexual (penis, testicles, vulva, anus,
   nipple, genitals, and any label it does not recognize), visceras, or cadaver (corpses and severed
   parts). Blood, wounds and "gore" are never covered. A box already covered by an earlier box of

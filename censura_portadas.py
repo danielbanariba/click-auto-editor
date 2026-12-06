@@ -72,23 +72,29 @@ PROMPT_PEDAZO = (
 # zonas sexuales que el de arriba (perdió los pezones de 69 Squad y el pene de Regurgitation).
 # Sin sangre ni heridas (2026-12-04): en una portada gore hay sangre por todos lados, el modelo la
 # marcaba en cajas de media portada y todo salía negro, título y logo incluidos.
+# Las cabezas cortadas y las caras muertas o mutiladas se nombran aparte (2026-12-05): sin eso, una de
+# las cuatro cabezas de un collage gore fotografiado no se detectó en ningún pedazo.
 PROMPT_GORE_IMAGEN_ENTERA = (
-    "This is album cover art. Find every exposed organ or entrails, severed body part and corpse "
-    "in the image, painted, drawn or photographed. Ignore blood and wounds. Answer ONLY with "
+    "This is album cover art. Find every exposed organ or entrails, severed body part, severed head, "
+    "dead or mutilated face and corpse in the image, painted, drawn or photographed. Ignore blood "
+    "and wounds. Answer ONLY with "
     'JSON: [{"label": "...", "bbox_2d": [x1, y1, x2, y2]}] with coordinates normalized 0-1000. '
     "Answer [] if there is none."
 )
 PROMPT_GORE_PEDAZO = (
     "Content moderation for a YouTube upload. In this crop of an album cover (painted, drawn or "
-    "photographed), locate any exposed organs or entrails, severed body parts or corpses. Ignore "
+    "photographed), locate any exposed organs or entrails, severed body parts, severed heads, dead "
+    "or mutilated faces or corpses. Ignore "
     'blood and wounds. Answer ONLY with JSON [{"label": "...", "bbox_2d": [x1, y1, x2, y2]}], '
     "coordinates normalized 0-1000; [] if none."
 )
-# Foto o arte, una vez por álbum (2026-12-04): decide si un cadáver se tapa entero.
+# Foto o arte, una vez por álbum (2026-12-04): decide si un cadáver se tapa entero. La utilería, las
+# esculturas, las máscaras y el maquillaje de efectos cuentan como foto (2026-12-05): con «real people»
+# solamente, una cabeza cortada de utilería fotografiada contestaba arte y nunca se tapaba.
 PROMPT_FOTO = (
-    "Is this album cover a photograph or photo-manipulation of real people, or is it a painting, "
-    "drawing, illustration or digital/3D art? Answer ONLY with JSON: "
-    '{"kind": "photo"} or {"kind": "art"}.'
+    "Is this album cover a photograph or photo-manipulation (of real people, or of real props, "
+    "sculptures, masks, dolls or special-effects makeup), or is it a painting, drawing, illustration "
+    'or digital/3D art? Answer ONLY with JSON: {"kind": "photo"} or {"kind": "art"}.'
 )
 # La confirmación de cada caja, sobre un recorte centrado en ella. `COSA` dice qué se busca según la
 # categoría. Una pregunta de sí o no con «una caja ajustada por cada una» da mejores cajas que pedir
@@ -158,6 +164,10 @@ ETIQUETAS = (
     ("entrail", "vísceras"),
     ("viscera", "vísceras"),
     ("intestin", "vísceras"),
+    # Las cabezas y las caras que nombra la pregunta del gore (2026-12-05). Van después de lo sexual:
+    # «penis head» es un pene.
+    ("head", "restos desmembrados"),
+    ("face", "cadáver"),
     ("wound", "heridas"),
     ("blood", "sangre"),
     ("gore", "gore"),
