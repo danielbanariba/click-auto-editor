@@ -112,10 +112,15 @@ MODELO_CENSURA = "qwen3.6:27b"
 VRAM_LIBRE_CENSURA_MIB = 15_400
 # La parte del modelo que tiene que quedar en la GPU después de cargarlo (83 % medido arriba).
 FRACCION_GPU_CENSURA = 0.8
-# Con la GPU trabajando a este porcentaje o más, `censurar` espera: es otro programa que calcula (un render
-# de Blender, un juego). El 2026-12-05, al lado de un render de Blender, el modelo trababa la computadora;
-# el escritorio con un video y el navegador usó de 0 a 26 %.
-USO_GPU_CENSURA_PCT = 50
+# Con la GPU trabajando a este porcentaje o más en alguna de las lecturas, `censurar` espera: es otro
+# programa que calcula (un render de Blender, un juego). El 2026-12-05, al lado de un render de Blender, el
+# modelo trababa la computadora; el escritorio con un video 4K en bucle y el navegador llegó a 47 % en 40
+# lecturas, así que con 50 esperaría por el escritorio.
+USO_GPU_CENSURA_PCT = 80
+# Con otro programa reteniendo esta VRAM o más, `censurar` también espera: en las pausas de un render
+# (arma la escena entre cuadros) la GPU queda casi quieta, pero el render sigue ahí. El de Blender del
+# 2026-12-05 retenía unos 2 900 MiB; el programa más grande del escritorio, Brave, 1 162.
+VRAM_PROGRAMA_PESADO_MIB = 2048
 # Cada caja crece esta fracción de su ancho a cada lado y de su alto arriba y abajo. Las cajas ya
 # vienen ajustadas por la confirmación sobre un recorte (2026-12-04, «esta vez que sea más preciso»),
 # y con 0.5 el negro cubría media portada. El cadáver fotografiado no lleva margen.

@@ -367,6 +367,7 @@ class TestOrigenes(unittest.TestCase):
             # Nunca la GPU real: el modelo falso entra entero.
             mock.patch.object(pa, "vram_libre_mib", return_value=24_000),
             mock.patch.object(pa, "uso_gpu_pct", return_value=0),
+            mock.patch.object(pa, "programas_pesados_en_gpu", return_value=[]),
             mock.patch.object(pa, "REGISTRO_PUBLICADOS", self.tmp / "ya_publicados.tsv"),
             mock.patch.object(pa, "DIR_YA_PUBLICADOS", self.tmp / "Ya publicados"),
             mock.patch.object(pa, "DIR_YA_EN_YOUTUBE", self.tmp / "Ya en YouTube"),
@@ -2399,17 +2400,18 @@ class TestRetomar(unittest.TestCase):
 class TestUsoGpu(unittest.TestCase):
     """`uso_gpu_pct`, que frena la censura mientras otro programa hace trabajar la GPU."""
 
-    def test_promedia_varias_lecturas_de_la_gpu_mas_usada_y_si_no_puede_devuelve_none(self):
-        # Defecto: una sola lectura toma un pico del escritorio (hasta 26 % con video) como un render, y
-        # leer mal la salida (varias GPU, "N/A") haría esperar sin motivo.
-        lecturas = iter(["90\n3\n", "100\n0\n", "80\n1\n"])
+    def test_toma_el_pico_de_varias_lecturas_de_la_gpu_mas_usada_y_si_no_puede_devuelve_none(self):
+        # Defecto (revisión del 2026-12-05): un render tiene pausas con la GPU casi quieta (arma la escena
+        # entre cuadros); con el promedio, 0, 0, 0, 100, 100 daba 40 % y el modelo cargaba al lado del render.
+        # Leer mal la salida (varias GPU, "N/A") haría esperar sin motivo.
+        lecturas = iter(["0\n3\n", "0\n0\n", "100\n1\n"])
         pausas = []
 
         def correr(comando, **kwargs):
             return SimpleNamespace(stdout=next(lecturas), returncode=0)
 
         with mock.patch.object(pa.subprocess, "run", side_effect=correr) as llamado:
-            self.assertEqual(pa.uso_gpu_pct(muestras=3, dormir=pausas.append), 90)
+            self.assertEqual(pa.uso_gpu_pct(muestras=3, dormir=pausas.append), 100)
         self.assertIn("--query-gpu=utilization.gpu", llamado.call_args.args[0])
         self.assertEqual(len(pausas), 2)
         for falla in (FileNotFoundError("nvidia-smi"), subprocess.TimeoutExpired("nvidia-smi", 15)):
@@ -2417,6 +2419,33 @@ class TestUsoGpu(unittest.TestCase):
                 self.assertIsNone(pa.uso_gpu_pct(muestras=3, dormir=pausas.append))
         with mock.patch.object(pa.subprocess, "run", return_value=SimpleNamespace(stdout="N/A\n", returncode=0)):
             self.assertIsNone(pa.uso_gpu_pct(muestras=3, dormir=pausas.append))
+
+
+class TestProgramasPesadosEnGpu(unittest.TestCase):
+    """`programas_pesados_en_gpu`, que frena la censura mientras otro programa retiene mucha VRAM."""
+
+    def test_lista_los_programas_que_pasan_el_minimo_menos_ollama(self):
+        # Defecto (revisión del 2026-12-05): un render de Blender en una pausa no usa la GPU pero retiene
+        # su VRAM; sin mirarla, el modelo cargaba a su lado. Ollama es el propio modelo, y el escritorio
+        # (Brave, 1 162 MiB) no frena.
+        salida = (
+            "12655, /opt/brave-bin/brave --type=gpu-process --gpu-preferences=YAAA==, 1162\n"
+            "4242, /usr/bin/blender, 2900\n"
+            "1121, /usr/bin/ollama, 15473\n"
+            "2460938, mpv, 613\n"
+        )
+        with mock.patch.object(pa.subprocess, "run", return_value=SimpleNamespace(stdout=salida, returncode=0)) as llamado:
+            self.assertEqual(pa.programas_pesados_en_gpu(2048), [("blender", 2900)])
+        self.assertIn("--query-compute-apps=pid,process_name,used_memory", llamado.call_args.args[0])
+
+    def test_si_no_puede_leer_nvidia_smi_no_frena(self):
+        # Defecto: un nvidia-smi que falla o una línea rara dejaría la censura esperando para siempre.
+        for falla in (FileNotFoundError("nvidia-smi"), subprocess.TimeoutExpired("nvidia-smi", 15)):
+            with mock.patch.object(pa.subprocess, "run", side_effect=falla):
+                self.assertEqual(pa.programas_pesados_en_gpu(2048), [])
+        rara = SimpleNamespace(stdout="4242, /usr/bin/blender, [N/A]\n", returncode=0)
+        with mock.patch.object(pa.subprocess, "run", return_value=rara):
+            self.assertEqual(pa.programas_pesados_en_gpu(2048), [])
 
 
 class TestVramLibre(unittest.TestCase):
@@ -3088,6 +3117,35 @@ class TestCensura(unittest.TestCase):
 
         self.assertEqual((resultado["ok"], resultado["motivo"]), (False, "gpu_ocupada"))
         self.assertIn("97 %", resultado["detalle"])
+        self.assertEqual(ollama.pedidos, [])
+
+    def test_el_uso_de_la_gpu_frena_desde_el_umbral_justo(self):
+        # Defecto: con > en vez de >=, la GPU justo en el umbral no frenaría el análisis.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        ollama = OllamaFalso().parchar(self)
+
+        with mock.patch.object(pa, "uso_gpu_pct", return_value=pa.USO_GPU_CENSURA_PCT):
+            resultado = pa.censurar(carpeta, 1)
+        self.assertEqual((resultado["ok"], resultado["motivo"]), (False, "gpu_ocupada"))
+        self.assertEqual(ollama.pedidos, [])
+
+        with mock.patch.object(pa, "uso_gpu_pct", return_value=pa.USO_GPU_CENSURA_PCT - 1):
+            resultado = self.censurar(carpeta, 1, self.PENE, confirmar=self.CONFIRMA)
+        self.assertTrue(resultado["ok"], resultado)
+
+    def test_con_otro_programa_reteniendo_mucha_vram_espera_sin_cargar_el_modelo(self):
+        # Defecto (revisión del 2026-12-05): en una pausa del render de Blender la GPU queda casi quieta y
+        # el uso no frena, pero el render retiene unos 2 900 MiB y sigue en cuanto carga el modelo.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        ollama = OllamaFalso().parchar(self)
+
+        with mock.patch.object(pa, "vram_libre_mib", return_value=15_797), \
+                mock.patch.object(pa, "programas_pesados_en_gpu", return_value=[("blender", 2900)]):
+            resultado = pa.censurar(carpeta, 1)
+
+        self.assertEqual((resultado["ok"], resultado["motivo"]), (False, "gpu_ocupada"))
+        self.assertIn("blender", resultado["detalle"])
+        self.assertIn("2900 MiB", resultado["detalle"])
         self.assertEqual(ollama.pedidos, [])
 
     def test_si_no_se_puede_leer_el_uso_de_la_gpu_analiza_igual(self):

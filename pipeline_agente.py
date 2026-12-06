@@ -73,6 +73,7 @@ from config import (
     VIDEO_WIDTH,
     USO_GPU_CENSURA_PCT,
     VRAM_LIBRE_CENSURA_MIB,
+    VRAM_PROGRAMA_PESADO_MIB,
 )
 import censura_portadas
 import registro_publicados
@@ -771,10 +772,11 @@ def vram_libre_mib():
         return None
 
 
-def uso_gpu_pct(muestras=5, dormir=time.sleep):
-    """El uso medio de la GPU en %, según nvidia-smi, en `muestras` lecturas separadas por un segundo (la
-    GPU más usada en cada una); None si no se puede leer. Una sola lectura toma un pico del escritorio por
-    un render: con un video y el navegador llegó a 26 %."""
+def uso_gpu_pct(muestras=10, dormir=time.sleep):
+    """El uso más alto de la GPU en %, según nvidia-smi, en `muestras` lecturas separadas por un segundo
+    (la GPU más usada en cada una); None si no se puede leer. El pico y no el promedio: un render tiene
+    pausas con la GPU casi quieta, y 0, 0, 0, 100, 100 promediaba 40 %. El escritorio con un video 4K en
+    bucle y el navegador llegó a 47 %."""
     lecturas = []
     for numero in range(muestras):
         if numero:
@@ -787,7 +789,30 @@ def uso_gpu_pct(muestras=5, dormir=time.sleep):
             lecturas.append(max(int(linea) for linea in salida.split()))
         except (OSError, subprocess.SubprocessError, ValueError):
             return None
-    return round(sum(lecturas) / len(lecturas))
+    return max(lecturas)
+
+
+def programas_pesados_en_gpu(minimo_mib):
+    """[(programa, MiB)] de los procesos que retienen `minimo_mib` de VRAM o más, según nvidia-smi, sin
+    contar Ollama (el propio modelo). [] si no se puede leer: no frena."""
+    try:
+        salida = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=15, check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    pesados = []
+    for linea in salida.splitlines():
+        # El nombre puede traer comas (los argumentos de Chromium): el pid va primero y la memoria al final.
+        _, _, resto = linea.partition(", ")
+        nombre, _, memoria = resto.rpartition(", ")
+        programa = Path(nombre.split()[0]).name if nombre.split() else ""
+        if not memoria.strip().isdigit() or "ollama" in programa:
+            continue
+        if int(memoria) >= minimo_mib:
+            pesados.append((programa, int(memoria)))
+    return pesados
 
 
 def limpiar_temporales_render():
@@ -2011,8 +2036,8 @@ def censurar(carpeta, intento, cliente=None):
     repetir un intento (el servicio se reinició a mitad) reemplaza sus cajas. Nunca corre con un
     render ni con la narración de los videos por país en marcha, y al terminar descarga el modelo
     de la GPU, haya salido bien o mal. Tampoco corre (`gpu_ocupada`) con poca VRAM libre, si el modelo
-    queda en la GPU menos de `FRACCION_GPU_CENSURA`, ni con la GPU trabajando para otro programa (un
-    render de Blender): al lado de ese render, el modelo trababa la computadora.
+    queda en la GPU menos de `FRACCION_GPU_CENSURA`, ni con otro programa reteniendo mucha VRAM o haciendo
+    trabajar la GPU (un render de Blender): al lado de ese render, el modelo trababa la computadora.
     """
     carpeta, error = carpeta_de_censura(carpeta)
     if error:
@@ -2033,7 +2058,13 @@ def censurar(carpeta, intento, cliente=None):
             "ok": False, "motivo": "gpu_ocupada", "album": album, "intento": intento,
             "detalle": f"{libre} MiB libres en la GPU{suyos}, y el modelo necesita {VRAM_LIBRE_CENSURA_MIB}",
         }
-    # Sin poder leerlo tampoco se frena.
+    # Sin poder leerlos tampoco se frena.
+    pesados = programas_pesados_en_gpu(VRAM_PROGRAMA_PESADO_MIB)
+    if pesados:
+        return {
+            "ok": False, "motivo": "gpu_ocupada", "album": album, "intento": intento,
+            "detalle": ", ".join(f"{programa} ocupa {mib} MiB de la GPU" for programa, mib in pesados),
+        }
     uso = uso_gpu_pct()
     if uso is not None and uso >= USO_GPU_CENSURA_PCT:
         return {

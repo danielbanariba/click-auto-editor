@@ -466,15 +466,22 @@ returns `gpu_ocupada` in three cases:
   (15 400 MiB) free (`vram_libre_mib`). VRAM the model itself already holds counts as free
   (`vram_en_uso_mib`): after a restart in the middle of an analysis, the model stays loaded for a
   few seconds.
-- Before loading, the GPU is busy: its average use over five readings one second apart
-  (`uso_gpu_pct`, the busiest GPU in each) is `USO_GPU_CENSURA_PCT` (50 %) or more. That is another
-  program computing, such as a Blender render or a game. The desktop with a video and the browser
-  used 0 to 26 %.
+- Before loading, another program holds `VRAM_PROGRAMA_PESADO_MIB` (2 048 MiB) of VRAM or more
+  (`programas_pesados_en_gpu`, from `nvidia-smi --query-compute-apps`, Ollama not counted). The
+  Blender render of 2026-12-05 held about 2 900 MiB; the biggest desktop program, Brave, 1 162 MiB.
+- Before loading, the GPU is busy: its highest use over ten readings one second apart
+  (`uso_gpu_pct`, the busiest GPU in each) is `USO_GPU_CENSURA_PCT` (80 %) or more. That is another
+  program computing, such as a Blender render or a game. The desktop with a 4K video looping and
+  the browser reached 47 % in 40 readings.
+
+The peak and the held VRAM, not the average use: a render has pauses with the GPU almost idle
+(building the scene between frames), and 0, 0, 0, 100, 100 averages 40 %. Both were added after the
+review of the change.
 - After loading: `ClienteOllama.cargar` loads the model without a question and reads `/api/ps`. If
   `size_vram` is below `FRACCION_GPU_CENSURA` (80 %) of `size`, the model is unloaded. If
   `/api/ps` cannot be read, the analysis goes on.
 
-If `nvidia-smi` cannot be read, neither check before loading stops the analysis.
+If `nvidia-smi` cannot be read, none of the checks before loading stops the analysis.
 
 A smaller part of the model on the CPU only makes the analysis slower. Measured on 2026-12-05 with
 the service stopped and another program holding VRAM: with 17 531 MiB free the model fits whole
@@ -483,7 +490,7 @@ the service stopped and another program holding VRAM: with 17 531 MiB free the m
 day the threshold was 18 400 MiB with the whole model in the GPU, and the analysis waited even when
 200 MiB were missing ("es increible que por poco no quiera trabajr, no importa que la compu vaya un
 poco lenta, solo que no se apague o se trabe"). What froze the computer was the model next to a
-Blender render, and the GPU use check covers that case.
+Blender render, and the held VRAM and GPU use checks cover that case.
 
 A model left loaded after a failed unload is reported ("sigue cargado en la GPU"), even when the
 analysis stays queued waiting for the GPU. While that failure repeats, the notice goes out at most
