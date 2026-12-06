@@ -1759,7 +1759,7 @@ class Servicio:
             self.avisar_una_vez(
                 "gpu_ocupada",
                 f"⏳ La portada de {album} espera a que se libere la GPU ({resultado.get('detalle') or motivo}). "
-                "Otro programa la está usando, y con el modelo a medias en la CPU la computadora se traba. "
+                "Otro programa la está usando, y con el modelo al lado la computadora se trabaría. "
                 f"Vuelvo a probar cada {ESPERA_GPU_CENSURA_S // 60} minutos, sin avisar de nuevo.",
             )
             return

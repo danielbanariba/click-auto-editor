@@ -103,10 +103,19 @@ DIR_LYRIC_VIDEOS = Path.home() / "lyric-videos" / "songs"
 DIR_LETRAS_VIEJAS = Path.home() / "Downloads" / "DIsco Duro de 500GB" / "Daniel Banariba"
 # El modelo de visión (Ollama, local) que dice dónde tapar la portada de un álbum.
 MODELO_CENSURA = "qwen3.6:27b"
-# La VRAM libre que necesita MODELO_CENSURA para entrar entero en la GPU. Medido el 2026-12-05, con un
-# render de Blender en la GPU: con 15 797 MiB libres, Ollama puso 13 667 de sus 16 267 MiB en la GPU
-# (84 %) y 2 600 en la CPU, y la computadora se ponía «super lenta». Con menos libre, `censurar` espera.
-VRAM_LIBRE_CENSURA_MIB = 18_400
+# La VRAM libre mínima para cargar MODELO_CENSURA. Medido el 2026-12-05 con el servicio detenido y otro
+# programa ocupando la VRAM: con 17 531 MiB libres el modelo entra entero (15 473 MiB); con 16 925, 91 %
+# en la GPU y cada pregunta 1,7 veces más lenta; con 15 410, 83 % y 3,5 veces más lenta. En los tres la
+# computadora respondía igual (la latencia del sistema no cambió). Con menos libre, `censurar` espera.
+# Antes eran 18 400 y el modelo entero: el análisis esperaba aunque faltaran 200 MiB («es increible que
+# por poco no quiera trabajr, no importa que la compu vaya un poco lenta»).
+VRAM_LIBRE_CENSURA_MIB = 15_400
+# La parte del modelo que tiene que quedar en la GPU después de cargarlo (83 % medido arriba).
+FRACCION_GPU_CENSURA = 0.8
+# Con la GPU trabajando a este porcentaje o más, `censurar` espera: es otro programa que calcula (un render
+# de Blender, un juego). El 2026-12-05, al lado de un render de Blender, el modelo trababa la computadora;
+# el escritorio con un video y el navegador usó de 0 a 26 %.
+USO_GPU_CENSURA_PCT = 50
 # Cada caja crece esta fracción de su ancho a cada lado y de su alto arriba y abajo. Las cajas ya
 # vienen ajustadas por la confirmación sobre un recorte (2026-12-04, «esta vez que sea más preciso»),
 # y con 0.5 el negro cubría media portada. El cadáver fotografiado no lleva margen.

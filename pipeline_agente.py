@@ -71,6 +71,7 @@ from config import (
     SSD_TEMP_DIR,
     VIDEO_HEIGHT,
     VIDEO_WIDTH,
+    USO_GPU_CENSURA_PCT,
     VRAM_LIBRE_CENSURA_MIB,
 )
 import censura_portadas
@@ -768,6 +769,25 @@ def vram_libre_mib():
         return max(int(linea) for linea in salida.split())
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
+
+
+def uso_gpu_pct(muestras=5, dormir=time.sleep):
+    """El uso medio de la GPU en %, según nvidia-smi, en `muestras` lecturas separadas por un segundo (la
+    GPU más usada en cada una); None si no se puede leer. Una sola lectura toma un pico del escritorio por
+    un render: con un video y el navegador llegó a 26 %."""
+    lecturas = []
+    for numero in range(muestras):
+        if numero:
+            dormir(1)
+        try:
+            salida = subprocess.run(
+                ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=15, check=True,
+            ).stdout
+            lecturas.append(max(int(linea) for linea in salida.split()))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+    return round(sum(lecturas) / len(lecturas))
 
 
 def limpiar_temporales_render():
@@ -1990,8 +2010,9 @@ def censurar(carpeta, intento, cliente=None):
     `DIR_CENSURA_DATOS`: nada cambia dentro de la carpeta del álbum hasta `aceptar_censura`, y
     repetir un intento (el servicio se reinició a mitad) reemplaza sus cajas. Nunca corre con un
     render ni con la narración de los videos por país en marcha, y al terminar descarga el modelo
-    de la GPU, haya salido bien o mal. Tampoco corre si el modelo no entra entero en la GPU
-    (`gpu_ocupada`): con una parte en la CPU cada pregunta tarda minutos y la computadora se traba.
+    de la GPU, haya salido bien o mal. Tampoco corre (`gpu_ocupada`) con poca VRAM libre, si el modelo
+    queda en la GPU menos de `FRACCION_GPU_CENSURA`, ni con la GPU trabajando para otro programa (un
+    render de Blender): al lado de ese render, el modelo trababa la computadora.
     """
     carpeta, error = carpeta_de_censura(carpeta)
     if error:
@@ -2011,6 +2032,13 @@ def censurar(carpeta, intento, cliente=None):
         return {
             "ok": False, "motivo": "gpu_ocupada", "album": album, "intento": intento,
             "detalle": f"{libre} MiB libres en la GPU{suyos}, y el modelo necesita {VRAM_LIBRE_CENSURA_MIB}",
+        }
+    # Sin poder leerlo tampoco se frena.
+    uso = uso_gpu_pct()
+    if uso is not None and uso >= USO_GPU_CENSURA_PCT:
+        return {
+            "ok": False, "motivo": "gpu_ocupada", "album": album, "intento": intento,
+            "detalle": f"la GPU trabaja al {uso} % para otro programa",
         }
     portada = elegir_portada(carpeta)
     if portada is None:

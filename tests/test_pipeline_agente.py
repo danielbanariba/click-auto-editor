@@ -366,6 +366,7 @@ class TestOrigenes(unittest.TestCase):
             mock.patch.object(pa, "narracion_en_curso", return_value=False),
             # Nunca la GPU real: el modelo falso entra entero.
             mock.patch.object(pa, "vram_libre_mib", return_value=24_000),
+            mock.patch.object(pa, "uso_gpu_pct", return_value=0),
             mock.patch.object(pa, "REGISTRO_PUBLICADOS", self.tmp / "ya_publicados.tsv"),
             mock.patch.object(pa, "DIR_YA_PUBLICADOS", self.tmp / "Ya publicados"),
             mock.patch.object(pa, "DIR_YA_EN_YOUTUBE", self.tmp / "Ya en YouTube"),
@@ -2395,8 +2396,31 @@ class TestRetomar(unittest.TestCase):
         self.assertGreater(time.monotonic() - inicio, 1.0)
 
 
+class TestUsoGpu(unittest.TestCase):
+    """`uso_gpu_pct`, que frena la censura mientras otro programa hace trabajar la GPU."""
+
+    def test_promedia_varias_lecturas_de_la_gpu_mas_usada_y_si_no_puede_devuelve_none(self):
+        # Defecto: una sola lectura toma un pico del escritorio (hasta 26 % con video) como un render, y
+        # leer mal la salida (varias GPU, "N/A") haría esperar sin motivo.
+        lecturas = iter(["90\n3\n", "100\n0\n", "80\n1\n"])
+        pausas = []
+
+        def correr(comando, **kwargs):
+            return SimpleNamespace(stdout=next(lecturas), returncode=0)
+
+        with mock.patch.object(pa.subprocess, "run", side_effect=correr) as llamado:
+            self.assertEqual(pa.uso_gpu_pct(muestras=3, dormir=pausas.append), 90)
+        self.assertIn("--query-gpu=utilization.gpu", llamado.call_args.args[0])
+        self.assertEqual(len(pausas), 2)
+        for falla in (FileNotFoundError("nvidia-smi"), subprocess.TimeoutExpired("nvidia-smi", 15)):
+            with mock.patch.object(pa.subprocess, "run", side_effect=falla):
+                self.assertIsNone(pa.uso_gpu_pct(muestras=3, dormir=pausas.append))
+        with mock.patch.object(pa.subprocess, "run", return_value=SimpleNamespace(stdout="N/A\n", returncode=0)):
+            self.assertIsNone(pa.uso_gpu_pct(muestras=3, dormir=pausas.append))
+
+
 class TestVramLibre(unittest.TestCase):
-    """`vram_libre_mib`, que decide si el modelo de la censura entra entero en la GPU."""
+    """`vram_libre_mib`, que decide si hay VRAM para cargar el modelo de la censura."""
 
     def test_lee_la_vram_libre_de_nvidia_smi_y_si_no_puede_devuelve_none(self):
         # Defecto: leer mal la salida (unidades, varias GPU) haría esperar o cargar a destiempo.
@@ -2986,14 +3010,14 @@ class TestCensura(unittest.TestCase):
         self.assertFalse((self.datos / pa.slug(carpeta.name) / "confirmadas_1.json").exists())
 
     def test_si_el_modelo_entra_a_medias_en_la_gpu_lo_descarga_sin_preguntarle_nada(self):
-        # Defecto: si la VRAM libre no alcanza por poco, Ollama pone una parte en la CPU igual.
+        # Defecto: si la VRAM libre no alcanza, Ollama pone una parte grande en la CPU igual.
         carpeta = self.en_censura("Banda - Disco (2020)")
-        ollama = OllamaFalso(en_gpu=0.84).parchar(self)
+        ollama = OllamaFalso(en_gpu=0.75).parchar(self)
 
         resultado = pa.censurar(carpeta, 1)
 
         self.assertEqual((resultado["ok"], resultado["motivo"], resultado["descargado"]), (False, "gpu_ocupada", True))
-        self.assertIn("84 %", resultado["detalle"])
+        self.assertIn("75 %", resultado["detalle"])
         self.assertEqual(ollama.chats(), [])
         self.assertFalse(ollama.cargado)
 
@@ -3028,6 +3052,52 @@ class TestCensura(unittest.TestCase):
         self.assertEqual(len(fallidas), 1)
         self.assertTrue(resultado["ok"], resultado)
         self.assertEqual(resultado["encontradas"], ["pene"])
+
+    def test_con_17627_mib_libres_analiza(self):
+        # Defecto (2026-12-05, «es increible que por poco no quiera trabajr»): con 17 627 MiB libres el
+        # análisis esperaba la GPU, y medido con el servicio detenido el modelo entra entero con 17 531.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+
+        with mock.patch.object(pa, "vram_libre_mib", return_value=17_627):
+            resultado = self.censurar(carpeta, 1, self.PENE, confirmar=self.CONFIRMA)
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(resultado["encontradas"], ["pene"])
+
+    def test_con_una_parte_chica_del_modelo_en_la_cpu_analiza_igual(self):
+        # Defecto (2026-12-05, «no importa que la compu vaya un poco lenta»): con 83 % del modelo en la
+        # GPU cada pregunta tardó 3,5 veces más y la computadora respondía igual, pero no se analizaba.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        ollama = OllamaFalso(en_gpu=0.84, entera=[self.PENE], confirmar=self.CONFIRMA).parchar(self)
+
+        resultado = pa.censurar(carpeta, 1)
+
+        self.assertTrue(resultado["ok"], resultado)
+        self.assertEqual(resultado["encontradas"], ["pene"])
+        self.assertFalse(ollama.cargado)
+
+    def test_con_la_gpu_trabajando_para_otro_programa_espera_sin_cargar_el_modelo(self):
+        # Defecto (2026-12-05): con un render de Blender al lado (la GPU al ~100 %) el modelo trababa la
+        # computadora. Con 15,8 GB libres ese render ya no frena por la VRAM: tiene que frenar por el uso.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+        ollama = OllamaFalso().parchar(self)
+
+        with mock.patch.object(pa, "vram_libre_mib", return_value=15_797), \
+                mock.patch.object(pa, "uso_gpu_pct", return_value=97):
+            resultado = pa.censurar(carpeta, 1)
+
+        self.assertEqual((resultado["ok"], resultado["motivo"]), (False, "gpu_ocupada"))
+        self.assertIn("97 %", resultado["detalle"])
+        self.assertEqual(ollama.pedidos, [])
+
+    def test_si_no_se_puede_leer_el_uso_de_la_gpu_analiza_igual(self):
+        # Defecto: un nvidia-smi que falla dejaría la censura esperando para siempre.
+        carpeta = self.en_censura("Banda - Disco (2020)")
+
+        with mock.patch.object(pa, "uso_gpu_pct", return_value=None):
+            resultado = self.censurar(carpeta, 1, self.PENE, confirmar=self.CONFIRMA)
+
+        self.assertTrue(resultado["ok"], resultado)
 
     def test_si_no_se_puede_leer_la_vram_analiza_igual(self):
         # Defecto: sin nvidia-smi (o con su salida ilegible) la censura no correría nunca.

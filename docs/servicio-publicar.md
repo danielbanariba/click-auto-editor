@@ -460,15 +460,30 @@ analysis. Added on 2026-12-03, before re-narrating six country videos in seven l
 14 hours of GPU): the service did not know the voice model existed.
 
 Other programs can hold the GPU too, such as a Blender render from another project. `censurar`
-returns `gpu_ocupada` when the model would not fit whole in the GPU, in two cases:
+returns `gpu_ocupada` in three cases:
 
-- Before loading: `nvidia-smi` reports less than `VRAM_LIBRE_CENSURA_MIB` (18 400 MiB) free
-  (`vram_libre_mib`). If `nvidia-smi` cannot be read, the analysis goes on to the next check. VRAM
-  the model itself already holds counts as free (`vram_en_uso_mib`): after a restart in the middle
-  of an analysis, the model stays loaded for a few seconds.
+- Before loading, too little VRAM: `nvidia-smi` reports less than `VRAM_LIBRE_CENSURA_MIB`
+  (15 400 MiB) free (`vram_libre_mib`). VRAM the model itself already holds counts as free
+  (`vram_en_uso_mib`): after a restart in the middle of an analysis, the model stays loaded for a
+  few seconds.
+- Before loading, the GPU is busy: its average use over five readings one second apart
+  (`uso_gpu_pct`, the busiest GPU in each) is `USO_GPU_CENSURA_PCT` (50 %) or more. That is another
+  program computing, such as a Blender render or a game. The desktop with a video and the browser
+  used 0 to 26 %.
 - After loading: `ClienteOllama.cargar` loads the model without a question and reads `/api/ps`. If
-  `size_vram` is below `size`, part of the model went to the CPU, and the model is unloaded. If
+  `size_vram` is below `FRACCION_GPU_CENSURA` (80 %) of `size`, the model is unloaded. If
   `/api/ps` cannot be read, the analysis goes on.
+
+If `nvidia-smi` cannot be read, neither check before loading stops the analysis.
+
+A smaller part of the model on the CPU only makes the analysis slower. Measured on 2026-12-05 with
+the service stopped and another program holding VRAM: with 17 531 MiB free the model fits whole
+(15 473 MiB); with 16 925 MiB, 91 % goes to the GPU and each question takes 1.7 times longer; with
+15 410 MiB, 83 % and 3.5 times longer. In all three the system latency did not change. Before that
+day the threshold was 18 400 MiB with the whole model in the GPU, and the analysis waited even when
+200 MiB were missing ("es increible que por poco no quiera trabajr, no importa que la compu vaya un
+poco lenta, solo que no se apague o se trabe"). What froze the computer was the model next to a
+Blender render, and the GPU use check covers that case.
 
 A model left loaded after a failed unload is reported ("sigue cargado en la GPU"), even when the
 analysis stays queued waiting for the GPU. While that failure repeats, the notice goes out at most
@@ -481,9 +496,11 @@ la computadora se empieza a poner super lenta":
 
 - With a Blender render holding the GPU, Ollama put the model 84 % in the GPU and 16 % in the CPU.
   It used all 8 physical cores, the VRAM was almost full, and a single question took more than 300 s.
-- The 18 400 MiB were measured that day. With 15 797 MiB free, Ollama put 13 667 of the model's
-  16 267 MiB in the GPU and left 2 600 out.
-- Without Blender about 18 700 MiB are free, so the model fits with little margin.
+- The first threshold, 18 400 MiB, was measured that day. With 15 797 MiB free, Ollama put 13 667 of
+  the model's 16 267 MiB in the GPU and left 2 600 out.
+- Later that day, with the service stopped and no render, 83 % in the GPU took 4.6 s per question
+  on average instead of 1.3 s. The 300 s came from sharing the GPU with the render, not from the
+  part on the CPU, so the threshold went down to 15 400 MiB and the GPU use check was added.
 
 ```bash
 journalctl --user -u publicar-albumes -f         # what the service is doing

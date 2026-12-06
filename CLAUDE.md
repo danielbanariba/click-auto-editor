@@ -60,8 +60,9 @@ User decisions that hold everywhere:
 - Cover censorship fills solid black boxes, never blur or pixelation.
 - Porngrind is never uploaded (strike of 2026-12-02): `subir` refuses an album whose genre contains "porn", moves its folder to `Lista negra/` next to its root and the service only sends a notice.
 - An ollama analysis (~17 GB of VRAM), a render and the country-video narration (VoxCPM2, ~8 GB) never run together.
-  The analysis also waits while another program (a Blender render, for example) leaves less than
-  `VRAM_LIBRE_CENSURA_MIB` free: with part of the model on the CPU, the computer crawls.
+  The analysis also waits while another program leaves less than `VRAM_LIBRE_CENSURA_MIB` free or keeps
+  the GPU at `USO_GPU_CENSURA_PCT` or more (a Blender render, for example): next to that render the
+  computer crawled. Up to 20 % of the model on the CPU is allowed: it is only slower.
 - Outside `/aleatorio`, `buscar` rotates three turns:
   - `popular` (user's choice of 2026-12-03): one album from the queue band most downloaded on metal-tracker;
   - `nuevo`: one in the usual order (newest first);
