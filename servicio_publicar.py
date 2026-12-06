@@ -49,6 +49,14 @@ from config import PROJECT_ROOT
 
 ESTADO_JSON = pa.DIR_AGENTE / "servicio.json"
 ESPERA_TELEGRAM_S = 20
+# Con un paso corriendo: el servicio mira los pasos recién cuando vuelve de esperar mensajes, y con la
+# espera larga un paso de 0 s se veía a los 20 s. Un ⏭️ Saltar tardaba ~40 s en traer la oferta (2026-12-05).
+ESPERA_TELEGRAM_CON_PASOS_S = 1
+# La espera corta vale solo para los pasos de segundos (saltar, eliminar, buscar): mientras alguno se lanzó
+# hace menos de esto. Un render, una subida o un `programar` duran de minutos a horas y con 1 s el servicio
+# le preguntaba a Telegram 20 veces más y repetía el ciclo entero cada segundo durante horas (revisión del
+# 2026-12-05). Pasado ese tiempo, un paso que sigue corriendo ya no es de los cortos: vuelve la espera larga.
+ESPERA_CORTA_DURANTE_S = 120
 # Tope de la espera creciente con Telegram caído: la espera frena todo el ciclo,
 # y las tareas terminadas se atienden recién al volver.
 PAUSA_TELEGRAM_MAX_S = 60
@@ -224,6 +232,11 @@ COMANDOS = [
 # "reprogramar" no frena: el video ya está subido y no depende del render.
 # La del estreno de metal-tracker también: con una oferta sin contestar no se pregunta por otra.
 PREGUNTAS_QUE_FRENAN = ("renderizar", "subir", "reintentar", "lista", "fin_lista", "metal_tracker")
+# Las ofertas de un álbum o de un estreno de metal-tracker: detrás de una de estas ya se busca la
+# siguiente (`adelantar_busqueda`). Las demás preguntas que frenan lo hacen por su cuenta.
+PREGUNTAS_DE_OFERTA = ("renderizar", "lista", "metal_tracker")
+# Lo que `tras_buscar` ya avisó al llegar el resultado: no hace falta guardarlo con la oferta adelantada.
+AVISOS_DE_BUSCAR = ("ya_publicados", "lista_negra_bandas", "ya_en_youtube")
 # `a_censura` y `aceptar_censura` mueven el álbum entre su carpeta de origen y Censura/: mientras
 # corren, `buscar` podría volver a elegirlo. `censurar` no está: el análisis no frena las preguntas.
 # `descargar_metal_tracker` ocupa el lugar del álbum mientras baja: al terminar sigue como un álbum
@@ -653,12 +666,16 @@ class Servicio:
         # paso es subir, programar (espera el procesado de YouTube) o papelera. Hay uno solo a la vez.
         # descargando_metal_tracker: el estreno de metal-tracker que se está bajando: {"id", "album"}.
         # El paso muere con el servicio; al reiniciar solo se avisa (ver `iniciar`).
+        # oferta_adelantada: el resultado de un `buscar` lanzado con una oferta en pantalla (el mismo
+        # diccionario que devuelve el paso, sin lo que ya se avisó). `buscar` ya gastó el turno de la
+        # cola y anotó el estreno como ofrecido: no se tira, se pregunta apenas se contesta la oferta
+        # anterior y nada frene la cola (ver `avanzar_album`). Sobrevive a un reinicio.
         self.estado = {
             "offset": 0, "preguntas": {}, "rechazados": [], "subidos": [], "aceptados": [],
             "aleatorio": False, "modo_lista": False, "lista": [], "despues_de_lista": None,
             "lote_impugnar": None, "avisos_pendientes": [], "ventanas_en_curso": [], "censura": {},
             "limite_canal": None, "originales_descartados": [], "original": None,
-            "descargando_metal_tracker": None,
+            "descargando_metal_tracker": None, "oferta_adelantada": None,
         }
         self.tareas = []
         self.inicios = {}  # proceso -> momento en que se lanzó
@@ -678,6 +695,17 @@ class Servicio:
         self.modelo_cargado_avisado = None
         # Álbum cuyo render se lanzó durante una subida: al terminar no se verifica enseguida.
         self.render_adelantado = None
+        # El proceso del `buscar` que se lanzó con una oferta en pantalla, o None: solo su resultado se trata
+        # como adelantado (se guarda, no se pregunta). Es del proceso y sale con él al dejar `self.tareas`
+        # (`revisar_tareas`), no del manejador: un lanzamiento fallido o un error antes de `tras_buscar` no
+        # lo dejan puesto para el `buscar` normal que viene después.
+        self.buscando_adelantado = None
+        # (resultado, sin_mover) de una búsqueda adelantada fallida que llegó con la oferta ya contestada: solo
+        # vale hasta el próximo `avanzar_album`, que la atiende como un `buscar` normal si la cola está libre.
+        self.fallo_adelantado = None
+        # Las preguntas de oferta (sus ids) detrás de las que ya se lanzó la búsqueda: no se repite en cada
+        # vuelta si no trajo nada. Se pierde al reiniciar, y entonces se prueba una vez más.
+        self.adelanto_para = None
         self.avisos = set()
         # Álbumes publicados que no se pudieron mover: se avisan una vez (avisos se vacía en cada render).
         self.no_apartados = set()
@@ -691,6 +719,7 @@ class Servicio:
         if self.ruta_estado.exists():
             with open(self.ruta_estado, "r", encoding="utf-8") as archivo:
                 self.estado.update(json.load(archivo))
+        self.contar_ya_en_youtube_sin_avisar()
         con_pregunta = {p.get("video_id") for p in self.estado["preguntas"].values()}
         for pendiente in pa.leer_pendientes():
             if pendiente["video_id"] not in con_pregunta:
@@ -758,6 +787,7 @@ class Servicio:
         proceso = self.lanzar(argumentos)
         self.inicios[proceso] = self.reloj()
         self.tareas.append((argumentos, proceso))
+        return proceso
 
     def revisar_tareas(self):
         for tarea in list(self.tareas):
@@ -770,8 +800,17 @@ class Servicio:
             self.tareas.remove(tarea)
             self.inicios.pop(proceso, None)
             self.largos_avisados.discard(proceso)
+            # La marca de la búsqueda adelantada sale de aquí con su proceso, antes del manejador: si este falla
+            # o no llega a limpiarla, el `buscar` normal que sigue no hereda la marca.
+            adelantada = proceso is self.buscando_adelantado
+            if adelantada:
+                self.buscando_adelantado = None
             log.info("Terminó %s: %s", argumentos[0], json.dumps(resultado, ensure_ascii=False)[:500])
-            getattr(self, f"tras_{argumentos[0]}")(resultado, argumentos)
+            manejador = getattr(self, f"tras_{argumentos[0]}")
+            if adelantada:
+                manejador(resultado, argumentos, adelantada=True)
+            else:
+                manejador(resultado, argumentos)
 
     def vigilar_tiempo(self, argumentos, proceso):
         """Un paso que pasó su límite se corta si es seguro; si no, se avisa una vez y se espera."""
@@ -880,6 +919,9 @@ class Servicio:
         self.avisar_una_vez("vaciar_papelera", "\n".join(["⚠️ No pude vaciar la papelera:", *detalle]))
 
     def avanzar_album(self):
+        # El fallo de la búsqueda adelantada solo vale para el ciclo en que llegó: si algo frena la cola, se
+        # tira y el `buscar` normal que sigue lo repite.
+        fallo, self.fallo_adelantado = self.fallo_adelantado, None
         en_curso = [argumentos[0] for argumentos, _ in self.tareas if argumentos[0] in PASOS_DEL_ALBUM]
         # Mientras sube un álbum la GPU no hace nada: se adelanta el render del siguiente aceptado.
         adelantar = en_curso == ["subir"]
@@ -894,6 +936,8 @@ class Servicio:
         # Un chequeo que falló en un álbum aceptado pregunta sin frenar al resto de la lista.
         sigue_la_lista = self.estado["aceptados"]
         if any(p["tipo"] != "subir" or not p.get("aceptado") or not sigue_la_lista for p in abiertas):
+            # Con una oferta sin contestar, la búsqueda de la siguiente ya corre.
+            self.adelantar_busqueda()
             return
         if self.reloj() < self.album_pausado_hasta:
             return
@@ -924,19 +968,117 @@ class Servicio:
         # La lista terminó: lo nuevo espera a que se conteste la pregunta que quedó abierta.
         if abiertas:
             return
-        if self.preguntar_despues_de_lista():
+        # Primero la que estaba en pantalla al tocar ▶️, después la que ya se buscó por adelantado.
+        if self.preguntar_despues_de_lista() or self.mostrar_oferta_adelantada():
+            # Ya hay una oferta en pantalla: la siguiente se busca en este mismo ciclo, no en el próximo
+            # (sin pasos corriendo, el ciclo espera hasta 20 s a Telegram).
+            self.adelantar_busqueda()
+            return
+        if fallo:
+            # La adelantada falló con la oferta ya contestada y nada más frenando la cola: era el `buscar` que
+            # se iba a lanzar ahora, y se atiende como él (aviso, pausa o fin_lista) en vez de repetirlo.
+            log.info("La búsqueda adelantada falló (%s) con la oferta ya contestada: la atiendo", fallo[0].get("motivo"))
+            self.resolver_buscar(*fallo)
             return
         if pa.siguiente_album() is not None:
             self.avisos.discard("sin_albumes")
-            argumentos = ["--aleatorio"] if self.estado["aleatorio"] else []
-            # Con "=": un nombre que empieza con "-" no se lee como otra opción.
-            argumentos += [f"--excluir={nombre}" for nombre in self.estado["lista"]]
-            self.lanzar_paso("buscar", *argumentos)
+            self.lanzar_paso("buscar", *self.argumentos_de_buscar())
         else:
             self.avisar_una_vez(
                 "sin_albumes",
                 f"📭 No quedan álbumes en {carpetas_de_origen()}. Sigo solo cuando aparezca uno.",
             )
+
+    def argumentos_de_buscar(self, en_pantalla=()):
+        """Los argumentos de `buscar`: el aleatorio, y los álbumes que se saltan (la lista y los que están en pantalla)."""
+        argumentos = ["--aleatorio"] if self.estado["aleatorio"] else []
+        # Con "=": un nombre que empieza con "-" no se lee como otra opción.
+        saltar = dict.fromkeys([*self.estado["lista"], *en_pantalla])
+        return argumentos + [f"--excluir={nombre}" for nombre in saltar]
+
+    def adelantar_busqueda(self):
+        """Con una oferta sin contestar, lanza ya el `buscar` de la siguiente para no hacer esperar al responder.
+
+        Excluye el álbum en pantalla además de la lista (si no, devolvería ese mismo). Solo detrás de una
+        oferta (las demás preguntas que frenan no tienen una siguiente que adelantar), con la cola libre
+        y con las mismas guardas que el `buscar` normal, más las de la GPU: ningún render, análisis de
+        portada ni narración en marcha. Una sola vez por oferta y una sola oferta guardada a la vez.
+        """
+        preguntas = self.estado["preguntas"]
+        ofertas = {qid for qid, p in preguntas.items() if p["tipo"] in PREGUNTAS_DE_OFERTA}
+        frenan = [p for p in preguntas.values() if p["tipo"] in PREGUNTAS_QUE_FRENAN]
+        if not ofertas or len(ofertas) != len(frenan):
+            return
+        if any(argumentos[0] in PASOS_DEL_ALBUM for argumentos, _ in self.tareas):
+            return
+        if self.estado["oferta_adelantada"]:
+            return
+        if frozenset(ofertas) == self.adelanto_para or self.reloj() < self.album_pausado_hasta:
+            return
+        if pa.render_en_curso() or self.gpu_ocupada() or pa.siguiente_album() is None:
+            return
+        self.adelanto_para = frozenset(ofertas)
+        en_pantalla = [Path(preguntas[qid]["carpeta"]).name for qid in ofertas if preguntas[qid].get("carpeta")]
+        # La marca se pone con el proceso ya lanzado: si el lanzamiento falla, no queda nada marcado.
+        self.buscando_adelantado = self.lanzar_paso("buscar", *self.argumentos_de_buscar(en_pantalla))
+
+    def mostrar_oferta_adelantada(self):
+        """Pregunta por la oferta que `buscar` trajo por adelantado; True si hizo una pregunta.
+
+        Se muestra con las mismas funciones que `tras_buscar` y según el modo de ahora (lista o no), aunque
+        /aleatorio o /crear_lista hayan cambiado mientras tanto: `buscar` ya gastó su turno. Si dejó de
+        valer, se tira y sigue la búsqueda normal.
+        """
+        resultado = self.estado["oferta_adelantada"]
+        if not resultado:
+            return False
+        # Sin guardar todavía: `preguntar` guarda la pregunta y el hueco vacío en la misma escritura, y
+        # un corte entre las dos no deja la oferta perdida ni repetida.
+        self.estado["oferta_adelantada"] = None
+        try:
+            vigente = self.oferta_adelantada_vigente(resultado)
+        except (KeyError, TypeError):
+            # Un estado a medio escribir o de otra versión: tirarlo y buscar de nuevo, no reiniciar en bucle.
+            vigente = False
+        if not vigente:
+            self.guardar()
+            log.info("La oferta adelantada %s ya no vale: la descarto y busco otra", resultado.get("album"))
+            return False
+        self.preguntar_por_oferta(resultado)
+        return True
+
+    def oferta_adelantada_vigente(self, resultado):
+        """Un álbum de la cola debe seguir en su carpeta y no haberse aprobado mientras tanto; un estreno, no
+        haberse bajado."""
+        if resultado.get("fuente") != "metal_tracker":
+            # Un estreno bajado mientras `buscar` recorría la cola puede haber entrado en la lista.
+            nombre = Path(resultado["carpeta"]).name
+            aprobado = nombre in self.estado["lista"] or nombre in self.estado["aceptados"]
+            return Path(resultado["carpeta"]).is_dir() and not aprobado
+        bajando = self.estado["descargando_metal_tracker"] or {}
+        if str(bajando.get("id")) == str(resultado["id_metal_tracker"]):
+            return False
+        album = resultado["album"]
+        return album not in self.estado["aceptados"] and not any(
+            (origen / album).is_dir() for origen in pa.DIRS_ORIGEN_RENDER
+        )
+
+    def hay_oferta_abierta(self):
+        """Hay una pregunta de oferta (álbum o estreno) sin contestar."""
+        return any(p["tipo"] in PREGUNTAS_DE_OFERTA for p in self.estado["preguntas"].values())
+
+    def guardar_oferta_adelantada(self, resultado):
+        """El resultado de un `buscar` adelantado, con la oferta anterior aún en pantalla o su respuesta en curso.
+
+        Un resultado fallido no se guarda ni avisa (ni pausa la cola, ni pregunta fin_lista) mientras la oferta
+        siga abierta: el `buscar` normal que sigue a la respuesta lo repite y, si falla de nuevo, avisa como
+        siempre. Con la oferta ya contestada el fallo no llega aquí: lo atiende `avanzar_album`.
+        """
+        if not resultado.get("ok"):
+            log.info("La búsqueda adelantada no trajo nada (%s); la repito al contestar", resultado.get("motivo"))
+            return
+        self.estado["oferta_adelantada"] = {k: v for k, v in resultado.items() if k not in AVISOS_DE_BUSCAR}
+        self.guardar()
 
     def reintentar_tras_el_limite(self):
         if self.estado["limite_canal"].get("original"):
@@ -1195,30 +1337,97 @@ class Servicio:
                     "ofrezco ni lo renderizo."
                 )
 
+    def avisar_ya_en_youtube(self, ya_en_youtube):
+        """Una línea por cada álbum que `buscar` apartó porque ya está completo en YouTube, y lo que no se pudo mover.
+
+        Se aparta sin preguntar (decisión del 2026-12-05), así que este aviso es la única forma de enterarse,
+        y de rescatar una carpeta de Ya en YouTube/ si el título no era el mismo álbum. Lo apartado se lee de
+        `ya_en_youtube.tsv`, que `buscar` escribe al mover cada álbum, y no del resultado del paso: un `buscar`
+        que murió a mitad (reinicio, tiempo agotado) no devuelve resultado, y lo que alcanzó a mover se avisa
+        con el `buscar` siguiente. `ya_en_youtube_avisados` cuenta las filas ya avisadas.
+        """
+        # Los que `buscar` movió pero no pudo anotar (disco lleno, nombre que no es UTF-8) solo vienen en el resultado.
+        sin_fila = [a for a in ya_en_youtube if "error" not in a and a.get("sin_anotar")]
+        nuevas = []
+        filas = pa.leer_ya_en_youtube()
+        # Ilegible (None): no se toca el contador, que tomarlo por vacío reenviaría todo lo ya avisado.
+        al_dia = filas is not None and self.contar_ya_en_youtube_sin_avisar(filas)
+        if al_dia:
+            avisados = self.estado["ya_en_youtube_avisados"]
+            if avisados > len(filas):  # el archivo se vació o se reemplazó: lo que tiene ahora es nuevo
+                avisados = 0
+            nuevas = filas[avisados:]
+        lineas = [f"📺 Aparté {f['album']}: ya está en YouTube ({f['video']})" for f in nuevas + sin_fila]
+        if lineas:
+            self.avisar(lista_con_tope(lineas))
+        # El contador avanza después del envío: si el servicio muere al mandar, esas filas se avisan la próxima vez.
+        if al_dia and self.estado["ya_en_youtube_avisados"] != len(filas):
+            self.estado["ya_en_youtube_avisados"] = len(filas)
+            self.guardar()
+        for a in ya_en_youtube:
+            clave = f"ya_en_youtube:{a['album']}"
+            if "error" in a and clave not in self.no_apartados:
+                self.no_apartados.add(clave)
+                self.avisar(
+                    f"⚠️ {a['album']}: {a['error']}\nYa está en YouTube ({a['video']}) y no pude moverlo a "
+                    f"{pa.DIR_YA_EN_YOUTUBE.name}/. Sigue en su carpeta y te lo pregunto igual."
+                )
+
+    def contar_ya_en_youtube_sin_avisar(self, filas=None):
+        """Sin contador (primer arranque con el aviso desde ya_en_youtube.tsv, o un estado perdido), lo ya anotado
+        se da por avisado y no se repite como nuevo. Devuelve False si el contador no existía o no se pudo crear."""
+        if "ya_en_youtube_avisados" in self.estado:
+            return True
+        filas = pa.leer_ya_en_youtube() if filas is None else filas
+        if filas is not None:
+            self.estado["ya_en_youtube_avisados"] = len(filas)
+            self.guardar()
+        return False
+
     def avisar_lo_apartado(self, resultado):
-        """Avisa lo que el paso apartó a Ya publicados/ y a Lista negra/; True si algo no se pudo mover."""
+        """Avisa lo que el paso apartó a Ya publicados/, a Lista negra/ y a Ya en YouTube/; True si algo no se pudo mover."""
         apartados = resultado.get("ya_publicados") or []
         lista_negra = resultado.get("lista_negra_bandas") or []
         self.avisar_apartados(apartados)
         self.avisar_lista_negra(lista_negra)
+        self.avisar_ya_en_youtube(resultado.get("ya_en_youtube") or [])
         return any("error" in a for a in apartados + lista_negra)
 
-    def tras_buscar(self, resultado, argumentos):
+    def preguntar_por_oferta(self, resultado):
+        """La pregunta de lo que trajo un `buscar` con éxito: un estreno de metal-tracker o un álbum de la cola."""
+        self.avisos.clear()
+        previas, enlace = busqueda_en_youtube(resultado)
+        if resultado.get("fuente") == "metal_tracker":
+            # Todavía no hay carpeta: se pregunta si se baja.
+            self.preguntar_por_estreno(resultado, previas, enlace)
+            return
+        # Solo el álbum del turno popular lleva sus descargas; el del orden de hoy, aunque su
+        # banda sea conocida, y el del modo aleatorio se preguntan como siempre.
+        descargas = resultado.get("descargas_metal_tracker") if resultado.get("turno") == "popular" else None
+        self.preguntar_por_album(
+            resultado["album"], resultado["carpeta"], resultado.get("portada"), previas, enlace, descargas
+        )
+
+    def tras_buscar(self, resultado, argumentos, adelantada=False):
+        """`adelantada`: el resultado viene de la búsqueda lanzada con una oferta en pantalla (`revisar_tareas`)."""
         sin_mover = self.avisar_lo_apartado(resultado)
+        if adelantada:
+            if resultado.get("ok") or self.hay_oferta_abierta():
+                # Se pregunta cuando se conteste la oferta que lo lanzó y nada frene la cola: `avanzar_album`
+                # (en este mismo ciclo si ya estaba contestada). Un fallo con la oferta abierta se calla.
+                self.guardar_oferta_adelantada(resultado)
+            else:
+                # Un fallo con la oferta ya contestada es el `buscar` que el servicio esperaba: `avanzar_album`
+                # lo atiende como uno normal, si la cola está libre.
+                self.fallo_adelantado = (resultado, sin_mover)
+            return
+        self.resolver_buscar(resultado, sin_mover)
+
+    def resolver_buscar(self, resultado, sin_mover):
+        """Lo que sigue al resultado de un `buscar` normal (ya avisado lo apartado): preguntar, pausar o cerrar la lista."""
         motivo = resultado.get("motivo")
         if resultado.get("ok"):
-            self.avisos.clear()
-            previas, enlace = busqueda_en_youtube(resultado)
-            if resultado.get("fuente") == "metal_tracker":
-                # Todavía no hay carpeta: se pregunta si se baja.
-                self.preguntar_por_estreno(resultado, previas, enlace)
-                return
-            # Solo el álbum del turno popular lleva sus descargas; el del orden de hoy, aunque su
-            # banda sea conocida, y el del modo aleatorio se preguntan como siempre.
-            descargas = resultado.get("descargas_metal_tracker") if resultado.get("turno") == "popular" else None
-            self.preguntar_por_album(
-                resultado["album"], resultado["carpeta"], resultado.get("portada"), previas, enlace, descargas
-            )
+            self.preguntar_por_oferta(resultado)
         elif motivo == "sin_albumes":
             if sin_mover:
                 # El álbum que no se pudo mover sigue en la cola: sin pausa, se relanzaría la
@@ -2259,9 +2468,17 @@ class Servicio:
                 return
             self.guardar()
 
+    def espera_de_telegram(self):
+        """Segundos que espera mensajes: la corta solo mientras algún paso se lanzó hace menos de ESPERA_CORTA_DURANTE_S."""
+        ahora = self.reloj()
+        inicios = (self.inicios.get(proceso) for _, proceso in self.tareas)
+        recientes = (inicio is not None and ahora - inicio < ESPERA_CORTA_DURANTE_S for inicio in inicios)
+        return ESPERA_TELEGRAM_CON_PASOS_S if any(recientes) else ESPERA_TELEGRAM_S
+
     def atender_telegram(self):
         try:
-            actualizaciones = self.telegram.actualizaciones(self.estado["offset"], ESPERA_TELEGRAM_S)
+            espera = self.espera_de_telegram()
+            actualizaciones = self.telegram.actualizaciones(self.estado["offset"], espera)
         except ERRORES_TELEGRAM as exc:
             self.fallo_telegram(exc)
             # 5 s, 10 s, 20 s... hasta PAUSA_TELEGRAM_MAX_S; el exponente se acota para no crecer sin fin.

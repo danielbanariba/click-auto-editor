@@ -118,6 +118,74 @@ claimants). One band per line; blank lines and `#` lines are ignored.
 - It matches by band name only: a different band with the same name is blocked too, and that is
   accepted. The notice is the way to see it; move the folder back by hand if it was a namesake.
 
+Albums already on YouTube (added on 2026-12-05). User: "ese resultado, cumple con las palabras claves que
+tenemos para descartar", then "Si, hacelo así". The Chromium that takes the search screenshot also reads, in
+the same visit, the title, duration and channel of every video result (`leer_resultados`: `a#video-title` and
+the first `m:ss`/`h:mm:ss` of the thumbnail time badge, waiting up to 4 s for the durations). YouTube does not
+return the same results on every visit: reading only the first screen saw the known full-album video in 3 of 10
+visits. So, after the screenshot (which stays as it was), `cargar_mas_resultados` scrolls down until it has
+`OBJETIVO_VIDEOS_BUSQUEDA` (40) videos or after `MAX_BAJADAS_BUSQUEDA` (5) scrolls, about 2.5 s more per search,
+and the video was seen in 19 of 20 visits. YouTube sometimes serves another layout (`yt-lockup-view-model`, about
+1 visit in 20); it is read too, skipping playlists and mixes (their id is not an 11-character video id), so a
+"[FULL ALBUM]" playlist never counts. If scrolling fails, what the first read found is kept. A result counts as
+"already on YouTube" (`video_del_album`) when its title has the band and the album name as whole segments AND
+it says "Full Album", "Full EP", "Full-Length" or "Álbum completo", or
+it lasts at least 80 % of the local album's audio. Segments: the title is split on ` - `, `|`, `/`, `:`,
+brackets and quotes, the full-album marks and years are removed, and each segment is compared like the registry
+(no case, accents or signs). One segment must be the band and another the album, or one segment both. A plain
+"contains" match (until the review of 2026-12-05) took a self-titled album for any "Full Album" of the same
+band, and "Disco" for "Disco Dos". A metal-tracker release has no folder, so only the title mark counts; an
+album whose duration cannot be read (ffprobe fails, odd output) is treated the same way. `verificar` takes
+the same screenshot without scrolling or reading the results. `buscar` then moves the album to `Ya en YouTube/` (under `BASE_DIR`, `apartar_album`, nothing is
+deleted, no question) and picks another one for the same turn: a discarded album does not use up the turn and
+`turnos_cola.tsv` gets a row only for the album offered. One call discards at most
+`MAX_APARTADOS_YA_EN_YOUTUBE` (5); at that point the last album found is offered anyway. A release that
+cannot be moved is offered too. The result has a new key, `ya_en_youtube`: `album`, `video` (the title),
+`duracion` and `destino` (or `error`; a metal-tracker release adds `id_metal_tracker`). A metal-tracker release found
+on YouTube is marked `ya_en_youtube` in the metal-tracker registry (never offered again), its cover is deleted and the turn falls back to a
+queue album, like when metal-tracker has nothing to offer. Each move (or release mark) is written at once to
+`data/agente/ya_en_youtube.tsv` (date, album, video, duration, destination or `metal_tracker:<id>`), before the
+next YouTube visit. The service sends one line per new row, "📺 Aparté {album}: ya está en YouTube ({video})",
+before the next question, and counts the rows already sent in `servicio.json` (`ya_en_youtube_avisados`).
+Reading the file instead of the step result means a `buscar` that dies halfway (restart, time limit) still
+gets its moves announced, with the next `buscar`. On the first start (no counter) the rows already there are
+not announced again. A move whose row could not be written (full disk, a folder name that is not UTF-8) comes
+marked `sin_anotar` in the result and is announced from there. A registry that exists but cannot be read is
+skipped that time, without touching the counter, so a read error never re-sends the history. If the results cannot be read (an error,
+an unknown layout) the offer goes out as before: screenshot only, nothing discarded. It is a title match,
+not proof: a reissue or a namesake is moved too, and the notice is the way to see it.
+
+Prefetching the next offer (added on 2026-12-05). User: "tener como una especie de cache, que ya haya hecho la
+busqueda de anticipacion para yo no perder el flujo". `buscar` takes about 4 s and sometimes 45 s, and it used to start
+only after an answer. Now, while an offer question is open (`renderizar`, `lista` or `metal_tracker`) and no album
+step runs, the service launches the next `buscar` at once (`adelantar_busqueda`). Its `--excluir=` has the folder of
+the album on screen plus the list; `--aleatorio` is kept. It runs only behind an offer, never behind `subir`,
+`reintentar` or `fin_lista`, and under the same guards as a normal `buscar`: no `limite_canal`, no album pause, no
+render, ollama analysis or country-video narration running (a running analysis also leaves the next offer without a
+prefetch). It is tried once per open offer, and a restart tries once more. The result is not asked while the offer is
+on screen: it is kept in `servicio.json` (`oferta_adelantada`, the `buscar` result without the moved-aside lists,
+which are announced as soon as it arrives) and survives a restart. `avanzar_album` asks it, with the same functions
+`tras_buscar` uses, as soon as no question is open and the answer step (`eliminar`, `a_censura`, a render...) ended;
+if the prefetch is still running when the user answers, the service waits for it (it is an album step) and asks when
+it arrives. It is never thrown away: `buscar` already spent the rotation turn and marked the metal-tracker release as
+offered, so a held offer is asked even if `/aleatorio` or `/crear_lista` changed meanwhile (the question type
+follows the mode at that moment). Before asking, it is checked: a queue album must still be in its folder and not
+approved meanwhile (`lista`, `aceptados`); a release must not be downloading (`descargando_metal_tracker`), already
+in the queue or in `aceptados`. An offer that no longer holds is dropped and a normal `buscar` follows. With ▶️ the
+album that was on screen is asked first (`despues_de_lista`), then the held one. A failed prefetch (`sin_albumes`,
+timeout...) holds nothing. While the offer is still on screen it sends no "no albums" question (`fin_lista`), no
+"Reintento en 30 min" and no pause: the normal `buscar` that follows the answer repeats it and reports as always.
+If the offer was already answered when the failure arrives and nothing holds the queue, it is handled like a
+normal `buscar` (notice, pause or `fin_lista`) instead of launching a second full `buscar`. Only the result of
+the prefetch process itself is treated this way (`buscando_adelantado` holds that process and is cleared when it
+leaves the task list, by any path), so a failed launch never turns the next normal `buscar` into a prefetch.
+
+Short Telegram wait (added on 2026-12-05). User: "siento que me manda los mensajes muy lento". `atender_telegram`
+long-polls `getUpdates` for 20 s (`ESPERA_TELEGRAM_S`), so the result of a step that took 0 to 4 s was only
+seen up to 20 s later. While a step launched less than `ESPERA_CORTA_DURANTE_S` (120 s) ago is running, the
+wait is 1 s (`ESPERA_TELEGRAM_CON_PASOS_S`). After that it goes back to 20 s, so a render or an upload of
+hours does not poll Telegram 20 times more. A message from the user always arrives at once either way.
+
 Genre block (added on 2026-12-02): `subir` never uploads an album whose genre contains "porn". On
 2026-12-02 the channel got its first Community Guidelines strike, under "Nudity and sexual content":
 "En YouTube, se prohíben los audios con contenido sexual explícito". The video was a porngrind album,

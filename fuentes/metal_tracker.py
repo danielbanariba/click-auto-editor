@@ -38,7 +38,7 @@ import registro_publicados
 from senales import metal_tracker as mt
 
 RUTA_GENEROS = config.PROJECT_ROOT / "generos_activos.txt"
-ESTADOS = ("ofrecido", "saltado", "descargado")
+ESTADOS = ("ofrecido", "saltado", "descargado", "ya_en_youtube")
 FORMATOS_VALIDOS = ("320 mp3", "flac")
 FILAS_POR_PAGINA = 12
 EXTENSIONES_PORTADA = (".jpg", ".jpeg", ".png", ".webp")
@@ -137,7 +137,7 @@ def leer_ofrecidos():
 
 
 def anotar(id_lanzamiento, estado):
-    """Anota el id con su estado ("ofrecido", "saltado" o "descargado") y la fecha, sin tocar los demás.
+    """Anota el id con su estado ("ofrecido", "saltado", "descargado" o "ya_en_youtube") y la fecha, sin tocar los demás.
 
     Se escribe a un temporal junto al archivo y se renombra: un corte deja el registro anterior entero.
     """
@@ -197,7 +197,7 @@ class _Filtros:
         `definitivo` verdadero (la ficha) un dato que falta descarta: sin año no se sabe que sea reciente.
         """
         if str(datos["id"]) in self.ofrecidos:
-            return "ya anotado (ofrecido, saltado o descargado)"
+            return "ya anotado (ofrecido, saltado, descargado o ya en YouTube)"
         anio = datos.get("anio")
         if anio is None:
             if definitivo:

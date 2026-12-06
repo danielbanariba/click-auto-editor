@@ -73,6 +73,8 @@ User decisions that hold everywhere:
   ya a descargar en metal traker") metal-tracker is also a download source. Downloads go only through `fuentes/`;
   the `senales/` reader stays metadata only. The account comes from `METAL_TRACKER_USUARIO` and
   `METAL_TRACKER_CLAVE` in `.env`. Sharing stops as soon as a download completes.
+- Albums already on YouTube as a full album (title with "Full Album", "Full EP" or "Álbum completo", or a video of 80 % or more of the album) are moved to `Ya en YouTube/` without a question (2026-12-05); the service sends one line per album and offers the next one of the same turn.
+- With an offer question on screen the next `buscar` already runs (2026-12-05), excluding the album on screen; its result is held in `servicio.json` (`oferta_adelantada`), never thrown away, validated and asked as soon as the answer step ends. No prefetch while a render, analysis or narration runs.
 - No unclaimed video goes public before `NO_PUBLICAR_ANTES` (`config.py`).
 - A video id that starts with "-" goes as `--video-id=<id>`.
 
@@ -220,6 +222,8 @@ Central config for all scripts. Key settings:
 - `data/senales/metal_tracker.json`: the metal-tracker releases read so far, with their download history
 - `data/agente/turno_cola.json` / `data/agente/turnos_cola.tsv`: the side `buscar` offers next, and one row per offer
   (date, side, downloads, album)
+- `data/agente/ya_en_youtube.tsv`: one row per album `buscar` moved to `Ya en YouTube/` (or metal-tracker release it
+  marked), written at the moment of the move; the service announces new rows (`ya_en_youtube_avisados` in `servicio.json`)
 
 ## Credentials and Secrets (never commit)
 
