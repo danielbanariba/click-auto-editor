@@ -379,6 +379,10 @@ class TestCategoria(unittest.TestCase):
             with self.subTest(etiqueta):
                 self.assertEqual(cp.categoria_de(etiqueta), "cadaver")
         self.assertEqual(cp.categoria_de("penis head"), "sexual")
+        # La sangre y las heridas nunca se tapan, aunque la etiqueta nombre la cara o la cabeza.
+        for etiqueta in ("bloody face", "head wound", "blood on face"):
+            with self.subTest(etiqueta):
+                self.assertIsNone(cp.categoria_de(etiqueta))
 
 
 class TestRecorteDe(unittest.TestCase):

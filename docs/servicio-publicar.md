@@ -337,7 +337,8 @@ severed heads, dead or mutilated faces and corpses, painted, drawn or photograph
 faces are named since 2026-12-05: without them one of the four heads of a photographed gore collage
 was never detected. Their labels ("severed head", "dead or mutilated face") count as corpses
 (`ETIQUETAS`), so on a drawn cover they are never covered whole, and the second look below drops
-the face of a living person. The two go apart because one question for both found
+the face of a living person. A label that also names blood or a wound ("bloody face", "head
+wound") stays blood or a wound, which is never covered. The two go apart because one question for both found
 fewer sexual zones on 2026-11-13. The question lists what was found in Spanish (`etiqueta_legible`:
 "pezón", "vísceras", "cadáver"...).
 - Blood, wounds and boxes labeled only "gore" are not covered or listed (`se_tapa`), even when an

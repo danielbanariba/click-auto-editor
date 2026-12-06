@@ -164,13 +164,13 @@ ETIQUETAS = (
     ("entrail", "vísceras"),
     ("viscera", "vísceras"),
     ("intestin", "vísceras"),
-    # Las cabezas y las caras que nombra la pregunta del gore (2026-12-05). Van después de lo sexual:
-    # «penis head» es un pene.
-    ("head", "restos desmembrados"),
-    ("face", "cadáver"),
     ("wound", "heridas"),
     ("blood", "sangre"),
     ("gore", "gore"),
+    # Las cabezas y las caras que nombra la pregunta del gore (2026-12-05). Van al final: «penis head»
+    # es un pene, y «bloody face» o «head wound» son sangre y heridas, que nunca se tapan.
+    ("head", "restos desmembrados"),
+    ("face", "cadáver"),
 )
 
 
