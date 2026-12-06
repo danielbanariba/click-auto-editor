@@ -460,28 +460,32 @@ analysis. Added on 2026-12-03, before re-narrating six country videos in seven l
 14 hours of GPU): the service did not know the voice model existed.
 
 Other programs can hold the GPU too, such as a Blender render from another project. `censurar`
-returns `gpu_ocupada` in three cases:
+returns `gpu_ocupada` in four cases:
 
 - Before loading, too little VRAM: `nvidia-smi` reports less than `VRAM_LIBRE_CENSURA_MIB`
   (15 400 MiB) free (`vram_libre_mib`). VRAM the model itself already holds counts as free
   (`vram_en_uso_mib`): after a restart in the middle of an analysis, the model stays loaded for a
   few seconds.
-- Before loading, another program holds `VRAM_PROGRAMA_PESADO_MIB` (2 048 MiB) of VRAM or more
-  (`programas_pesados_en_gpu`, from `nvidia-smi --query-compute-apps`, Ollama not counted). The
-  Blender render of 2026-12-05 held about 2 900 MiB; the biggest desktop program, Brave, 1 162 MiB.
-- Before loading, the GPU is busy: its highest use over ten readings one second apart
-  (`uso_gpu_pct`, the busiest GPU in each) is `USO_GPU_CENSURA_PCT` (80 %) or more. That is another
-  program computing, such as a Blender render or a game. The desktop with a 4K video looping and
-  the browser reached 47 % in 40 readings.
-
-The peak and the held VRAM, not the average use: a render has pauses with the GPU almost idle
-(building the scene between frames), and 0, 0, 0, 100, 100 averages 40 %. Both were added after the
-review of the change.
+- Before loading, a compute (CUDA) process holds `VRAM_PROGRAMA_PESADO_MIB` (2 048 MiB) of VRAM or
+  more (`programas_pesados_en_gpu`, from `nvidia-smi --query-compute-apps`). Ollama is not counted:
+  its runner is `/usr/lib/ollama/llama-server`, so the whole name is checked. The Blender render of
+  2026-12-05 held about 2 900 MiB; the biggest desktop program, Brave, 1 162 MiB. nvidia-smi lists
+  only compute processes: a graphics-only render (EEVEE) or a game is left to the next check.
+- Before loading, the GPU is busy: over ten readings one second apart (`uso_gpu_pct`, the busiest
+  GPU in each), the average is `USO_GPU_CENSURA_PCT` (50 %) or more, or the peak is
+  `PICO_GPU_CENSURA_PCT` (80 %) or more. The desktop with a 4K video looping and the browser
+  averaged 23 % with a peak of 47 % in 40 readings.
 - After loading: `ClienteOllama.cargar` loads the model without a question and reads `/api/ps`. If
   `size_vram` is below `FRACCION_GPU_CENSURA` (80 %) of `size`, the model is unloaded. If
   `/api/ps` cannot be read, the analysis goes on.
 
 If `nvidia-smi` cannot be read, none of the checks before loading stops the analysis.
+
+The held VRAM and the peak cover the pauses of a render: the GPU sits almost idle while the scene is
+built between frames, and 0, 0, 0, 100, 100 averages 40 %. The average covers an even load that never
+peaks. Both came from the review of the change. Blender left open after a render, with its scene still
+in VRAM, also holds the analysis: the notice names the program and its VRAM, so closing it lets the
+analysis run.
 
 A smaller part of the model on the CPU only makes the analysis slower. Measured on 2026-12-05 with
 the service stopped and another program holding VRAM: with 17 531 MiB free the model fits whole

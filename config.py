@@ -112,14 +112,17 @@ MODELO_CENSURA = "qwen3.6:27b"
 VRAM_LIBRE_CENSURA_MIB = 15_400
 # La parte del modelo que tiene que quedar en la GPU después de cargarlo (83 % medido arriba).
 FRACCION_GPU_CENSURA = 0.8
-# Con la GPU trabajando a este porcentaje o más en alguna de las lecturas, `censurar` espera: es otro
-# programa que calcula (un render de Blender, un juego). El 2026-12-05, al lado de un render de Blender, el
-# modelo trababa la computadora; el escritorio con un video 4K en bucle y el navegador llegó a 47 % en 40
-# lecturas, así que con 50 esperaría por el escritorio.
-USO_GPU_CENSURA_PCT = 80
-# Con otro programa reteniendo esta VRAM o más, `censurar` también espera: en las pausas de un render
-# (arma la escena entre cuadros) la GPU queda casi quieta, pero el render sigue ahí. El de Blender del
-# 2026-12-05 retenía unos 2 900 MiB; el programa más grande del escritorio, Brave, 1 162.
+# Con la GPU trabajando en promedio a USO_GPU_CENSURA_PCT o más, o con un pico de PICO_GPU_CENSURA_PCT o
+# más, en diez lecturas, `censurar` espera: es otro programa que calcula (un render de Blender, un juego).
+# El 2026-12-05, al lado de un render de Blender, el modelo trababa la computadora. El promedio frena una
+# carga pareja; el pico, un render en una pausa (0, 0, 0, 100, 100 promedia 40 %). El escritorio con un
+# video 4K en bucle y el navegador promedió 23 % con un pico de 47 % en 40 lecturas.
+USO_GPU_CENSURA_PCT = 50
+PICO_GPU_CENSURA_PCT = 80
+# Con un proceso de CUDA reteniendo esta VRAM o más, `censurar` también espera: en las pausas de un render
+# de Cycles la GPU queda casi quieta, pero el render sigue ahí. El de Blender del 2026-12-05 retenía unos
+# 2 900 MiB; el programa más grande del escritorio, Brave, 1 162. nvidia-smi solo lista los procesos de
+# cómputo: un render solo gráfico (EEVEE) o un juego lo frena el uso de la GPU.
 VRAM_PROGRAMA_PESADO_MIB = 2048
 # Cada caja crece esta fracción de su ancho a cada lado y de su alto arriba y abajo. Las cajas ya
 # vienen ajustadas por la confirmación sobre un recorte (2026-12-04, «esta vez que sea más preciso»),

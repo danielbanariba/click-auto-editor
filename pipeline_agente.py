@@ -71,6 +71,7 @@ from config import (
     SSD_TEMP_DIR,
     VIDEO_HEIGHT,
     VIDEO_WIDTH,
+    PICO_GPU_CENSURA_PCT,
     USO_GPU_CENSURA_PCT,
     VRAM_LIBRE_CENSURA_MIB,
     VRAM_PROGRAMA_PESADO_MIB,
@@ -773,10 +774,9 @@ def vram_libre_mib():
 
 
 def uso_gpu_pct(muestras=10, dormir=time.sleep):
-    """El uso más alto de la GPU en %, según nvidia-smi, en `muestras` lecturas separadas por un segundo
-    (la GPU más usada en cada una); None si no se puede leer. El pico y no el promedio: un render tiene
-    pausas con la GPU casi quieta, y 0, 0, 0, 100, 100 promediaba 40 %. El escritorio con un video 4K en
-    bucle y el navegador llegó a 47 %."""
+    """(promedio, pico) del uso de la GPU en %, según nvidia-smi, en `muestras` lecturas separadas por un
+    segundo (la GPU más usada en cada una); None si no se puede leer. El promedio ve una carga pareja; el
+    pico, un render en una pausa con la GPU casi quieta (0, 0, 0, 100, 100 promedia 40 %)."""
     lecturas = []
     for numero in range(muestras):
         if numero:
@@ -789,16 +789,17 @@ def uso_gpu_pct(muestras=10, dormir=time.sleep):
             lecturas.append(max(int(linea) for linea in salida.split()))
         except (OSError, subprocess.SubprocessError, ValueError):
             return None
-    return max(lecturas)
+    return round(sum(lecturas) / len(lecturas)), max(lecturas)
 
 
 def programas_pesados_en_gpu(minimo_mib):
-    """[(programa, MiB)] de los procesos que retienen `minimo_mib` de VRAM o más, según nvidia-smi, sin
-    contar Ollama (el propio modelo). [] si no se puede leer: no frena."""
+    """[(programa, MiB)] de los procesos de cómputo que retienen `minimo_mib` de VRAM o más, según
+    nvidia-smi, sin contar Ollama (el propio modelo). [] si no se puede leer: no frena. Un nombre que no
+    es UTF-8 (un archivo en Latin-1 abierto en un reproductor) se lee con reemplazos."""
     try:
         salida = subprocess.run(
             ["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=15, check=True,
+            capture_output=True, text=True, errors="replace", timeout=15, check=True,
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return []
@@ -807,8 +808,9 @@ def programas_pesados_en_gpu(minimo_mib):
         # El nombre puede traer comas (los argumentos de Chromium): el pid va primero y la memoria al final.
         _, _, resto = linea.partition(", ")
         nombre, _, memoria = resto.rpartition(", ")
-        programa = Path(nombre.split()[0]).name if nombre.split() else ""
-        if not memoria.strip().isdigit() or "ollama" in programa:
+        programa = Path(nombre.split()[0].rstrip(",")).name if nombre.split() else ""
+        # Ollama en cualquier parte del nombre: su runner puede vivir en otra carpeta.
+        if not memoria.strip().isdigit() or "ollama" in nombre.lower():
             continue
         if int(memoria) >= minimo_mib:
             pesados.append((programa, int(memoria)))
@@ -2066,10 +2068,10 @@ def censurar(carpeta, intento, cliente=None):
             "detalle": ", ".join(f"{programa} ocupa {mib} MiB de la GPU" for programa, mib in pesados),
         }
     uso = uso_gpu_pct()
-    if uso is not None and uso >= USO_GPU_CENSURA_PCT:
+    if uso is not None and (uso[0] >= USO_GPU_CENSURA_PCT or uso[1] >= PICO_GPU_CENSURA_PCT):
         return {
             "ok": False, "motivo": "gpu_ocupada", "album": album, "intento": intento,
-            "detalle": f"la GPU trabaja al {uso} % para otro programa",
+            "detalle": f"la GPU trabaja para otro programa: {uso[0]} % de promedio, hasta {uso[1]} %",
         }
     portada = elegir_portada(carpeta)
     if portada is None:
