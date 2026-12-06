@@ -387,7 +387,8 @@ fewer sexual zones on 2026-11-13. The question lists what was found in Spanish (
   from the review of this change.
 - The candidate and its boxes live in `data/agente/censura/`: nothing changes inside the album
   folder until Aceptar. An analysis stops after 25 min (`PRESUPUESTO_ANALISIS_S`); the photo
-  question, every detection, every confirmation and the lettering question count against it.
+  question, every detection, every confirmation, every second look and the lettering question
+  count against it.
 - A piece where either reply cannot be read does not drop the other boxes, but it is counted:
   `censurar` returns `pedazos` and `sin_leer`, and if no reply can be read the attempt fails. A
   reply with items but no usable box counts as unreadable, not as "nothing to cover"; a bare
@@ -417,6 +418,24 @@ pero esta vez que sea mas preciso". Whole-body "corpse" boxes and genitals hallu
   same category. A box that sticks out is kept, so no confirmed area is left uncovered. Until
   2026-12-04 an overlap above half (IoU > 0.5) dropped it, and the review of that day showed a band
   of a confirmed corpse left visible.
+- Second look (`que_hay_en`, `PROMPT_CLASE`, added on 2026-12-05): every confirmed box is shown to
+  the model once more, on a crop four times the box and at least half the cover's short side
+  (`CONTEXTO_SEGUNDA_MIRADA`) with the box framed in red, and the model picks what is inside from a
+  closed list. The box is covered only when that pick is in its group
+  (`GRUPO_DE_LA_CLASE`): penis, vulva, testicles, anus or female nipple for a sexual box; a severed
+  head, a dead body, organs or a bloody, wounded or murdered person for a viscera or corpse box. A
+  mouth, a tattoo, other skin, a living person, lettering, an object or a texture drop the box. An
+  answer that cannot be read, or names something outside the list, keeps the box and counts in
+  `sin_confirmar`. The same box already dropped in its category is not asked again. Boxes whose
+  confirmation could not be read are kept without this look, as before. Why: the confirmation
+  alone accepted lips and a tattooed logo as a vulva (a shoulder photo came out almost all black,
+  with a box inside the logo), and once photographed props counted as photos, corpse boxes over
+  living people, lettering and textures were confirmed too. Without the mouth, tattoo, skin and
+  bloody-person choices the model picked the closest of the others, and on the confirmation's
+  tighter crop (twice the box) it called the skin of that shoulder a nipple and a penis. On the
+  covers measured on 2026-12-05 the shoulder photo came out clean, the heads of the two gore photos
+  were covered with their logos and titles clean, and the explicit parts of the drawn references
+  stayed covered. It costs one more call per kept box.
 - Corpses. User's answer: "Real entero, dibujo no (Recomendado)". Its option text: "Un cadáver
   fotografiado (como Chainsaw) se tapa entero, con una caja ajustada y sin margen. En pinturas y
   dibujos nunca se tapa el cuerpo entero, solo genitales, pezones, ano y vísceras abiertas." So a

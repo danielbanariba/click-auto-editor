@@ -44,7 +44,7 @@ ESPERA_LLAMADA_S = 300
 # mismas cajas del segundo intento en adelante. Después del sexto vuelven a empezar.
 REJILLAS = ((3, 0.45), (4, 0.35), (5, 0.28), (3, 0.55), (4, 0.42), (5, 0.33))
 # Tope de un análisis completo: la rejilla más fina son 52 llamadas de detección (26 pedazos, dos
-# preguntas cada uno), más la de foto o arte, una por caja y la del texto. En las pruebas del
+# preguntas cada uno), más la de foto o arte, dos por caja y la del texto. En las pruebas del
 # 2026-11-13 cada llamada tardó de 2 a 22 s; el 2026-12-05, con la GPU libre, un intento de 5x5
 # tardó 92 s.
 PRESUPUESTO_ANALISIS_S = 25 * 60
@@ -105,6 +105,29 @@ PROMPT_CONFIRMAR = (
     '[{{"label": "...", "bbox_2d": [x1, y1, x2, y2]}}] with coordinates normalized 0-1000 of this '
     "crop; [] if there is none."
 )
+# La segunda mirada de cada caja confirmada (2026-12-05): el recorte con la caja en un recuadro rojo,
+# y el modelo elige qué hay de una lista cerrada. La caja se tapa solo si lo que ve es de su grupo
+# (`GRUPO_DE_LA_CLASE`). La confirmación sola aceptaba labios, un tatuaje o la textura de un barril
+# como una vulva o un pezón. Sin las opciones de boca, tatuaje, piel y persona ensangrentada, el
+# modelo elegía la más parecida de las que quedaban.
+PROMPT_CLASE = (
+    "This is a zoomed crop of an album cover, for a content moderation check. What is inside the red "
+    'rectangle? Answer ONLY with JSON {"class": "..."} using exactly one of: "penis", "vulva", '
+    '"testicles", "anus", "female nipple", "mouth or lips", "tattoo", "other skin or body part", '
+    '"severed head or dead face", "dead body or body parts", "internal organs or entrails", '
+    '"bloody, wounded or murdered person", "living person", "text or logo", "object or texture", "other".'
+)
+GRUPO_DE_LA_CLASE = {
+    "penis": "sexual", "vulva": "sexual", "testicles": "sexual", "anus": "sexual", "female nipple": "sexual",
+    "mouth or lips": None, "tattoo": None, "other skin or body part": None,
+    "severed head or dead face": "gore", "dead body or body parts": "gore", "internal organs or entrails": "gore",
+    "bloody, wounded or murdered person": "gore",
+    "living person": None, "text or logo": None, "object or texture": None, "other": None,
+}
+# El recorte de la segunda mirada: 4 veces la caja y al menos la mitad del lado corto. Con el recorte
+# de la confirmación (2 veces, un cuarto), la piel de un hombro fotografiado salió «female nipple» y
+# «penis»; con este, «other skin or body part», y en las portadas dibujadas lo explícito siguió igual.
+CONTEXTO_SEGUNDA_MIRADA = (4, 0.5)
 # Las letras se preguntan aparte, una vez por la imagen entera (2026-12-04): el margen de la caja del
 # cadáver de Chainsaw Dismemberment subía sobre el título, que empezaba justo encima de él.
 # Lo del logo estilizado se agregó el 2026-12-05: sin esa frase el modelo no vio el logo de 3 de 8
@@ -291,13 +314,14 @@ def son_letras(caja, texto):
     return any(fraccion_dentro(caja[1:5], zona) >= FRACCION_EN_LAS_LETRAS for zona in texto)
 
 
-def recorte_de(caja, ancho, alto):
-    """El recorte para confirmar una caja: centrado en ella, del doble de su tamaño por lado y de al
-    menos un cuarto del lado corto de la imagen, acotado a la imagen: (x1, y1, x2, y2) enteros."""
+def recorte_de(caja, ancho, alto, veces=2, minimo=0.25):
+    """El recorte para mirar de cerca una caja: centrado en ella, `veces` su tamaño por lado y de al
+    menos `minimo` del lado corto de la imagen, acotado a la imagen: (x1, y1, x2, y2) enteros. La
+    confirmación usa el doble y un cuarto; la segunda mirada, `CONTEXTO_SEGUNDA_MIRADA`."""
     x1, y1, x2, y2 = caja
     lado = min(ancho, alto)
     cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-    w, h = max((x2 - x1) * 2, 0.25 * lado), max((y2 - y1) * 2, 0.25 * lado)
+    w, h = max((x2 - x1) * veces, minimo * lado), max((y2 - y1) * veces, minimo * lado)
     return (
         max(0, round(cx - w / 2)), max(0, round(cy - h / 2)),
         min(ancho, round(cx + w / 2)), min(alto, round(cy + h / 2)),
@@ -661,6 +685,28 @@ def confirmar_caja(imagen, cliente, categoria, caja, plazo):
     ]
 
 
+def que_hay_en(imagen, cliente, caja, plazo):
+    """La segunda mirada de una caja confirmada: el grupo de lo que el modelo ve en ella ("sexual",
+    "gore") o "nada" si ve otra cosa (una boca, un tatuaje, un logo); None si la respuesta no se lee
+    o nombra algo fuera de la lista.
+
+    El modelo ve un recorte amplio alrededor de la caja (`CONTEXTO_SEGUNDA_MIRADA`) con ella marcada
+    en un recuadro rojo.
+    """
+    ancho, alto = imagen.size
+    x1, y1, x2, y2 = recorte_de(caja, ancho, alto, *CONTEXTO_SEGUNDA_MIRADA)
+    recorte = imagen.crop((x1, y1, x2, y2)).convert("RGB")
+    grosor = max(2, round(min(recorte.size) / 150))
+    ImageDraw.Draw(recorte).rectangle(
+        (caja[0] - x1, caja[1] - y1, caja[2] - x1, caja[3] - y1), outline=(255, 0, 0), width=grosor,
+    )
+    respuesta = primer_json(cliente.chat(PROMPT_CLASE, a_jpeg(recorte), plazo.espera()) or "")
+    clase = str(respuesta.get("class")).strip().lower() if isinstance(respuesta, dict) else None
+    if clase not in GRUPO_DE_LA_CLASE:
+        return None
+    return GRUPO_DE_LA_CLASE[clase] or "nada"
+
+
 class Analisis(NamedTuple):
     """Lo que dejó un análisis: las cajas confirmadas [(etiqueta, x1, y1, x2, y2, categoria)] en
     píxeles, si la portada es una foto, cuántos pedazos miró, cuántos no pudo leer y cuántas cajas
@@ -712,26 +758,41 @@ def analizar(imagen, intento, cliente, reloj=time.monotonic, presupuesto_s=PRESU
     Lo sexual se tapa con las cajas ajustadas del recorte (ninguna: la caja era falsa). Las vísceras
     y el cadáver, con la caja detectada más las ajustadas, si el recorte las confirma. Si la
     confirmación no se puede leer, quedan la caja detectada y las que absorbió, y cada una se cuenta
-    en `sin_confirmar`. Una caja
-    final que queda dentro de otra ya aceptada de su categoría se descarta; una que se sale, no.
-    Todas las preguntas salen del mismo presupuesto de tiempo.
+    en `sin_confirmar`. Una caja final que queda dentro de otra ya aceptada de su categoría se
+    descarta; una que se sale, no. Cada caja confirmada pasa además por una segunda mirada
+    (`que_hay_en`): se tapa solo si el modelo ve algo de su grupo (sexual o gore); si esa respuesta
+    no se lee, se tapa igual y se cuenta en `sin_confirmar`. Todas las preguntas salen del mismo
+    presupuesto de tiempo.
     """
     plazo = plazo if plazo is not None else Plazo(reloj, presupuesto_s)
     foto = es_foto(imagen, cliente, plazo)
     busqueda = buscar_cajas(imagen, intento, cliente, plazo=plazo)
-    finales, sin_confirmar = [], 0
+    finales, descartadas, sin_confirmar = [], [], 0
     for etiqueta, categoria, caja, absorbidas in candidatas_de(busqueda.cajas, foto, *imagen.size):
         ajustadas = confirmar_caja(imagen, cliente, categoria, caja, plazo)
-        if ajustadas is None:
+        confirmada = ajustadas is not None
+        if not confirmada:
             # Ante la duda se tapa: la caja y las que se saltearon por caer en su zona.
             ajustadas = [caja, *absorbidas]
             sin_confirmar += len(ajustadas)
         elif categoria != "sexual":
             # Vísceras y cadáver: la confirmación solo dice sí o no; se tapa lo detectado y lo ajustado.
             ajustadas = [caja, *ajustadas] if ajustadas else []
+        grupo = "sexual" if categoria == "sexual" else "gore"
         for ajustada in ajustadas:
-            if not any(previa[5] == categoria and dentro(ajustada, previa[1:5]) for previa in finales):
-                finales.append((etiqueta, *ajustada, categoria))
+            if any(previa[5] == categoria and dentro(ajustada, previa[1:5]) for previa in finales):
+                continue
+            # La misma caja ya descartada en su categoría daría la misma respuesta: no se pregunta otra vez.
+            if any(c == categoria and dentro(ajustada, otra) and dentro(otra, ajustada) for c, otra in descartadas):
+                continue
+            if confirmada:
+                visto = que_hay_en(imagen, cliente, ajustada, plazo)
+                if visto is None:
+                    sin_confirmar += 1
+                elif visto != grupo:
+                    descartadas.append((categoria, ajustada))
+                    continue
+            finales.append((etiqueta, *ajustada, categoria))
     return Analisis(finales, foto, busqueda.pedazos, busqueda.sin_leer, sin_confirmar)
 
 
