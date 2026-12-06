@@ -343,9 +343,15 @@ fewer sexual zones on 2026-11-13. The question lists what was found in Spanish (
 - `OLLAMA_HOST` is read as the ollama CLI reads it: with no scheme and no port it goes to port
   11434.
 - Attempt layout (changed on 2026-12-04, see "More precise" below): attempt 1 sends nine
-  overlapping 3×3 pieces (45 % of the side each) plus the whole cover; attempt 2 and later, sixteen
-  4×4 pieces (35 %) plus the whole cover. NudeNet found nothing on the two painted covers tried on
+  overlapping 3×3 pieces (45 % of the side each) plus the whole cover; attempt 2, sixteen 4×4
+  pieces (35 %) plus the whole cover. NudeNet found nothing on the two painted covers tried on
   2026-11-13; Qwen found one of them only in the pieces.
+- Since 2026-12-05 every attempt up to the sixth cuts the cover another way (`REJILLAS`: 3×3 at
+  45 %, 4×4 at 35 %, 5×5 at 28 %, 3×3 at 55 %, 4×4 at 42 %, 5×5 at 33 %), then the list starts
+  over. The model answers at temperature 0, so with one grid for attempt 2 and later, "🔁 Volver a
+  analizar" returned the same boxes however many times it was pressed. The user, on attempt 6 of a
+  gore collage whose heads stayed visible: "Mejora este, porque mas que le doy en volver analizar
+  sigue haciendo lo mismo". A 5×5 attempt took 92 s with the GPU free.
 - Each box grows by `MARGEN_CENSURA` (15 % of its width and height on every side), but never more
   than 2 % of the cover's short side (`MARGEN_CENSURA_TOPE`), so a tall box over a torso does not
   reach the logo or the title. Each box is filled solid black on its own: never blur or pixelation,

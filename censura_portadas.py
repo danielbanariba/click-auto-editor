@@ -39,9 +39,14 @@ from config import FRACCION_GPU_CENSURA, MARGEN_CENSURA, MARGEN_CENSURA_TOPE, MO
 LADO_AL_MODELO = 1024
 LADO_DE_LA_VISTA = 1280
 ESPERA_LLAMADA_S = 300
-# Tope de un análisis completo: del segundo intento en adelante son 34 llamadas de detección (17
-# pedazos, dos preguntas cada uno), más la de foto o arte, una por caja y la del texto. En las
-# pruebas del 2026-11-13 cada llamada tardó de 2 a 22 s.
+# Cómo corta la portada cada intento: (pedazos por lado, lado de cada pedazo). Cada «Volver a
+# analizar» usa otra rejilla (2026-12-05): con la misma, el modelo a temperatura 0 devolvía las
+# mismas cajas del segundo intento en adelante. Después del sexto vuelven a empezar.
+REJILLAS = ((3, 0.45), (4, 0.35), (5, 0.28), (3, 0.55), (4, 0.42), (5, 0.33))
+# Tope de un análisis completo: la rejilla más fina son 52 llamadas de detección (26 pedazos, dos
+# preguntas cada uno), más la de foto o arte, una por caja y la del texto. En las pruebas del
+# 2026-11-13 cada llamada tardó de 2 a 22 s; el 2026-12-05, con la GPU libre, un intento de 5x5
+# tardó 92 s.
 PRESUPUESTO_ANALISIS_S = 25 * 60
 # Entre una llamada y otra el modelo sigue cargado; si el proceso muere sin descargarlo, Ollama
 # lo suelta solo a los pocos segundos.
@@ -302,11 +307,11 @@ def recorte_de(caja, ancho, alto):
 def pedazos(ancho, alto, intento):
     """Qué mira el modelo en cada intento: [((x1, y1, x2, y2) en píxeles, es_la_imagen_entera)].
 
-    1: 3x3 pedazos de cerca del 45 % del lado y, además, la imagen entera. 2 en adelante: 4x4
-    pedazos de cerca del 35 % y la imagen entera. Los pedazos se superponen: nada queda justo en un corte.
+    Cada intento, hasta el sexto, corta la portada de otra forma (`REJILLAS`), y siempre mira además
+    la imagen entera. Los pedazos se superponen: nada queda justo en un corte.
     """
     entera = ((0, 0, ancho, alto), True)
-    cantidad, lado = (3, 0.45) if intento <= 1 else (4, 0.35)
+    cantidad, lado = REJILLAS[(max(intento, 1) - 1) % len(REJILLAS)]
     salidas = [i * (1 - lado) / (cantidad - 1) for i in range(cantidad)]
     trozos = [
         ((round(fx * ancho), round(fy * alto), round((fx + lado) * ancho), round((fy + lado) * alto)), False)

@@ -233,20 +233,26 @@ class TestPedazos(unittest.TestCase):
         fila = sorted(c for c in trozos if c[1] == 0)
         self.assertTrue(all(a[2] > b[0] for a, b in zip(fila, fila[1:])))
 
-    def test_del_segundo_intento_en_adelante_son_16_pedazos_de_35_por_ciento_mas_la_imagen_entera(self):
-        # Defecto: pedazos que no se superponen parten por la mitad lo que está justo en el corte;
-        # y un segundo intento igual al primero no mira con más detalle.
-        for intento in (2, 3, 7):
+    def test_cada_intento_hasta_el_sexto_corta_la_portada_de_otra_forma(self):
+        # Defecto (2026-12-05): del segundo intento en adelante los pedazos eran siempre los mismos y
+        # el modelo contesta igual (temperatura 0), así que «Volver a analizar» devolvía las mismas
+        # cajas por más veces que se apretara.
+        cortes = [frozenset(c for c, entera in cp.pedazos(1000, 500, intento) if not entera) for intento in range(1, 7)]
+        self.assertEqual(len(set(cortes)), 6)
+
+    def test_en_todo_intento_los_pedazos_cubren_la_portada_y_se_superponen(self):
+        # Defecto: pedazos que no se superponen parten por la mitad lo que está justo en el corte, y
+        # un borde sin pedazo nunca se mira de cerca.
+        for intento in range(1, 13):
             pedazos = cp.pedazos(1000, 500, intento)
-            self.assertEqual(len(pedazos), 17, intento)
-            self.assertEqual([c for c, entera in pedazos if entera], [(0, 0, 1000, 500)])
+            self.assertEqual([c for c, entera in pedazos if entera], [(0, 0, 1000, 500)], intento)
             trozos = [c for c, entera in pedazos if not entera]
-            self.assertEqual(len(trozos), 16)
-            self.assertTrue(all(345 <= c[2] - c[0] <= 355 and 170 <= c[3] - c[1] <= 180 for c in trozos))
-            self.assertEqual((min(c[0] for c in trozos), max(c[2] for c in trozos)), (0, 1000))
-            self.assertEqual((min(c[1] for c in trozos), max(c[3] for c in trozos)), (0, 500))
+            self.assertEqual((min(c[0] for c in trozos), max(c[2] for c in trozos)), (0, 1000), intento)
+            self.assertEqual((min(c[1] for c in trozos), max(c[3] for c in trozos)), (0, 500), intento)
             fila = sorted(c for c in trozos if c[1] == 0)
-            self.assertTrue(all(a[2] > b[0] for a, b in zip(fila, fila[1:])))
+            self.assertTrue(all(a[2] > b[0] for a, b in zip(fila, fila[1:])), intento)
+            columna = sorted((c for c in trozos if c[0] == 0), key=lambda c: c[1])
+            self.assertTrue(all(a[3] > b[1] for a, b in zip(columna, columna[1:])), intento)
 
 
 class TestUrlDeOllama(unittest.TestCase):
