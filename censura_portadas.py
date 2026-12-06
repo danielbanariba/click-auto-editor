@@ -45,8 +45,9 @@ ESPERA_LLAMADA_S = 300
 REJILLAS = ((3, 0.45), (4, 0.35), (5, 0.28), (3, 0.55), (4, 0.42), (5, 0.33))
 # Tope de un análisis completo: la rejilla más fina son 52 llamadas de detección (26 pedazos, dos
 # preguntas cada uno), más la de foto o arte, dos por caja y la del texto. En las pruebas del
-# 2026-11-13 cada llamada tardó de 2 a 22 s; el 2026-12-05, con la GPU libre, un intento de 5x5
-# tardó 92 s.
+# 2026-11-13 cada llamada tardó de 2 a 22 s. Desde el 2026-12-05 el análisis espera a una GPU libre
+# y corta si menos del 80 % del modelo entra en ella: una llamada tardó de 1,3 a 4,6 s y un intento
+# de 5x5 entero, 92 s. Si igual se acaba el tiempo, el intento falla con `tiempo_agotado` y se avisa.
 PRESUPUESTO_ANALISIS_S = 25 * 60
 # Entre una llamada y otra el modelo sigue cargado; si el proceso muere sin descargarlo, Ollama
 # lo suelta solo a los pocos segundos.
@@ -112,8 +113,9 @@ PROMPT_CONFIRMAR = (
     "crop; [] if there is none."
 )
 # La segunda mirada de cada caja confirmada (2026-12-05): el recorte con la caja en un recuadro rojo,
-# y el modelo elige qué hay de una lista cerrada. La caja se tapa solo si lo que ve es de su grupo
-# (`GRUPO_DE_LA_CLASE`). La confirmación sola aceptaba labios, un tatuaje o la textura de un barril
+# y el modelo elige qué hay de una lista cerrada. La caja se tapa solo si lo que ve se tapa: algo
+# sexual o gore (`GRUPO_DE_LA_CLASE`), aunque sea del otro grupo que la caja. La confirmación sola
+# aceptaba labios, un tatuaje o la textura de un barril
 # como una vulva o un pezón. Sin las opciones de boca, tatuaje, piel y persona ensangrentada, el
 # modelo elegía la más parecida de las que quedaban.
 PROMPT_CLASE = (
@@ -770,9 +772,9 @@ def analizar(imagen, intento, cliente, reloj=time.monotonic, presupuesto_s=PRESU
     confirmación no se puede leer, quedan la caja detectada y las que absorbió, y cada una se cuenta
     en `sin_confirmar`. Una caja final que queda dentro de otra ya aceptada de su categoría se
     descarta; una que se sale, no. Cada caja confirmada pasa además por una segunda mirada
-    (`que_hay_en`): se tapa solo si el modelo ve algo de su grupo (sexual o gore); si esa respuesta
-    no se lee, se tapa igual y se cuenta en `sin_confirmar`. Todas las preguntas salen del mismo
-    presupuesto de tiempo.
+    (`que_hay_en`): se tapa solo si el modelo ve algo sexual o gore, de su grupo o del otro (ante la
+    duda, tapar); si esa respuesta no se lee, se tapa igual y se cuenta en `sin_confirmar`. Todas las
+    preguntas salen del mismo presupuesto de tiempo.
     """
     plazo = plazo if plazo is not None else Plazo(reloj, presupuesto_s)
     foto = es_foto(imagen, cliente, plazo)
@@ -788,7 +790,6 @@ def analizar(imagen, intento, cliente, reloj=time.monotonic, presupuesto_s=PRESU
         elif categoria != "sexual":
             # Vísceras y cadáver: la confirmación solo dice sí o no; se tapa lo detectado y lo ajustado.
             ajustadas = [caja, *ajustadas] if ajustadas else []
-        grupo = "sexual" if categoria == "sexual" else "gore"
         for ajustada in ajustadas:
             if any(previa[5] == categoria and dentro(ajustada, previa[1:5]) for previa in finales):
                 continue
@@ -799,7 +800,7 @@ def analizar(imagen, intento, cliente, reloj=time.monotonic, presupuesto_s=PRESU
                 visto = que_hay_en(imagen, cliente, ajustada, plazo)
                 if visto is None:
                     sin_confirmar += 1
-                elif visto != grupo:
+                elif visto == "nada":
                     descartadas.append((categoria, ajustada))
                     continue
             finales.append((etiqueta, *ajustada, categoria))

@@ -591,15 +591,16 @@ class TestAnalizar(unittest.TestCase):
         self.assertEqual(ollama.tipos.count("clase"), 1)
         self.assertEqual(analisis.sin_confirmar, 0)
 
-    def test_de_cerca_una_caja_se_queda_solo_si_el_modelo_ve_algo_de_su_grupo(self):
+    def test_de_cerca_una_caja_se_queda_solo_si_el_modelo_ve_algo_que_se_tapa(self):
         # Defecto (2026-12-05): las cajas de gore sobre una persona viva, un logo o una textura se
         # tapaban. Y al revés: el gore se nombra de muchas formas (una cabeza cortada en una caja de
-        # cadáver, una persona ensangrentada en una de vísceras), y todas son gore.
+        # cadáver, una persona ensangrentada en una de vísceras), y todas son gore. Lo explícito del
+        # otro grupo (un pene en un cadáver desnudo) también se tapa: ante la duda, tapar.
         cadaver = respuesta_con(("corpse", (100, 100, 900, 900)))
         casos = [
             ("severed head or dead face", True), ("bloody, wounded or murdered person", True),
-            ("internal organs or entrails", True), ("living person", False), ("text or logo", False),
-            ("tattoo", False), ("penis", False),
+            ("internal organs or entrails", True), ("penis", True), ("living person", False),
+            ("text or logo", False), ("tattoo", False),
         ]
         for clase, queda in casos:
             with self.subTest(clase=clase):
@@ -735,13 +736,15 @@ class TestAnalizar(unittest.TestCase):
                 etiqueta = "penis" if categoria == "sexual" else "entrails"
                 ollama = OllamaFalso(
                     **{detectada: [respuesta_con((etiqueta, (400, 400, 500, 500)))]},
-                    confirmar={categoria: ["no puedo ayudar con eso"]},
+                    confirmar={categoria: ["no puedo ayudar con eso"]}, clase=['{"class": "other"}'],
                 )
 
                 analisis = self.analizar(ollama)
 
                 self.assertEqual(analisis.cajas, [(etiqueta, 400.0, 400.0, 500.0, 500.0, categoria)])
                 self.assertEqual(analisis.sin_confirmar, 1)
+                # Sin confirmación no hay segunda mirada: la caja queda por la duda, no se vuelve a juzgar.
+                self.assertEqual(ollama.tipos.count("clase"), 0)
 
     def test_una_pregunta_de_foto_que_no_se_lee_cuenta_como_foto(self):
         # Defecto: ante la duda no se tapa el cadáver; hay que tapar.

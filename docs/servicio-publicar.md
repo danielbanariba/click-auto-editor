@@ -429,10 +429,11 @@ pero esta vez que sea mas preciso". Whole-body "corpse" boxes and genitals hallu
 - Second look (`que_hay_en`, `PROMPT_CLASE`, added on 2026-12-05): every confirmed box is shown to
   the model once more, on a crop four times the box and at least half the cover's short side
   (`CONTEXTO_SEGUNDA_MIRADA`) with the box framed in red, and the model picks what is inside from a
-  closed list. The box is covered only when that pick is in its group
-  (`GRUPO_DE_LA_CLASE`): penis, vulva, testicles, anus or female nipple for a sexual box; a severed
-  head, a dead body, organs or a bloody, wounded or murdered person for a viscera or corpse box. A
-  mouth, a tattoo, other skin, a living person, lettering, an object or a texture drop the box. An
+  closed list. The box is covered only when the pick is something that gets covered
+  (`GRUPO_DE_LA_CLASE`): a penis, vulva, testicles, an anus or a female nipple, or a severed head, a
+  dead body, organs or a bloody, wounded or murdered person. It counts even when it belongs to the
+  other group: a corpse box whose pick is "penis" stays (when in doubt, cover). A mouth, a tattoo,
+  other skin, a living person, lettering, an object or a texture drop the box. An
   answer that cannot be read, or names something outside the list, keeps the box and counts in
   `sin_confirmar`. The same box already dropped in its category is not asked again. Boxes whose
   confirmation could not be read are kept without this look, as before. Why: the confirmation
