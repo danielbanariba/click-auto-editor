@@ -4048,6 +4048,21 @@ class TestAvisos(BaseServicio):
         self.assertEqual(len(avisos), 1)
         self.assertEqual(self.servicio.estado["ya_en_youtube_avisados"], 1)
 
+    def test_si_el_servicio_muere_al_mandar_el_aviso_se_vuelve_a_avisar_despues(self):
+        # Defecto: guardar el contador antes de mandar el aviso; si el servicio muere durante el envío, esas
+        # filas quedan dadas por avisadas y el álbum apartado no se avisa nunca.
+        pa.anotar_ya_en_youtube({"album": "Banda - Corte (2020)", "video": "Banda - Corte (Full Album)",
+                                 "duracion": "40:00", "destino": "x"})
+        with mock.patch.object(self.servicio, "avisar", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.servicio.avisar_ya_en_youtube([])
+
+        self.servicio = self.nuevo_servicio()
+        self.servicio.avisar_ya_en_youtube([])
+
+        avisos = [m["texto"] for m in self.telegram.mensajes if "Aparté Banda - Corte (2020)" in m["texto"]]
+        self.assertEqual(len(avisos), 1)
+
     def test_lo_anotado_antes_del_primer_arranque_no_se_vuelve_a_avisar(self):
         # Defecto: un estado sin el contador (primer arranque, estado perdido) repite como nuevos todos los
         # álbumes apartados de días anteriores.

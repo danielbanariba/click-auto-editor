@@ -1351,17 +1351,19 @@ class Servicio:
         nuevas = []
         filas = pa.leer_ya_en_youtube()
         # Ilegible (None): no se toca el contador, que tomarlo por vacío reenviaría todo lo ya avisado.
-        if filas is not None and self.contar_ya_en_youtube_sin_avisar(filas):
+        al_dia = filas is not None and self.contar_ya_en_youtube_sin_avisar(filas)
+        if al_dia:
             avisados = self.estado["ya_en_youtube_avisados"]
             if avisados > len(filas):  # el archivo se vació o se reemplazó: lo que tiene ahora es nuevo
                 avisados = 0
             nuevas = filas[avisados:]
-            if self.estado["ya_en_youtube_avisados"] != len(filas):
-                self.estado["ya_en_youtube_avisados"] = len(filas)
-                self.guardar()
         lineas = [f"📺 Aparté {f['album']}: ya está en YouTube ({f['video']})" for f in nuevas + sin_fila]
         if lineas:
             self.avisar(lista_con_tope(lineas))
+        # El contador avanza después del envío: si el servicio muere al mandar, esas filas se avisan la próxima vez.
+        if al_dia and self.estado["ya_en_youtube_avisados"] != len(filas):
+            self.estado["ya_en_youtube_avisados"] = len(filas)
+            self.guardar()
         for a in ya_en_youtube:
             clave = f"ya_en_youtube:{a['album']}"
             if "error" in a and clave not in self.no_apartados:
